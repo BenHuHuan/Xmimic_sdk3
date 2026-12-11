@@ -184,6 +184,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     box-shadow: var(--shadow);
     position: relative;
     overflow: hidden;
+    min-width: 0;
   }
   .card.accent-cyan::before, .card.accent-emerald::before, .card.accent-amber::before, .card.accent-violet::before {
     content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
@@ -408,7 +409,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="card-title" data-zh="姿态仪 &amp; 并联踝解算" data-en="Attitude &amp; Ankles">姿态仪 &amp; 并联踝解算</span>
               <span id="ankleBeTag" class="tag muted">numpy</span>
             </div>
-            <canvas id="cvHorizon" class="plot" height="168"></canvas>
+            <canvas id="cvHorizon" class="plot" data-h="168" style="height:168px"></canvas>
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
               <div class="branch-card" style="text-align:center;">
                 <div style="font-size:11px; color:var(--text-3); margin-bottom:4px;">左踝串联 (L Ankle)</div>
@@ -430,7 +431,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span id="oscReadout" class="card-meta num">Pos -- · RPM -- · Curr --</span>
             </div>
             <div class="quick-joints" id="quickJoints"></div>
-            <canvas id="cvMotor" class="plot" height="236" style="flex:1"></canvas>
+            <canvas id="cvMotor" class="plot" data-h="236" style="height:236px"></canvas>
             <div id="oscHover" class="num" style="font-size:11px; color:var(--text-3); margin-top:6px;">悬停曲线可查看精确采样值与时间戳</div>
           </div>
         </div>
@@ -441,14 +442,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <span class="card-title" data-zh="IMU 姿态与角速度实时曲线 (6 秒窗口)" data-en="IMU Attitude &amp; Gyro (6s)">IMU 姿态与角速度实时曲线 (6 秒窗口)</span>
               <span class="card-meta num">Roll · Pitch · Tilt (deg)</span>
             </div>
-            <canvas id="cvImu" class="plot" height="175"></canvas>
+            <canvas id="cvImu" class="plot" data-h="175" style="height:175px"></canvas>
           </div>
           <div class="card">
             <div class="card-hd">
               <span class="card-title" data-zh="2D SLAM 全局定位轨迹 (/hric/loc/pose)" data-en="2D SLAM Trajectory">2D SLAM 全局定位轨迹 (/hric/loc/pose)</span>
               <span id="odomMeta" class="card-meta num">-- Hz</span>
             </div>
-            <canvas id="cvOdom" class="plot" height="175"></canvas>
+            <canvas id="cvOdom" class="plot" data-h="175" style="height:175px"></canvas>
           </div>
         </div>
       </section>
@@ -723,11 +724,14 @@ function renderHumanoid(snap) {
 }
 
 function setupCanvas(cv) {
-  const dpr = window.devicePixelRatio || 1;
-  const w = cv.clientWidth || 300, h = cv.height;
-  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
-    cv.width = Math.round(w * dpr);
-    cv.height = Math.round(h * dpr);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const w = Math.max(120, Math.round(cv.clientWidth || 300));
+  const h = Math.max(60, Number(cv.dataset.h) || Math.round(cv.clientHeight || 168));
+  const bw = Math.round(w * dpr);
+  const bh = Math.round(h * dpr);
+  if (cv.width !== bw || cv.height !== bh) {
+    cv.width = bw;
+    cv.height = bh;
   }
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
