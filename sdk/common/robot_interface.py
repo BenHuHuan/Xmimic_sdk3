@@ -31,7 +31,7 @@ from .torque_limiter import (
 import functools
 import time
 import math
-from sptlib_python import funcSPTrans as FuncSPTrans
+from .parallel_ankle import FuncSPTrans
 
 from common.joystick import ControlFlag
 from geometry_msgs.msg import TwistStamped

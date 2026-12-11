@@ -360,11 +360,17 @@ class WebsocketController:
     def complete_terminal_requests(self):
         pending=getattr(self,'_terminal_pending',[])
         self._terminal_pending=[]
-        targets={'fix':'FIX','stop':'STOP','init_pose':'ZERO','run_policy':'SDK_A','walk':'DEXAMP'}
+        targets={'fix':'FIX','stop':'STOP','init_pose':'ZERO','run_policy':'SDK_A','scalebfm':'SCALEBFM','walk':'DEXAMP'}
         state=self.fsm.get_current_state().name
         label={'SDK_A':'SDK-A','DEXAMP':'WALK'}.get(state,state)
         for event,reply in pending:
-            if event=='terminal_vel' and state=='DEXAMP':
+            if event=='terminal_bfm_mode':
+                from FSM.fsm_base import FSMStateName
+                bfm=self.fsm.state_objects.get(FSMStateName.SCALEBFM)
+                reply.put(f'ScaleBFM requested_mode={getattr(bfm,"requested_mode",None)} active_mode={getattr(bfm,"active_mode",None)} | Current state: {label}')
+            elif event=='terminal_bfm_calib':
+                reply.put(f'ScaleBFM recalibration requested | Current state: {label}')
+            elif event=='terminal_vel' and state=='DEXAMP':
                 reply.put(f'Velocity applied: {self.flag.x_speed_command:g} {self.flag.y_speed_command:g} {self.flag.yaw_speed_command:g}')
             elif event=='terminal_ref':
                 from FSM.fsm_base import FSMStateName
@@ -436,6 +442,27 @@ class WebsocketController:
                 self.flag.x_speed_command,self.flag.y_speed_command,self.flag.yaw_speed_command=clipped
                 self.flag.enable=True
                 print('VEL applied vx/vy/wz = '+str(clipped),flush=True);return True
+            if name == 'terminal_bfm_mode':
+                from FSM.fsm_base import FSMStateName
+                bfm=self.fsm.state_objects.get(FSMStateName.SCALEBFM) if self.fsm else None
+                if bfm is None or not hasattr(bfm,'set_requested_mode'):
+                    print('BFMMODE rejected: SCALEBFM state is not enabled.',flush=True);return False
+                print(bfm.set_requested_mode(int(value)),flush=True);return True
+            if name == 'terminal_bfm_calib':
+                from FSM.fsm_base import FSMStateName
+                bfm=self.fsm.state_objects.get(FSMStateName.SCALEBFM) if self.fsm else None
+                if bfm is None or not hasattr(bfm,'request_recalibrate'):
+                    print('CALIB rejected: SCALEBFM state is not enabled.',flush=True);return False
+                bfm.request_recalibrate()
+                print('ScaleBFM standing recalibration requested.',flush=True);return True
+            if name == 'scalebfm':
+                from FSM.fsm_base import FSMStateName
+                if not self.fsm or FSMStateName.SCALEBFM not in self.fsm.state_objects:
+                    print('SCALEBFM rejected: launch with --profile scalebfm to enable.',flush=True);return False
+                self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0
+                self.flag.enable=True
+                self.flag.fsm_state_command='gotoSCALEBFM';self.flag.fsm_event_id+=1
+                return True
             if name == 'fix':
                 self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0
                 self.flag.enable=True

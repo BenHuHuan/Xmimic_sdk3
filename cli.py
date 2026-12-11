@@ -262,6 +262,7 @@ def gpu_render_check():
 p=argparse.ArgumentParser(prog='xrobot3',description=__doc__);sub=p.add_subparsers(dest='cmd',required=True)
 r=sub.add_parser('run',help='Run local simulation, wired offboard, onboard, or SSH remote control');r.add_argument('--target',choices=['sim','real'],help=argparse.SUPPRESS);r.add_argument('--mode',choices=['onboard','offboard'],default='onboard',help=argparse.SUPPRESS);r.add_argument('--domain',type=int);r.add_argument('--interface',help='Network adapter: lo starts simulation; any other adapter connects to the robot');r.add_argument('--robot-ip');r.add_argument('--headless',action='store_true');r.add_argument('--seconds',type=float,default=5);r.add_argument('--dry-run',action='store_true')
 r.add_argument('--physics',choices=['mujoco','raisim','4.0','3.3.7','dev','stable'],default='mujoco',help='Simulator physics backend: mujoco (default) or raisim; legacy 4.0/3.3.7/dev/stable aliases select MuJoCo version')
+r.add_argument('--profile',choices=['sdk_a','scalebfm','scalebfm_thor','scalebfm_orin'],default='sdk_a',help='Parallel policy profile: sdk_a (default), scalebfm (companion), scalebfm_thor (all-on-Thor), or scalebfm_orin (Orin 32G/64G)')
 r.add_argument('--mujoco-version',choices=['4.0','3.3.7','dev','stable'],default='4.0',help='MuJoCo version when --physics mujoco: 4.0/dev (.venv-mj4, default) or 3.3.7/stable (.venv)')
 r.add_argument('--raisim-renderer',choices=['rayrai','tcp'],default='rayrai',help='RaiSim visualizer when --physics raisim: rayrai (default) or tcp (RaisimServer)')
 r.add_argument('--host',help='SSH alias or user@robot IP: run the SDK on the onboard computer')
@@ -325,6 +326,7 @@ if a.cmd in ('upload','deploy','remote','body') or (a.cmd=='run' and a.host):
    if a.target=='sim' or a.interface=='lo' or a.headless:p.error('--host starts onboard hardware control; simulation options are not supported')
    if a.interface:remote_args+=['--interface',a.interface]
    if a.robot_ip:remote_args+=['--robot-ip',a.robot_ip]
+   if a.profile!='sdk_a':remote_args+=['--profile',a.profile]
   command='cd '+shlex.quote(a.path)+' && exec '+shlex.join(remote_args)
   ssh_command=['ssh','-t',*ssh_opts,a.host,command]
   if getattr(a,'dry_run',False):print('Command:',shlex.join(ssh_command))
@@ -357,7 +359,7 @@ if a.target=='real' and not a.robot_ip:a.robot_ip='192.168.41.1'
 env=os.environ.copy();env['PYTHONUNBUFFERED']='1';env['ROS_DOMAIN_ID']=str(a.domain if a.domain is not None else (174 if a.target=='sim' else 0))
 if a.target=='sim':
  env['ROS_LOCALHOST_ONLY']='1';env['MUJOCO_GL']='glfw'
- env['XMIGCS_CONFIG']=str(ROOT/'sdk/config/sdk_a_sim.yaml')
+ env['XMIGCS_CONFIG']=str(ROOT/('sdk/config/scalebfm_sim.yaml' if a.profile.startswith('scalebfm') else 'sdk/config/sdk_a_sim.yaml'))
  out=ROOT/'output'/datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
  python=sys.executable
  use_raisim=a.physics=='raisim'
@@ -389,7 +391,8 @@ if a.target=='sim':
   command+=['--physics','mujoco']
  command+=['--cases','normal_p0','--seconds',str(a.seconds)] if a.headless else ['--interactive']
 else:
- env['ROS_LOCALHOST_ONLY']='0';env['XMIGCS_CONFIG']=str(ROOT/'sdk/config/sdk_a_hardware.yaml')
+ _REAL_CFG={'sdk_a':'sdk/config/sdk_a_hardware.yaml','scalebfm':'sdk/config/scalebfm_thor_companion.yaml','scalebfm_thor':'sdk/config/scalebfm_thor_onboard.yaml','scalebfm_orin':'sdk/config/scalebfm_orin.yaml'}
+ env['ROS_LOCALHOST_ONLY']='0';env['XMIGCS_CONFIG']=str(ROOT/_REAL_CFG[a.profile])
  command=[sys.executable,str(ROOT/'sdk/rl_control_node.py')]
 # An explicit interface selects the transport regardless of launcher mode.
 # Both wired and wireless adapters use the same SDK and DDS command path.
@@ -405,8 +408,11 @@ if a.interface:
  env.pop('FASTDDS_DEFAULT_PROFILES_FILE',None)
  env['FASTRTPS_DEFAULT_PROFILES_FILE']=str(profile)
  env['ROS_LOCALHOST_ONLY']='1' if a.target=='sim' and a.interface=='lo' else '0'
-print('Endpoint:',a.target,'interface:',a.interface,'peer:',a.robot_ip,'| FSM: STOP / ZERO / FIX / SDK-A / WALK',flush=True)
-if a.dry_run:print('Command:',shlex.join(command),'domain:',env['ROS_DOMAIN_ID'],flush=True)
+_fsm_banner='STOP / ZERO / FIX / SDK-A / WALK / SCALEBFM' if a.profile.startswith('scalebfm') else 'STOP / ZERO / FIX / SDK-A / WALK'
+print('Endpoint:',a.target,'interface:',a.interface,'peer:',a.robot_ip,'| FSM:',_fsm_banner,flush=True)
+if a.dry_run:
+ extra=(f" config: {env['XMIGCS_CONFIG']}" if a.profile!='sdk_a' else '')
+ print('Command:',shlex.join(command),'domain:',env['ROS_DOMAIN_ID']+extra,flush=True)
 if not a.dry_run:
  _maybe_notify_sdk_update()
  # Preserve one dedicated console descriptor; ROS/native/Python logs go to disk.

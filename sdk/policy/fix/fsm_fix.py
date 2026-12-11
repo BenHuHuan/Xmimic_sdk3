@@ -31,4 +31,5 @@ class FSMStateFix(FSMState):
     def check_transition(self,flag):
         return {'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,
                 'gotoSDK_A':FSMStateName.SDK_A,'gotoDEXAMP':FSMStateName.DEXAMP,
+                'gotoSCALEBFM':FSMStateName.SCALEBFM,
                 'gotoFIX':FSMStateName.FIX}.get(flag.fsm_state_command)

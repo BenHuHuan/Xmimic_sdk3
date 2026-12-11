@@ -1,0 +1,98 @@
+# Parallel ScaleBFM ALL-ON-THOR single-box deployment config (Tiangong 3 + Jetson AGX Thor).
+# Uses cross-arch pure-NumPy parallel ankle solver (`sdk/common/parallel_ankle.py`, ~0.17 ms) so
+# NO x86 companion PC or vendor aarch64 sptlib wheel is required.
+# Does NOT modify or replace sdk_a_hardware.yaml.
+motor_num: 29
+dt: 0.02
+sim: false
+debug: false
+control_tool: websocket
+
+sdk_a_only: true
+sdk_a_autostart: false
+sdk_a_hardware: true
+enable_scalebfm: true
+scalebfm_hardware: true
+
+websocket:
+  host: 0.0.0.0
+  port: 12888
+  initial_height: 0.999
+  height_step: 0.05
+  max_x_plus_speed: 1.5
+  max_x_minus_speed: 0.8
+  max_y_speed: 0.4
+  max_yaw_speed: 2.0
+  velocity_step: 0.05
+  echo_interval: 0.5
+
+robot_interface:
+  clip_actions: false
+  torque_limit_enabled: true
+  torque_limit_scale: 1.0
+  torque_limit_states:
+    - SCALEBFM
+    - SDK_A
+    - FIX
+    - ZERO
+  waist_control_status:
+    - STOP
+    - ZERO
+    - FIX
+    - SDK_A
+    - SCALEBFM
+  legs_control_status: []
+  arms_control_status:
+    - STOP
+    - ZERO
+    - FIX
+    - SDK_A
+    - SCALEBFM
+  left_arm_only_status: []
+  right_arm_only_status: []
+
+scalebfm:
+  deploy_json: deploy.json
+  onnx_path: policy.onnx
+  # Build on Thor: python3 scripts/build_scalebfm_engine.py --onnx sdk/policy/scalebfm/policy.onnx --platform jetson_thor
+  engine_path: policy_thor_fp16.engine
+  backend: auto                     # TensorRT .engine (FP16 + CUDA Graph) -> ORT TRT/CUDA -> ORT CPU
+  device_id: 0
+  use_cuda_graph: true
+  trt_fp16: true
+  ort_intra_threads: 2
+
+  # Control mode: 7 = WholeBody-14 (PICO + 2 ankle trackers full 24-joint skeleton),
+  #               4 = VR-5 (sparse 5-point), 2 = VR-3 (instant L1 fallback if ankles drop)
+  control_mode: 7
+  l1_fallback_mode: 2
+  l1_recover_hold_s: 0.5
+  l2_freeze_timeout_s: 0.30
+  l3_disconnect_timeout_s: 2.0
+
+  future_idx: [0, 1, 2, 3, 4, 10]
+  reference_forcing: true
+
+  require_fix_entry: true
+  max_entry_tilt_deg: 15.0
+  max_run_tilt_deg: 35.0
+  torque_limit_enabled: true
+  torque_limit_scale: 1.0
+  action_filter_enabled: false
+  action_filter_alpha: 0.35
+
+  teleop:
+    source: pico
+    transport: udp_json             # udp_json (PICO relay -> Thor) | sdk (native xrobotoolkit_sdk)
+    host: 0.0.0.0
+    port: 9765
+    quat_order: xyzw
+    ankle_timeout_s: 0.10
+    cpu_affinity: [2, 3]
+    retarget:
+      mode: direct_se3
+      input_frame: pico_yup
+      scale_factor: 1.0
+      auto_height_scale: true
+      remove_hip_yaw: true
+      filter_enabled: true
