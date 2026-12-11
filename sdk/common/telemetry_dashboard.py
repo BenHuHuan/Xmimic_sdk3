@@ -512,7 +512,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
             </div>
             <div class="body-stage">
-              <svg id="robotSvg" viewBox="0 0 260 322" width="246" height="278">
+              <svg id="robotSvg" viewBox="0 0 272 322" width="250" height="278">
                 <defs>
                   <linearGradient id="capGrad" x1="0" y1="0" x2="1" y2="0">
                     <stop offset="0%" stop-color="var(--capsule-fill)"/>
@@ -520,71 +520,81 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                     <stop offset="100%" stop-color="var(--capsule-fill)"/>
                   </linearGradient>
                 </defs>
-                <!-- Architectural Swiss elevation scale & datum -->
+                <!-- Architectural Swiss elevation scale & anatomical joint index -->
                 <g stroke="var(--border)" stroke-width="1" fill="var(--text-3)" font-family="ui-monospace,monospace" font-size="7.5">
-                  <line x1="18" y1="24" x2="18" y2="302"/>
-                  <line x1="14" y1="24" x2="22" y2="24"/><text x="4" y="21">1.7m</text>
-                  <line x1="15" y1="160" x2="21" y2="160"/><text x="4" y="157">0.9m</text>
-                  <line x1="14" y1="302" x2="246" y2="302" stroke-dasharray="2 3"/><text x="4" y="311">0.0m</text>
-                  <!-- Center symmetry axis -->
-                  <line x1="130" y1="12" x2="130" y2="304" stroke-dasharray="3 4" opacity="0.65"/>
+                  <line x1="16" y1="22" x2="16" y2="302"/>
+                  <line x1="12" y1="22" x2="20" y2="22"/><text x="3" y="19">1.7m</text>
+                  <line x1="13" y1="160" x2="19" y2="160"/><text x="3" y="157">0.9m</text>
+                  <line x1="12" y1="302" x2="256" y2="302" stroke-dasharray="2 3"/><text x="3" y="311">0.0m</text>
+                  <line x1="130" y1="12" x2="130" y2="304" stroke-dasharray="3 4" opacity="0.55"/>
+                </g>
+                <!-- Right-side quiet anatomical DoF callout labels -->
+                <g fill="var(--text-3)" font-family="ui-monospace,monospace" font-size="7.5" text-anchor="end">
+                  <text x="268" y="51">NECK 2</text>
+                  <text x="268" y="75">SHDR 3</text>
+                  <text x="268" y="131">ELB·WST</text>
+                  <text x="268" y="164">HIP 3</text>
+                  <text x="268" y="190">WRST 3</text>
+                  <text x="268" y="232">KNEE 1</text>
+                  <text x="268" y="290">ANK 2</text>
                 </g>
 
-                <!-- Sculpted MuJoCo-style Capsule Limbs (contour + inner body) -->
+                <!-- Sculpted MuJoCo-style Smooth Capsule Limbs (zero clutter on bones) -->
                 <g stroke="var(--capsule-stroke)" stroke-linecap="round" fill="none">
-                  <!-- Upper arms -->
-                  <line x1="80" y1="74" x2="57" y2="124" stroke-width="17"/>
-                  <line x1="180" y1="74" x2="203" y2="124" stroke-width="17"/>
-                  <!-- Forearms -->
-                  <line x1="57" y1="124" x2="43" y2="176" stroke-width="14"/>
-                  <line x1="203" y1="124" x2="217" y2="176" stroke-width="14"/>
-                  <!-- Thighs -->
-                  <line x1="100" y1="164" x2="96" y2="228" stroke-width="21"/>
-                  <line x1="160" y1="164" x2="164" y2="228" stroke-width="21"/>
-                  <!-- Shins -->
-                  <line x1="96" y1="228" x2="94" y2="288" stroke-width="17"/>
-                  <line x1="164" y1="228" x2="166" y2="288" stroke-width="17"/>
+                  <line x1="78" y1="74" x2="58" y2="128" stroke-width="16"/>
+                  <line x1="182" y1="74" x2="202" y2="128" stroke-width="16"/>
+                  <line x1="58" y1="128" x2="46" y2="182" stroke-width="13"/>
+                  <line x1="202" y1="128" x2="214" y2="182" stroke-width="13"/>
+                  <line x1="100" y1="164" x2="96" y2="230" stroke-width="20"/>
+                  <line x1="160" y1="164" x2="164" y2="230" stroke-width="20"/>
+                  <line x1="96" y1="230" x2="94" y2="288" stroke-width="16"/>
+                  <line x1="164" y1="230" x2="166" y2="288" stroke-width="16"/>
                 </g>
                 <g stroke="url(#capGrad)" stroke-linecap="round" fill="none">
-                  <line x1="80" y1="74" x2="57" y2="124" stroke-width="14.6"/>
-                  <line x1="180" y1="74" x2="203" y2="124" stroke-width="14.6"/>
-                  <line x1="57" y1="124" x2="43" y2="176" stroke-width="11.8"/>
-                  <line x1="203" y1="124" x2="217" y2="176" stroke-width="11.8"/>
-                  <line x1="100" y1="164" x2="96" y2="228" stroke-width="18.6"/>
-                  <line x1="160" y1="164" x2="164" y2="228" stroke-width="18.6"/>
-                  <line x1="96" y1="228" x2="94" y2="288" stroke-width="14.6"/>
-                  <line x1="164" y1="228" x2="166" y2="288" stroke-width="14.6"/>
+                  <line x1="78" y1="74" x2="58" y2="128" stroke-width="13.6"/>
+                  <line x1="182" y1="74" x2="202" y2="128" stroke-width="13.6"/>
+                  <line x1="58" y1="128" x2="46" y2="182" stroke-width="10.8"/>
+                  <line x1="202" y1="128" x2="214" y2="182" stroke-width="10.8"/>
+                  <line x1="100" y1="164" x2="96" y2="230" stroke-width="17.6"/>
+                  <line x1="160" y1="164" x2="164" y2="230" stroke-width="17.6"/>
+                  <line x1="96" y1="230" x2="94" y2="288" stroke-width="13.6"/>
+                  <line x1="164" y1="230" x2="166" y2="288" stroke-width="13.6"/>
                 </g>
 
                 <!-- Sculpted Torso, Waist, Pelvis, Head & Foot Capsules -->
                 <g fill="url(#capGrad)" stroke="var(--capsule-stroke)" stroke-width="1.2">
-                  <!-- Neck -->
-                  <rect x="122" y="42" width="16" height="18" rx="6"/>
-                  <!-- Head capsule + Braun visor -->
-                  <rect x="114" y="14" width="32" height="32" rx="14"/>
-                  <rect x="121" y="26" width="18" height="4" rx="2" fill="var(--text)" stroke="none" opacity="0.8"/>
+                  <!-- Neck collar -->
+                  <rect x="120" y="42" width="20" height="16" rx="6"/>
+                  <!-- Clean Braun Helmet Head (no googly eyes) -->
+                  <rect x="114" y="14" width="32" height="30" rx="14"/>
+                  <rect x="121" y="25" width="18" height="3.8" rx="1.9" fill="var(--text)" stroke="none" opacity="0.82"/>
                   <!-- Upper chest chassis -->
-                  <path d="M92 62 C92 56 97 54 103 54 L157 54 C163 54 168 56 168 62 L160 112 C159 117 154 120 148 120 L112 120 C106 120 101 117 100 112 Z"/>
-                  <!-- Waist articulated core -->
-                  <rect x="109" y="122" width="42" height="22" rx="9"/>
-                  <!-- Pelvis capsule block -->
-                  <rect x="93" y="146" width="74" height="26" rx="12"/>
-                  <!-- Hands -->
-                  <circle cx="40" cy="183" r="6.5"/>
-                  <circle cx="220" cy="183" r="6.5"/>
+                  <path d="M90 62 C90 56 96 54 102 54 L158 54 C164 54 170 56 170 62 L160 114 C159 119 154 122 148 122 L112 122 C106 122 101 119 100 114 Z"/>
+                  <!-- Articulated Waist Core -->
+                  <rect x="108" y="123" width="44" height="20" rx="8"/>
+                  <!-- Pelvis Shield -->
+                  <rect x="92" y="145" width="76" height="28" rx="12"/>
+                  <!-- Shoulder / Hip / Wrist spherical joint sockets -->
+                  <circle cx="78" cy="74" r="10.5"/>
+                  <circle cx="182" cy="74" r="10.5"/>
+                  <circle cx="46" cy="184" r="9.5"/>
+                  <circle cx="214" cy="184" r="9.5"/>
+                  <circle cx="100" cy="162" r="11"/>
+                  <circle cx="160" cy="162" r="11"/>
                   <!-- Articulated Foot Plates -->
                   <rect x="78" y="292" width="32" height="10" rx="5"/>
                   <rect x="150" y="292" width="32" height="10" rx="5"/>
                 </g>
                 <!-- Subtle chest CAD detail line -->
-                <line x1="106" y1="84" x2="154" y2="84" stroke="var(--capsule-stroke)" stroke-width="0.9" opacity="0.7"/>
-                <!-- Dynamic 31-Joint Telemetry Nodes -->
+                <line x1="106" y1="84" x2="154" y2="84" stroke="var(--capsule-stroke)" stroke-width="0.9" opacity="0.65"/>
+                <!-- Dynamic 31-Joint True-Anatomy Telemetry Clusters -->
                 <g id="svgJoints"></g>
               </svg>
               <div class="heat-legend num">
-                <span id="heatMin">25°C</span>
+                <span id="heatLabel" style="color:var(--text-2);font-weight:600">MOS°C</span>
+                <span id="heatMin">25°</span>
                 <div class="heat-bar"></div>
-                <span id="heatMax">70°C+</span>
+                <span id="heatMax">70°+</span>
               </div>
               <div id="bodyTip" class="hover-tip num">#54 l_knee · click any joint</div>
             </div>
@@ -829,14 +839,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 
 <script>
-// Precisely aligned with the sculpted Swiss CAD / MuJoCo Capsule Humanoid coordinates
+// True Tiangong 3 14-hub anatomical joint clusters (31 motors grouped at real mechanical sockets)
 const BODY_COORDS = [
-  [29, 123, 21, 'H1'], [30, 137, 21, 'H2'],
-  [15, 80, 74, 'LSP'], [16, 73, 89, 'LSR'], [17, 66, 106, 'LSY'], [18, 57, 124, 'LEL'], [19, 52, 144, 'LWY'], [20, 47, 162, 'LWP'], [21, 43, 176, 'LWR'],
-  [22, 180, 74, 'RSP'], [23, 187, 89, 'RSR'], [24, 194, 106, 'RSY'], [25, 203, 124, 'REL'], [26, 208, 144, 'RWY'], [27, 213, 162, 'RWP'], [28, 217, 176, 'RWR'],
-  [12, 130, 114, 'WY'], [13, 130, 130, 'WR'], [14, 130, 145, 'WP'],
-  [0, 100, 162, 'LHP'], [1, 93, 176, 'LHR'], [2, 103, 184, 'LHY'], [3, 96, 228, 'LKN'], [4, 88, 286, 'LA1'], [5, 100, 290, 'LA2'],
-  [6, 160, 162, 'RHP'], [7, 167, 176, 'RHR'], [8, 157, 184, 'RHY'], [9, 164, 228, 'RKN'], [10, 160, 290, 'RA1'], [11, 172, 286, 'RA2'],
+  // Neck / Head (2 DoF inside neck collar)
+  [29, 125.5, 49, 'H1'], [30, 134.5, 49, 'H2'],
+  // Left Shoulder 3-DoF spherical triad (P, R, Y) + Elbow (1) + Wrist 3-DoF triad (Y, P, R)
+  [15, 78, 69, 'LSP'], [16, 73.5, 77, 'LSR'], [17, 82.5, 77, 'LSY'],
+  [18, 58, 128, 'LEL'],
+  [19, 46, 179.5, 'LWY'], [20, 41.5, 187, 'LWP'], [21, 50.5, 187, 'LWR'],
+  // Right Shoulder 3-DoF spherical triad + Elbow (1) + Wrist 3-DoF triad
+  [22, 182, 69, 'RSP'], [23, 186.5, 77, 'RSR'], [24, 177.5, 77, 'RSY'],
+  [25, 202, 128, 'REL'],
+  [26, 214, 179.5, 'RWY'], [27, 218.5, 187, 'RWP'], [28, 209.5, 187, 'RWR'],
+  // Waist 3-DoF horizontal core (Yaw, Roll, Pitch)
+  [12, 120, 133, 'WY'], [13, 130, 133, 'WR'], [14, 140, 133, 'WP'],
+  // Left Leg: Hip 3-DoF spherical triad + Knee (1) + Parallel Ankle (2)
+  [0, 100, 157, 'LHP'], [1, 95, 165, 'LHR'], [2, 105, 165, 'LHY'],
+  [3, 96, 230, 'LKN'],
+  [4, 89.5, 287, 'LA1'], [5, 98.5, 287, 'LA2'],
+  // Right Leg: Hip 3-DoF spherical triad + Knee (1) + Parallel Ankle (2)
+  [6, 160, 157, 'RHP'], [7, 165, 165, 'RHR'], [8, 155, 165, 'RHY'],
+  [9, 164, 230, 'RKN'],
+  [10, 161.5, 287, 'RA1'], [11, 170.5, 287, 'RA2'],
 ];
 const QUICK_SLOTS = [
   [3, '#54 左膝'], [9, '#64 右膝'], [0, '#51 左髋'], [4, '#55 左踝'],
@@ -929,10 +953,10 @@ document.querySelectorAll('#heatSeg button').forEach(b => {
     document.querySelectorAll('#heatSeg button').forEach(x => x.classList.remove('active'));
     b.classList.add('active');
     heatMode = b.dataset.heat;
-    const mn = document.getElementById('heatMin'), mx = document.getElementById('heatMax');
-    if (heatMode === 'mos') { mn.textContent = '25°C'; mx.textContent = '70°C+'; }
-    else if (heatMode === 'curr') { mn.textContent = '0 A'; mx.textContent = '15 A+'; }
-    else { mn.textContent = '0 RPM'; mx.textContent = '40+'; }
+    const mn = document.getElementById('heatMin'), mx = document.getElementById('heatMax'), lb = document.getElementById('heatLabel');
+    if (heatMode === 'mos') { lb.textContent = 'MOS°C'; mn.textContent = '25°'; mx.textContent = '70°+'; }
+    else if (heatMode === 'curr') { lb.textContent = 'CURR'; mn.textContent = '0A'; mx.textContent = '15A+'; }
+    else { lb.textContent = 'RPM'; mn.textContent = '0'; mx.textContent = '40+'; }
     if (latestSnap) renderHumanoid(latestSnap);
   };
 });
@@ -1079,13 +1103,14 @@ function renderHumanoid(snap) {
     const m = motors[slot];
     const col = heatColor(m);
     const sel = (slot === selectedSlot);
+    const isSingle = (slot === 3 || slot === 9 || slot === 18 || slot === 25);
+    const r = sel ? (isSingle ? 5.8 : 4.6) : (isSingle ? 4.8 : 3.4);
     if (sel) {
-      // Swiss Braun Vermilion precision target reticle
-      html += `<circle cx="${x}" cy="${y}" r="11.5" fill="none" stroke="${pal.reticle}" stroke-width="1.5"/>`;
-      html += `<line x1="${x-15}" y1="${y}" x2="${x-12}" y2="${y}" stroke="${pal.reticle}" stroke-width="1.2"/>`;
-      html += `<line x1="${x+12}" y1="${y}" x2="${x+15}" y2="${y}" stroke="${pal.reticle}" stroke-width="1.2"/>`;
+      html += `<circle cx="${x}" cy="${y}" r="11" fill="none" stroke="${pal.reticle}" stroke-width="1.5"/>`;
+      html += `<line x1="${x-14.5}" y1="${y}" x2="${x-11.5}" y2="${y}" stroke="${pal.reticle}" stroke-width="1.2"/>`;
+      html += `<line x1="${x+11.5}" y1="${y}" x2="${x+14.5}" y2="${y}" stroke="${pal.reticle}" stroke-width="1.2"/>`;
     }
-    html += `<circle class="joint-node" data-slot="${slot}" cx="${x}" cy="${y}" r="${sel ? 5.6 : 4.2}" fill="${col}" stroke="${pal.bg}" stroke-width="1.6"/>`;
+    html += `<circle class="joint-node" data-slot="${slot}" cx="${x}" cy="${y}" r="${r}" fill="${col}" stroke="${pal.bg}" stroke-width="1.2"/>`;
   }
   g.innerHTML = html;
   g.querySelectorAll('.joint-node').forEach(node => {

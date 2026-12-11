@@ -787,21 +787,20 @@ class TelemetryTUIRenderer:
         od = snap.get("odometry") or {}
         pos = od.get("pos_xyz") or [None, None, None]
 
-        # MuJoCo Capsule-Sphere Mannequin: sculpted purely from spheres & rounded capsule dots
-        # 31 live motor spheres + subtle structural capsule spheres (`○`) giving solid humanoid volume
+        # True Tiangong 3 14-hub anatomical MuJoCo capsule-sphere mannequin (exact bilateral symmetry @ col 7!)
+        #   Neck(2) · Shdr(3+3) · Elbow(1+1) · Waist(3) · Hip(3+3) · Wrist(3+3) · Knee(1+1) · Ankle(2+2) = 31 DoF
         mannequin = [
-            f"        {s(29,'●')}{s(30,'●')}         {C_MUTED}HEAD{RST}",
-            f"     {s(15,'●')} {c}{c}{c}{c} {s(22,'●')}      {C_MUTED}SHDR{RST}",
-            f"    {s(16,'●')}  {c}{s(12,'●')}{c}  {s(23,'●')}     {C_MUTED}CHEST{RST}",
-            f"   {s(17,'●')}   {c}{s(13,'●')}{c}   {s(24,'●')}    {C_MUTED}WAIST{RST}",
-            f"  {s(18,'●')}    {c}{s(14,'●')}{c}    {s(25,'●')}   {C_MUTED}ELBOW{RST}",
-            f"  {s(19,'●')}   {s(0,'●')}{c}{c}{s(6,'●')}   {s(26,'●')}   {C_MUTED}HIP{RST}",
-            f" {s(20,'●')}{s(21,'●')}  {s(1,'●')}{s(2,'●')}  {s(8,'●')}{s(7,'●')}  {s(27,'●')}{s(28,'●')}  {C_MUTED}WRIST{RST}",
-            f"      {c}    {c}       {C_MUTED}THIGH{RST}",
-            f"      {s(3,'●')}    {s(9,'●')}       {C_MUTED}KNEE{RST}",
-            f"      {c}    {c}       {C_MUTED}SHIN{RST}",
-            f"     {s(4,'●')}{s(5,'●')}  {s(10,'●')}{s(11,'●')}      {C_MUTED}ANKLE{RST}",
-            f" {C_CLAY_HI}◎{RST} {BOLD}{C_TEXT}{sel_txt[:19]}{RST}",
+            f"      {c}{c}{c}         {C_MUTED}HEAD{RST}",
+            f"      {s(29)} {s(30)}         {C_MUTED}NECK·2{RST}",
+            f" {s(15)}{s(16)}{s(17)}  {c}{c}{c}  {s(22)}{s(23)}{s(24)}    {C_MUTED}SHDR·3{RST}",
+            f"  {c}   {c}{c}{c}   {c}     {C_MUTED}CHEST{RST}",
+            f"  {s(18)}   {s(12)}{s(13)}{s(14)}   {s(25)}     {C_MUTED}ELB·WST{RST}",
+            f"  {c} {s(0)}{s(1)}{s(2)} {s(6)}{s(7)}{s(8)} {c}     {C_MUTED}HIP·3{RST}",
+            f" {s(19)}{s(20)}{s(21)} {c}   {c} {s(26)}{s(27)}{s(28)}    {C_MUTED}WRST·3{RST}",
+            f"     {s(3)}   {s(9)}        {C_MUTED}KNEE·1{RST}",
+            f"     {c}   {c}        {C_MUTED}SHIN{RST}",
+            f"    {s(4)}{s(5)}   {s(10)}{s(11)}       {C_MUTED}ANK·2{RST}",
+            f"{C_MUTED}color={self.heat_mode.upper()} {C_CLAY_HI}◎{RST} {BOLD}{C_TEXT}{sel_txt[:13]}{RST}",
         ]
         out = make_claude_section("31-DOF CAPSULE", mannequin, width, right_meta=self.heat_mode)
 
