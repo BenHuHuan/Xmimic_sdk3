@@ -373,10 +373,12 @@ if a.target=='sim':
  if a.profile.startswith('scalebfm') and a.hil!='off':
   sys.path.insert(0,str(ROOT/'sdk'))
   from common.hil_telemetry_bridge import detect_real_hardware_endpoint
-  ep=None if a.dry_run and a.hil=='auto' else detect_real_hardware_endpoint(explicit_url=a.hil_url,timeout=0.65)
+  ep=detect_real_hardware_endpoint(explicit_url=a.hil_url,timeout=0.65)
   if ep is not None or a.hil in ('hybrid','shadow') or a.hil_url:
-   mj4_py=ROOT/'.venv-mj4/bin/python'
-   hil_py=str(mj4_py) if os.access(mj4_py,os.X_OK) else (str(Path('/home/huan/Xrobot3/.venv-mj4/bin/python')) if os.access('/home/huan/Xrobot3/.venv-mj4/bin/python',os.X_OK) else sys.executable)
+   mj4_candidates=[ROOT/'.venv-mj4/bin/python']
+   if os.environ.get('XMIGCS_MJ4_PYTHON'):mj4_candidates.insert(0,Path(os.environ['XMIGCS_MJ4_PYTHON']))
+   mj4_candidates.append(Path.home()/'Xrobot3/.venv-mj4/bin/python')
+   hil_py=next((str(c) for c in mj4_candidates if os.access(c,os.X_OK)),sys.executable)
    out=ROOT/'output'/(datetime.datetime.now().strftime('%Y%m%d_%H%M%S')+'_scalebfm_hil')
    hil_cmd=[hil_py,str(ROOT/'scripts/scalebfm_hil_sim.py'),'--hil',a.hil,'--teleop',a.teleop,'--out-dir',str(out)]
    if a.hil_url:hil_cmd+=['--hil-url',a.hil_url]
@@ -399,9 +401,13 @@ if a.target=='sim':
  use_mj4=(not use_raisim) and (mj_ver in ('4.0','dev'))
  if use_mj4:
   # Default: MuJoCo 4.0 core bindings rebuilt for the ROS Python (vendor/wheels); same SDK/DDS path.
-  python=str(ROOT/'.venv-mj4/bin/python')
-  if not os.access(python,os.X_OK):p.error(f'MuJoCo {mj_ver} needs .venv-mj4; run: bash scripts/setup_mujoco4_dev.sh (or pass --mujoco-version 3.3.7)')
-  env['VIRTUAL_ENV']=str(ROOT/'.venv-mj4');env['PATH']=str(ROOT/'.venv-mj4/bin')+os.pathsep+env.get('PATH','')
+  mj4_roots=[ROOT/'.venv-mj4']
+  if os.environ.get('XMIGCS_MJ4_PYTHON'):mj4_roots.insert(0,Path(os.environ['XMIGCS_MJ4_PYTHON']).resolve().parent.parent)
+  mj4_roots.append(Path.home()/'Xrobot3/.venv-mj4')
+  mj4_root=next((r for r in mj4_roots if os.access(r/'bin/python',os.X_OK)),None)
+  if mj4_root is None:p.error(f'MuJoCo {mj_ver} needs .venv-mj4; run: bash scripts/setup_mujoco4_dev.sh (or pass --mujoco-version 3.3.7)')
+  python=str(mj4_root/'bin/python')
+  env['VIRTUAL_ENV']=str(mj4_root);env['PATH']=str(mj4_root/'bin')+os.pathsep+env.get('PATH','')
  if use_raisim:
   if not a.dry_run:
    sys.path.insert(0,str(ROOT/'sdk/policy/sdk_a_to'))
