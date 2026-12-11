@@ -194,6 +194,7 @@ class ScaleBfmHilSimulator:
         onnx_path: Optional[Path] = None,
         engine_path: Optional[Path] = None,
         control_mode: Optional[int] = None,
+        max_run_tilt_deg: Optional[float] = None,
         ankle_backend: str = "auto",
         allow_mock_policy: bool = True,
         out_dir: Optional[Path] = None,
@@ -272,18 +273,22 @@ class ScaleBfmHilSimulator:
         )
         if self.control_mode_override is not None:
             self.fsm.set_requested_mode(self.control_mode_override)
+        if max_run_tilt_deg is not None:
+            self.fsm.max_run_tilt_deg = float(max_run_tilt_deg)
 
     def _init_backend(self) -> Any:
         policy_dir = self.sdk_root / "policy/scalebfm"
         onnx_p = self.onnx_path or (policy_dir / "policy.onnx")
         eng_p = self.engine_path or (policy_dir / "policy_fp16.engine")
         if (onnx_p and onnx_p.is_file()) or (eng_p and eng_p.is_file()):
-            return ScaleBfmInferenceBackend(
+            be = ScaleBfmInferenceBackend(
                 onnx_path=onnx_p if onnx_p.is_file() else None,
                 engine_path=eng_p if eng_p.is_file() else None,
-                backend="auto",
+                preference="auto",
                 ort_intra_threads=4,
             )
+            be.warmup(self.default_dof_pos)
+            return be
         if not self.allow_mock_policy:
             raise FileNotFoundError(
                 f"ScaleBFM ONNX/TensorRT policy not found at {onnx_p} or {eng_p}. "
@@ -393,6 +398,7 @@ class ScaleBfmHilSimulator:
         seconds: float = 5.0,
         viewer: bool = False,
         realtime: bool = False,
+        render_mp4: Optional[Path] = None,
         verbose: bool = True,
     ) -> HilRunSummary:
         hw_status: Optional[HilHardwareStatus] = None
@@ -400,25 +406,64 @@ class ScaleBfmHilSimulator:
             self.bridge.start()
             hw_status = self.bridge.populate_robot_data(self.robot_data)
 
-        # Initialize MuJoCo posture (from real robot if motors live, else neutral deploy_json pose)
+        # If using FileReplayTeleopSource, pre-warm 12 frames (240ms) into the causal ring buffer
+        # and run wall-clock paced (50 Hz) so `FSMStateScaleBFM`'s monotonic clock aligns 1:1.
+        is_file_replay = isinstance(self.teleop_source, FileReplayTeleopSource)
+        if is_file_replay:
+            now0 = time.monotonic()
+            for k in range(12):
+                self.teleop_source.push_next_frame(t_mono=now0 - (11 - k) * 0.02)
+            self.teleop_source.start()
+            realtime = True
+
+        # Initialize MuJoCo posture (from real robot if motors live, else motion clip frame 0 or neutral pose)
         self.mj_data.qpos[:] = 0.0
         self.mj_data.qvel[:] = 0.0
-        self.mj_data.qpos[0:3] = [0.0, 0.0, 0.98]
+        init_z = 0.92
+        init_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        init_dof = self.default_dof_pos.copy()
+
+        if is_file_replay and self.motion_npz and self.motion_npz.is_file():
+            try:
+                mdat = np.load(self.motion_npz)
+                if "body_pos_w" in mdat:
+                    init_z = float(mdat["body_pos_w"][0, 0, 2])
+                if "body_quat_wxyz" in mdat:
+                    init_quat = np.asarray(mdat["body_quat_wxyz"][0, 0], dtype=np.float64)
+                if "joint_pos" in mdat and mdat["joint_pos"].shape[1] == 29:
+                    init_dof = np.asarray(mdat["joint_pos"][0], dtype=np.float64)
+            except Exception:
+                pass
+
+        self.mj_data.qpos[0:3] = [0.0, 0.0, init_z]
         if hw_status and hw_status.imu_live and hasattr(self.robot_data, "sdk_a_pelvis_quat"):
             self.mj_data.qpos[3:7] = self.robot_data.sdk_a_pelvis_quat.astype(np.float64)
         else:
-            self.mj_data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+            self.mj_data.qpos[3:7] = init_quat
 
         if hw_status and hw_status.motors_live:
             self.mj_data.qpos[7:36] = self.robot_data.q_a_s_[6:35].copy()
         else:
-            self.mj_data.qpos[7:36] = self.default_dof_pos.copy()
+            self.mj_data.qpos[7:36] = init_dof
         self._mujoco.mj_forward(self.mj_model, self.mj_data)
 
         if self.hil_active_mode != "hil_shadow" or not (hw_status and hw_status.motors_live):
             self._sync_mujoco_to_robot_data()
 
         self.fsm.on_enter()
+
+        renderer = None
+        render_cam = None
+        rendered_frames: List[np.ndarray] = []
+        if render_mp4 is not None:
+            renderer = self._mujoco.Renderer(self.mj_model, height=480, width=640)
+            render_cam = self._mujoco.MjvCamera()
+            render_cam.type = self._mujoco.mjtCamera.mjCAMERA_TRACKING
+            pelvis_id = self._mujoco.mj_name2id(self.mj_model, self._mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+            render_cam.trackbodyid = pelvis_id if pelvis_id >= 0 else 1
+            render_cam.distance = 2.65
+            render_cam.azimuth = 135.0
+            render_cam.elevation = -14.0
 
         if verbose:
             if self.endpoint is not None:
@@ -494,7 +539,13 @@ class ScaleBfmHilSimulator:
                 self.fsm.run(self.robot_data.control_flag)
                 step_ms_list.append((time.perf_counter() - t_pol) * 1000.0)
 
-                # 3. Compute PD torque + real parallel-ankle IK/FK + ±50 Nm clamp
+                # 3. Compute 50 Hz parallel-ankle target IK + 500 Hz motor-level PD control
+                #    (matching real Tiangong 3 onboard motor-driver PD loop + ±50 Nm ankle motor clamp)
+                q_des = self.robot_data.q_d_s_[6:35].copy()
+                qd_des = self.robot_data.q_dot_d_s_[6:35].copy()
+                kp = self.robot_data.joint_kp_s_[:29].copy()
+                kd = self.robot_data.joint_kd_s_[:29].copy()
+
                 tau_s, q_p_cmd, ankle_us = self._compute_pd_and_parallel_ankle_cmd()
                 ankle_us_list.append(ankle_us)
 
@@ -506,15 +557,26 @@ class ScaleBfmHilSimulator:
                         self.mj_data.qpos[3:7] = self.robot_data.sdk_a_pelvis_quat.astype(np.float64)
                     self._mujoco.mj_forward(self.mj_model, self.mj_data)
                 else:
-                    # Closed-loop 500 Hz MuJoCo physics (10 substeps per 20 ms control step)
-                    self.mj_data.ctrl[:29] = tau_s
-                    for _ in range(10):
+                    # Closed-loop 500 Hz MuJoCo physics with 500 Hz motor-firmware PD + effort clamp
+                    for sub in range(10):
+                        q_sub = self.mj_data.qpos[7:36]
+                        qd_sub = self.mj_data.qvel[6:35]
+                        tau_sub = np.clip(kp * (q_des - q_sub) + kd * (qd_des - qd_sub), -self.effort_limits, self.effort_limits)
+                        if sub == 0:
+                            # Apply real parallel-ankle ±50 Nm pair clamp on ankle torques
+                            for k, idx in enumerate(self.ANKLE_SLOTS):
+                                tau_sub[idx] = tau_s[idx]
+                        self.mj_data.ctrl[:29] = tau_sub
                         self._mujoco.mj_step(self.mj_model, self.mj_data)
+                    tau_s = tau_sub
 
                 if mj_viewer is not None:
                     if not mj_viewer.is_running():
                         break
                     mj_viewer.sync()
+                if renderer is not None:
+                    renderer.update_scene(self.mj_data, camera=render_cam)
+                    rendered_frames.append(renderer.render().copy())
 
                 # Check FSM safety fallback
                 fb = getattr(self.fsm, "_force_fallback_state", None)
@@ -551,6 +613,29 @@ class ScaleBfmHilSimulator:
                 self.teleop_source.stop()
             except Exception:
                 pass
+            if renderer is not None:
+                try:
+                    renderer.close()
+                except Exception:
+                    pass
+            if render_mp4 is not None and rendered_frames:
+                import subprocess
+
+                mp4_p = Path(render_mp4)
+                mp4_p.parent.mkdir(parents=True, exist_ok=True)
+                fh, fw = rendered_frames[0].shape[:2]
+                cmd = [
+                    "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+                    "-s", f"{fw}x{fh}", "-pix_fmt", "rgb24", "-r", "50",
+                    "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-crf", "20", "-movflags", "+faststart", str(mp4_p),
+                ]
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                assert proc.stdin is not None
+                for fr in rendered_frames:
+                    proc.stdin.write(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
+                proc.stdin.close()
+                proc.wait(timeout=30)
             if self.bridge is not None:
                 self.bridge.stop()
 
@@ -578,7 +663,7 @@ class ScaleBfmHilSimulator:
             hardware_motors_live=bool(hw_status and hw_status.motors_live),
             hardware_imu_live=bool(hw_status and hw_status.imu_live),
             hardware_battery_pct=hw_status.battery_pct if hw_status else None,
-            policy_backend=getattr(self.backend, "backend_name", type(self.backend).__name__),
+            policy_backend=getattr(self.backend, "active_backend", getattr(self.backend, "backend_name", type(self.backend).__name__)),
             ankle_backend=self.ankle_backend_name,
             teleop_source=self.teleop_source.health().source_name,
             control_mode=BFM_MODE_NAMES[self.fsm.active_mode],
