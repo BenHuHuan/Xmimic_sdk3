@@ -636,13 +636,23 @@ class TelemetryTUIRenderer:
             self.paused = not self.paused
         return True
 
-    def _sphere(self, motors: List[Dict[str, Any]], slot: int, glyph: str = "●") -> str:
-        """Render a single MuJoCo capsule-mannequin sphere node."""
-        m = motors[slot] if 0 <= slot < len(motors) else None
-        col = heat_color(m, self.heat_mode)
-        if slot == self.selected_slot:
+    def _joint_node(self, motors: List[Dict[str, Any]], slots: Tuple[int, ...]) -> str:
+        """Render a single clean anatomical skeleton node aggregating its 1-3 motor DoFs."""
+        if self.selected_slot in slots:
             return f"{BOLD}{C_CLAY_HI}◎{RST}"
-        return f"{col}{glyph}{RST}"
+        valid = [motors[i] for i in slots if 0 <= i < len(motors)]
+        if not valid:
+            return f"{C_RULE}●{RST}"
+        # Pick worst/most-active motor in this joint hub for lossless fault/heat visibility
+        def _score(m: Dict[str, Any]) -> Tuple[int, float]:
+            err = 1 if m.get("error") else 0
+            if self.heat_mode == "mos":
+                return (err, float(m.get("mos_temp_c") or m.get("temp_c") or 0.0))
+            if self.heat_mode == "curr":
+                return (err, abs(float(m.get("current_a") or 0.0)))
+            return (err, abs(float(m.get("rpm") or 0.0)))
+        worst = max(valid, key=_score)
+        return f"{heat_color(worst, self.heat_mode)}●{RST}"
 
     def _render_header(self, snap: Optional[Dict[str, Any]], history: List[Dict[str, Any]], meta: Dict[str, Any], width: int) -> List[str]:
         """Claude-Code signature compact rounded top banner card."""
@@ -770,10 +780,10 @@ class TelemetryTUIRenderer:
         )
 
     def _render_left_column(self, snap: Dict[str, Any], width: int) -> List[str]:
-        """MuJoCo-inspired articulated capsule-sphere 31-DoF mannequin (ZERO stick lines!) + attitude/ankles/SLAM."""
+        """Clean 14-joint connected humanoid skeleton (aggregating all 31 DoFs) + attitude/ankles/SLAM."""
         m = snap.get("motors") or []
-        s = lambda slot, g="●": self._sphere(m, slot, g)
-        c = f"{C_RULE}○{RST}"  # Neutral structural capsule link sphere (like MuJoCo torso/limb capsules)
+        j = lambda *slots: self._joint_node(m, slots)
+        b = C_RULE  # quiet hairline bone connectors
         sel = m[self.selected_slot] if 0 <= self.selected_slot < len(m) else None
         sel_txt = f"#{sel['id']} {sel['name']}" if sel else f"Slot {self.selected_slot}"
 
@@ -787,22 +797,22 @@ class TelemetryTUIRenderer:
         od = snap.get("odometry") or {}
         pos = od.get("pos_xyz") or [None, None, None]
 
-        # True Tiangong 3 14-hub anatomical MuJoCo capsule-sphere mannequin (exact bilateral symmetry @ col 7!)
-        #   Neck(2) · Shdr(3+3) · Elbow(1+1) · Waist(3) · Hip(3+3) · Wrist(3+3) · Knee(1+1) · Ankle(2+2) = 31 DoF
+        # Clean bilateral 14-joint connected skeleton (1 node per anatomical joint, 0 creepy dot clusters!)
         mannequin = [
-            f"      {c}{c}{c}         {C_MUTED}HEAD{RST}",
-            f"      {s(29)} {s(30)}         {C_MUTED}NECK·2{RST}",
-            f" {s(15)}{s(16)}{s(17)}  {c}{c}{c}  {s(22)}{s(23)}{s(24)}    {C_MUTED}SHDR·3{RST}",
-            f"  {c}   {c}{c}{c}   {c}     {C_MUTED}CHEST{RST}",
-            f"  {s(18)}   {s(12)}{s(13)}{s(14)}   {s(25)}     {C_MUTED}ELB·WST{RST}",
-            f"  {c} {s(0)}{s(1)}{s(2)} {s(6)}{s(7)}{s(8)} {c}     {C_MUTED}HIP·3{RST}",
-            f" {s(19)}{s(20)}{s(21)} {c}   {c} {s(26)}{s(27)}{s(28)}    {C_MUTED}WRST·3{RST}",
-            f"     {s(3)}   {s(9)}        {C_MUTED}KNEE·1{RST}",
-            f"     {c}   {c}        {C_MUTED}SHIN{RST}",
-            f"    {s(4)}{s(5)}   {s(10)}{s(11)}       {C_MUTED}ANK·2{RST}",
-            f"{C_MUTED}color={self.heat_mode.upper()} {C_CLAY_HI}◎{RST} {BOLD}{C_TEXT}{sel_txt[:13]}{RST}",
+            f"        {j(29,30)}         {C_MUTED}HEAD{RST}",
+            f"        {b}│{RST}",
+            f"   {j(15,16,17)}{b}────┼────{RST}{j(22,23,24)}    {C_MUTED}SHDR{RST}",
+            f"  {b}╱     │     ╲{RST}",
+            f" {j(18)}      {j(12,13,14)}      {j(25)}  {C_MUTED}ELB·WST{RST}",
+            f" {b}│     ╱ ╲     │{RST}",
+            f" {j(19,20,21)}    {j(0,1,2)}   {j(6,7,8)}    {j(26,27,28)}  {C_MUTED}WRST·HIP{RST}",
+            f"      {b}│   │{RST}",
+            f"      {j(3)}   {j(9)}       {C_MUTED}KNEE{RST}",
+            f"      {b}│   │{RST}",
+            f"      {j(4,5)}   {j(10,11)}       {C_MUTED}ANKLE{RST}",
+            f"{C_MUTED}{self.heat_mode.upper()}{RST} {C_CLAY_HI}◎{RST} {BOLD}{C_TEXT}{sel_txt[:16]}{RST}",
         ]
-        out = make_claude_section("31-DOF CAPSULE", mannequin, width, right_meta=self.heat_mode)
+        out = make_claude_section("31-DOF SKELETON", mannequin, width, right_meta=self.heat_mode)
 
         half_w = max(3, min(6, (width - 14) // 2))
         att = [
