@@ -49,9 +49,11 @@ def main() -> int:
     parser.add_argument("--onnx", type=Path, default=None, help="ScaleBFM ONNX policy path (default sdk/policy/scalebfm/policy.onnx)")
     parser.add_argument("--engine", type=Path, default=None, help="ScaleBFM TensorRT .engine path")
     parser.add_argument("--mode", type=int, default=None, choices=range(8), help="ScaleBFM control mode 0..7 (default from config: 7=WholeBody-14)")
+    parser.add_argument("--max-run-tilt", type=float, default=None, help="Override FSM max_run_tilt_deg (e.g. 75 for deep kneeling)")
     parser.add_argument("--ankle-backend", choices=("auto", "cpp", "python"), default="auto", help="Parallel ankle solver backend")
     parser.add_argument("--seconds", type=float, default=5.0, help="Simulation duration in seconds (default 5.0; ignored until viewer closes if --seconds 0)")
     parser.add_argument("--viewer", action="store_true", help="Open interactive 3D MuJoCo viewer")
+    parser.add_argument("--render-mp4", type=Path, default=None, help="Record 50 Hz offscreen MuJoCo MP4 video")
     parser.add_argument("--realtime", action="store_true", help="Pace simulation at 1x real time")
     parser.add_argument("--out-dir", type=Path, default=None, help="Directory to save 50 Hz HIL telemetry (.npz + .json)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary on exit")
@@ -68,10 +70,17 @@ def main() -> int:
         onnx_path=args.onnx,
         engine_path=args.engine,
         control_mode=args.mode,
+        max_run_tilt_deg=args.max_run_tilt,
         ankle_backend=args.ankle_backend,
         out_dir=args.out_dir,
     )
-    summary = sim.run(seconds=seconds, viewer=args.viewer, realtime=args.realtime, verbose=not args.json)
+    summary = sim.run(
+        seconds=seconds,
+        viewer=args.viewer,
+        realtime=args.realtime,
+        render_mp4=args.render_mp4,
+        verbose=not args.json,
+    )
     if args.json:
         print(json.dumps(asdict(summary), indent=2, ensure_ascii=False))
     else:
