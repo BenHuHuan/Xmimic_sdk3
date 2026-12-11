@@ -18,6 +18,11 @@ else
     echo "Warning: No standard ROS2 installation found (/opt/ros/jazzy, /opt/ros/humble, or /home/ubuntu/xos)" >&2
 fi
 
+# Source onboard Jetson Thor/Orin vendor ROS2 message overlay (bodyctrl_msgs) if present
+if [[ -f /opt/humanoid/install/setup.bash ]]; then
+    source /opt/humanoid/install/setup.bash
+fi
+
 export XMIGCS_ROOT="$TG_ROOT/sdk"
 
 # Add vendor unpacked ROS packages if present
