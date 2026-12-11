@@ -1,11 +1,8 @@
-"""Ultra-minimalist Swiss-precision real-time web telemetry cockpit for Tiangong 3 (Xmimic_sdk3).
+"""Swiss High-Design (International Typographic / Braun) Real-Time Web Telemetry Cockpit for Tiangong 3.
 
 SAFETY GUARANTEE:
   Strictly READ-ONLY HTTP server (GET endpoints only, ZERO motor/control actions).
-  Uses Python stdlib `http.server` + Server-Sent Events (`/api/stream`) with an
-  embedded offline dark-mode minimalist cockpit UI — explicit X-timestamp & Y-numeric
-  multi-trace time-series plots, 31-DoF SVG digital twin, HiDPI attitude/ankle gauges,
-  rate-aware timestamp sync diagnostics, and wireless flight-log backhaul.
+  Zero external dependencies (Python stdlib `http.server` + Delta SSE).
 """
 
 from __future__ import annotations
@@ -35,121 +32,136 @@ def _json_clean(obj: Any) -> Any:
 
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="swiss">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tiangong 3 · Telemetry</title>
+<title>Tiangong 3 · Swiss Telemetry</title>
 <style>
-  :root {
-    --bg: #08090b;
-    --bg-panel: #0c0e12;
-    --card: #0e1015;
-    --card-hi: #14171e;
-    --surface: #090b0f;
-    --border: #1d2129;
-    --border-hi: #343b48;
-    --text: #f3f5f8;
-    --text-2: #9099a6;
-    --text-3: #596270;
-    --ice: #e2e8f0;
-    --cyan: #38bdf8;
-    --emerald: #34d399;
-    --amber: #fbbf24;
-    --coral: #fb7185;
-    --rose: #ef4444;
-    --violet: #a78bfa;
-    --radius: 6px;
+  /* Swiss International / Braun High-Design Palette (Default Light Studio Paper) */
+  :root, [data-theme="swiss"] {
+    --bg: #f2f0ea;
+    --bg-panel: #f8f7f3;
+    --card: #ffffff;
+    --card-hi: #f2f0ea;
+    --surface: #faf9f5;
+    --border: #e3e0d7;
+    --border-hi: #141413;
+    --text: #141413;
+    --text-2: #5b5953;
+    --text-3: #96938a;
+    --accent: #e5481f;       /* Braun Signal Vermilion */
+    --cobalt: #1b5cd6;       /* Swiss International Blue */
+    --forest: #128258;       /* Instrument Emerald */
+    --ochre: #c4820e;        /* Braun Ochre */
+    --violet: #6d52c9;
+    --err: #d92d20;
+    --capsule-fill: #e7e4dc;
+    --capsule-stroke: #c4c0b5;
+    --capsule-hi: rgba(255,255,255,0.72);
+    --radius: 4px;
   }
+  /* Optional High-Contrast Charcoal Dark Mode */
+  [data-theme="dark"] {
+    --bg: #111214;
+    --bg-panel: #151619;
+    --card: #181a1e;
+    --card-hi: #22252b;
+    --surface: #131417;
+    --border: #282b32;
+    --border-hi: #e8e6df;
+    --text: #f4f3ee;
+    --text-2: #a5a39c;
+    --text-3: #6e6c66;
+    --accent: #e07a5f;
+    --cobalt: #7dd3fc;
+    --forest: #6ee7b7;
+    --ochre: #fbbf24;
+    --violet: #c4b5fd;
+    --err: #f87171;
+    --capsule-fill: #24272e;
+    --capsule-stroke: #3c414d;
+    --capsule-hi: rgba(255,255,255,0.08);
+  }
+
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
     background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-family: "Helvetica Neue", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif;
     font-size: 12.5px;
-    line-height: 1.45;
+    line-height: 1.42;
     display: flex;
     overflow: hidden;
     -webkit-font-smoothing: antialiased;
   }
   .num {
-    font-family: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    font-family: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums;
   }
   ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: #262b35; border-radius: 3px; }
-  ::-webkit-scrollbar-thumb:hover { background: #3b4252; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 
-  /* Minimalist Hairline Sidebar */
+  /* Swiss Modular Left Rail */
   .sidebar {
-    width: 196px; flex-shrink: 0;
+    width: 204px; flex-shrink: 0;
     background: var(--bg-panel);
     border-right: 1px solid var(--border);
     display: flex; flex-direction: column;
-    padding: 14px 10px 12px;
+    padding: 18px 14px 14px;
   }
   .logo {
-    display: flex; align-items: center; gap: 10px;
-    padding: 2px 6px 14px; border-bottom: 1px solid var(--border); margin-bottom: 12px;
+    padding-bottom: 16px; border-bottom: 2px solid var(--text); margin-bottom: 16px;
   }
-  .logo-mark {
-    width: 28px; height: 28px; border-radius: 5px; flex-shrink: 0;
-    border: 1px solid var(--border-hi); background: var(--surface);
-    display: flex; align-items: center; justify-content: center;
-    font-weight: 700; font-size: 11.5px; color: var(--text); letter-spacing: 0.02em;
-  }
-  .logo-title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; color: var(--text); }
-  .logo-sub { font-size: 10.5px; color: var(--text-3); margin-top: 1px; }
+  .logo-top { display: flex; align-items: center; justify-content: space-between; }
+  .logo-title { font-weight: 700; font-size: 16px; letter-spacing: -0.035em; color: var(--text); }
+  .logo-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .logo-sub { font-size: 10px; text-transform: uppercase; letter-spacing: 0.12em; color: var(--text-3); margin-top: 3px; }
 
   .nav-group-label {
-    font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em;
-    color: var(--text-3); padding: 0 8px 6px;
+    font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.12em;
+    color: var(--text-3); padding: 0 4px 8px;
   }
   .nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
   .nav-item {
     position: relative;
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 7px 9px; border-radius: 5px; cursor: pointer;
-    color: var(--text-2); font-weight: 500; transition: background 0.12s, color 0.12s;
+    padding: 8px 8px; border-radius: var(--radius); cursor: pointer;
+    color: var(--text-2); font-weight: 500; transition: background 0.1s, color 0.1s;
     user-select: none;
   }
-  .nav-item-l { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .nav-ico { width: 14px; height: 14px; flex-shrink: 0; opacity: 0.65; }
-  .nav-item:hover { background: rgba(255,255,255,0.03); color: var(--text); }
-  .nav-item:hover .nav-ico { opacity: 0.95; }
+  .nav-item-l { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .nav-idx { font-size: 10px; color: var(--text-3); width: 14px; }
+  .nav-item:hover { background: var(--card-hi); color: var(--text); }
   .nav-item.active {
-    background: var(--card-hi); color: var(--text); font-weight: 600;
+    background: var(--text); color: var(--card); font-weight: 600;
   }
-  .nav-item.active::before {
-    content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px;
-    background: var(--text);
-  }
-  .nav-item.active .nav-ico { opacity: 1; color: var(--text); }
+  .nav-item.active .nav-idx { color: var(--accent); }
   .nav-badge {
-    font-size: 10px; padding: 1px 6px; border-radius: 4px; font-weight: 500;
-    background: transparent; border: 1px solid var(--border); color: var(--text-3);
+    font-size: 10px; padding: 1px 5px; border-radius: 2px; font-weight: 600;
+    color: var(--text-3);
   }
-  .nav-item.active .nav-badge { border-color: var(--border-hi); color: var(--text-2); }
-  .nav-badge.warn { border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+  .nav-item.active .nav-badge { color: var(--card); opacity: 0.85; }
+  .nav-badge.warn { color: var(--accent); }
 
   .sidebar-footer {
-    border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px;
+    border-top: 1px solid var(--border); padding-top: 12px; margin-top: 10px;
     font-size: 10.5px; color: var(--text-3);
   }
   .rec-box {
     display: flex; align-items: center; gap: 8px;
-    padding: 7px 8px; border-radius: 5px;
-    background: var(--surface); border: 1px solid var(--border);
-    margin-bottom: 8px; color: var(--text-2);
+    padding: 8px 9px; border-radius: var(--radius);
+    background: var(--card); border: 1px solid var(--border);
+    margin-bottom: 9px;
   }
-  .rec-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--rose); animation: pulse 1.6s infinite; }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
-  .kbd-hint { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; font-size: 10px; color: var(--text-3); }
+  .rec-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--accent); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.25; } }
+  .kbd-hint { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; font-size: 9.5px; color: var(--text-3); }
   .kbd {
-    display: inline-block; padding: 0 4px; border-radius: 3px;
-    background: var(--surface); border: 1px solid var(--border);
+    display: inline-block; padding: 0 4px; border-radius: 2px;
+    background: var(--card); border: 1px solid var(--border);
     color: var(--text-2); font-family: ui-monospace, monospace; font-size: 9.5px;
   }
 
@@ -158,66 +170,61 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .header {
     height: 48px; flex-shrink: 0;
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 0 18px; background: var(--bg-panel);
+    padding: 0 20px; background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
   }
   .header-left, .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .live-chip {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;
-    background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    padding: 3px 8px; border-radius: 2px; font-size: 11px; font-weight: 700; letter-spacing: 0.03em;
+    background: var(--card); border: 1px solid var(--border); color: var(--text);
   }
-  .live-chip .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); }
-  .live-chip.off { border-color: rgba(239,68,68,0.4); color: #fca5a5; }
-  .live-chip.off .live-dot { background: var(--rose); }
+  .live-chip .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--forest); }
+  .live-chip.off { border-color: var(--err); color: var(--err); }
+  .live-chip.off .live-dot { background: var(--err); }
 
   .chip {
     display: inline-flex; align-items: center; gap: 4px;
-    padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 500;
+    padding: 3px 7px; border-radius: 2px; font-size: 10.5px; font-weight: 600;
     background: transparent; border: 1px solid var(--border); color: var(--text-2);
   }
-  .chip.ok { color: var(--text-2); }
-  .chip.warn { border-color: rgba(251,191,36,0.4); color: var(--amber); }
-  .chip.err { border-color: rgba(239,68,68,0.45); color: #fca5a5; background: rgba(239,68,68,0.08); }
-  .chip.info { color: var(--text-2); }
+  .chip.ok { color: var(--forest); border-color: rgba(18,130,88,0.28); }
+  .chip.warn { color: var(--ochre); border-color: rgba(196,130,14,0.35); }
+  .chip.err { color: #fff; background: var(--err); border-color: var(--err); }
 
   .btn {
-    cursor: pointer; padding: 4px 9px; border-radius: 4px; font-size: 11.5px; font-weight: 500;
-    background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
-    text-decoration: none; transition: border-color 0.12s, color 0.12s; display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; padding: 4px 9px; border-radius: 2px; font-size: 11px; font-weight: 600;
+    background: var(--card); border: 1px solid var(--border); color: var(--text-2);
+    text-decoration: none; transition: all 0.1s; display: inline-flex; align-items: center; gap: 5px;
   }
   .btn:hover { border-color: var(--border-hi); color: var(--text); }
-  .btn.active { border-color: var(--text-2); color: var(--text); background: var(--card-hi); }
+  .btn.active { background: var(--text); border-color: var(--text); color: var(--card); }
 
-  /* Alert ribbon */
   .alert-ribbon {
     display: none; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 6px 18px; font-size: 11.5px; font-weight: 500;
-    border-bottom: 1px solid rgba(251,191,36,0.3);
-    background: rgba(251,191,36,0.07); color: #fde68a;
+    padding: 7px 20px; font-size: 11.5px; font-weight: 600;
+    border-bottom: 1px solid var(--ochre);
+    background: rgba(196,130,14,0.12); color: var(--ochre);
   }
   .alert-ribbon.show { display: flex; }
-  .alert-ribbon.crit {
-    border-bottom-color: rgba(239,68,68,0.4);
-    background: rgba(239,68,68,0.10); color: #fecaca;
-  }
+  .alert-ribbon.crit { border-bottom-color: var(--err); background: var(--err); color: #fff; }
 
-  .content { flex: 1; overflow-y: auto; padding: 14px 18px 24px; }
+  .content { flex: 1; overflow-y: auto; padding: 14px 20px 24px; }
   .view { display: none; }
   .view.active { display: block; }
 
-  /* Grids & Hairline Cards */
+  /* Swiss Modular Grids */
   .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
-  .hero-grid { display: grid; grid-template-columns: 266px 248px 1fr; gap: 10px; margin-bottom: 10px; }
-  .row-2 { display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .hero-grid { display: grid; grid-template-columns: 282px 244px 1fr; gap: 10px; margin-bottom: 10px; }
+  .row-2 { display: grid; grid-template-columns: 1.48fr 1fr; gap: 10px; margin-bottom: 10px; }
   .row-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
   @media (max-width: 1320px) {
-    .hero-grid { grid-template-columns: 260px 1fr; }
+    .hero-grid { grid-template-columns: 274px 1fr; }
     .hero-grid > :nth-child(3) { grid-column: 1 / -1; }
   }
   @media (max-width: 980px) {
-    .sidebar { width: 58px; padding: 12px 6px; }
-    .logo-text, .nav-label, .nav-badge, .nav-group-label, .sidebar-footer { display: none; }
+    .sidebar { width: 56px; padding: 12px 6px; }
+    .logo-sub, .nav-label, .nav-badge, .nav-group-label, .sidebar-footer { display: none; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .hero-grid, .row-2, .row-eq { grid-template-columns: 1fr; }
   }
@@ -226,180 +233,169 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 12px 14px;
+    padding: 13px 15px;
     position: relative;
     overflow: hidden;
     min-width: 0;
   }
   .card-hd {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    margin-bottom: 9px;
+    margin-bottom: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--border);
   }
   .card-title {
-    font-size: 11px; font-weight: 600; color: var(--text-2);
-    text-transform: uppercase; letter-spacing: 0.06em;
+    font-size: 10.5px; font-weight: 700; color: var(--text);
+    text-transform: uppercase; letter-spacing: 0.09em;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .card-title::before {
+    content: ""; width: 5px; height: 5px; background: var(--accent); display: inline-block;
   }
   .card-meta { font-size: 10.5px; color: var(--text-3); }
 
+  .kpi-card { padding: 12px 15px; }
+  .kpi-card .card-hd { margin-bottom: 8px; padding-bottom: 0; border-bottom: none; }
+  .kpi-card .card-title { color: var(--text-2); }
+  .kpi-card .card-title::before { display: none; }
   .kpi-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
-  .kpi-val { font-size: 21px; font-weight: 600; letter-spacing: -0.03em; color: var(--text); line-height: 1.15; white-space: nowrap; }
-  .kpi-sub { font-size: 11px; color: var(--text-3); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  canvas.spark { width: 68px; height: 28px; display: block; flex-shrink: 0; }
-  .kpi-bar-wrap { width: 100%; height: 3px; background: #1a1e26; margin-top: 8px; overflow: hidden; }
+  .kpi-val { font-size: 23px; font-weight: 700; letter-spacing: -0.04em; color: var(--text); line-height: 1.1; white-space: nowrap; }
+  .kpi-sub { font-size: 10.5px; color: var(--text-3); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  canvas.spark { width: 68px; height: 26px; display: block; flex-shrink: 0; }
+  .kpi-bar-wrap { width: 100%; height: 4px; background: var(--bg); margin-top: 8px; overflow: hidden; }
   .kpi-bar-fill { height: 100%; transition: width 0.25s ease; }
 
-  .seg { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 1px; gap: 1px; }
+  .seg { display: inline-flex; background: var(--bg); border: 1px solid var(--border); border-radius: 2px; padding: 1px; gap: 1px; }
   .seg button {
-    border: none; background: transparent; color: var(--text-3); cursor: pointer;
-    padding: 2px 7px; border-radius: 3px; font-size: 10.5px; font-weight: 500; white-space: nowrap;
+    border: none; background: transparent; color: var(--text-2); cursor: pointer;
+    padding: 2px 7px; border-radius: 2px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
   }
-  .seg button:hover { color: var(--text-2); }
-  .seg button.active { background: var(--card-hi); color: var(--text); font-weight: 600; }
+  .seg button:hover { color: var(--text); }
+  .seg button.active { background: var(--text); color: var(--card); }
 
-  /* Minimalist Humanoid SVG container */
+  /* Sculpted Swiss CAD / MuJoCo Capsule Humanoid Stage */
   .body-stage {
     position: relative; display: flex; flex-direction: column; align-items: center; justify-content: space-between;
     background: var(--surface);
-    border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px 8px; min-height: 326px;
+    border: 1px solid var(--border); border-radius: 3px; padding: 6px 8px 8px; min-height: 334px;
   }
-  .joint-node { cursor: pointer; }
-  .joint-node:hover { stroke: #fff; stroke-width: 2px; }
-  .joint-node.selected { stroke: #fff; stroke-width: 2.2px; }
+  .joint-node { cursor: pointer; transition: r 0.1s; }
+  .joint-node:hover { stroke: var(--text); stroke-width: 2px; }
   .heat-legend {
-    width: 100%; display: flex; align-items: center; gap: 8px; padding: 2px 4px 0;
-    font-size: 10px; color: var(--text-3);
+    width: 100%; display: flex; align-items: center; gap: 8px; padding: 4px 4px 0;
+    font-size: 9.5px; color: var(--text-3);
   }
   .heat-bar {
-    flex: 1; height: 3px; border-radius: 2px;
-    background: linear-gradient(90deg, #34d399 0%, #38bdf8 38%, #fbbf24 72%, #ef4444 100%);
+    flex: 1; height: 4px; border-radius: 1px;
+    background: linear-gradient(90deg, #128258 0%, #1b5cd6 38%, #c4820e 72%, #e5481f 100%);
   }
   .hover-tip {
-    width: 100%; margin-top: 6px;
-    border-top: 1px solid var(--border);
-    padding: 5px 4px 0; font-size: 10.5px; color: var(--text-2); text-align: center;
+    width: 100%; margin-top: 6px; border-top: 1px solid var(--border);
+    padding: 5px 4px 0; font-size: 10.5px; color: var(--text); font-weight: 500; text-align: center;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
   /* Canvas Plots */
-  canvas.plot { width: 100%; display: block; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); }
-  .plot-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 7px; }
+  canvas.plot { width: 100%; display: block; border-radius: 2px; background: var(--surface); border: 1px solid var(--border); }
+  .plot-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
   .quick-pills, .series-pills { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   .qbtn {
-    cursor: pointer; font-size: 10.5px; padding: 2px 7px; border-radius: 4px;
-    background: transparent; border: 1px solid var(--border); color: var(--text-3);
+    cursor: pointer; font-size: 10px; padding: 2px 7px; border-radius: 2px; font-weight: 600;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
   }
   .qbtn:hover { border-color: var(--border-hi); color: var(--text); }
-  .qbtn.active { background: var(--card-hi); border-color: var(--text-2); color: var(--text); font-weight: 600; }
+  .qbtn.active { background: var(--text); border-color: var(--text); color: var(--card); }
 
   .spill {
-    cursor: pointer; font-size: 10.5px; padding: 2px 7px; border-radius: 4px; font-weight: 500;
-    border: 1px solid var(--border); background: transparent; color: var(--text-3);
+    cursor: pointer; font-size: 10px; padding: 2px 7px; border-radius: 2px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text-3);
     display: inline-flex; align-items: center; gap: 5px;
   }
-  .spill:hover { border-color: var(--border-hi); color: var(--text-2); }
-  .spill.on { color: var(--text); border-color: var(--border-hi); background: var(--card-hi); }
+  .spill:hover { border-color: var(--border-hi); color: var(--text); }
+  .spill.on { color: var(--text); border-color: var(--border-hi); background: var(--card); }
   .sdot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
-  .pill-sep { width: 1px; height: 14px; background: var(--border); margin: 0 2px; }
+  .pill-sep { width: 1px; height: 13px; background: var(--border); margin: 0 2px; }
 
   .hover-readout {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    font-size: 10.5px; color: var(--text-3); margin-top: 6px; min-height: 16px;
+    font-size: 10.5px; color: var(--text-2); margin-top: 6px; min-height: 16px;
   }
 
   /* Tables */
   .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
   .search {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 2px;
     padding: 5px 10px; color: var(--text); font-size: 12px; width: 210px; outline: none;
   }
   .search:focus { border-color: var(--border-hi); }
-  .tbl-wrap { overflow: auto; max-height: 560px; border-radius: 5px; border: 1px solid var(--border); }
+  .tbl-wrap { overflow: auto; max-height: 560px; border-radius: 2px; border: 1px solid var(--border); }
   table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
   th, td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th {
-    position: sticky; top: 0; background: var(--bg-panel); color: var(--text-3);
-    font-weight: 600; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; z-index: 2;
+    position: sticky; top: 0; background: var(--bg-panel); color: var(--text-2);
+    font-weight: 700; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.08em; z-index: 2;
   }
   th.sortable { cursor: pointer; user-select: none; }
-  th.sortable:hover { color: var(--text); }
+  th.sortable:hover { color: var(--accent); }
   td.l, th.l { text-align: left; }
   tbody tr.clickable { cursor: pointer; }
-  tbody tr.clickable:hover { background: rgba(255,255,255,0.025); }
-  tbody tr.selected { background: var(--card-hi); }
+  tbody tr.clickable:hover { background: var(--card-hi); }
+  tbody tr.selected { background: var(--bg); font-weight: 600; }
 
   .meter { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
-  .meter-bar { width: 48px; height: 3px; background: #1a1e26; overflow: hidden; }
+  .meter-bar { width: 48px; height: 4px; background: var(--bg); overflow: hidden; }
   .meter-fill { height: 100%; }
 
-  .tag { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 10px; font-weight: 600; border: 1px solid transparent; }
-  .tag.ok { border-color: rgba(52,211,153,0.3); color: var(--emerald); }
-  .tag.warn { border-color: rgba(251,191,36,0.35); color: var(--amber); }
-  .tag.err { border-color: rgba(239,68,68,0.45); color: #fca5a5; background: rgba(239,68,68,0.1); }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 2px; font-size: 10px; font-weight: 700; border: 1px solid transparent; }
+  .tag.ok { border-color: rgba(18,130,88,0.3); color: var(--forest); }
+  .tag.warn { border-color: rgba(196,130,14,0.35); color: var(--ochre); }
+  .tag.err { background: var(--err); color: #fff; }
   .tag.muted { border-color: var(--border); color: var(--text-3); }
 
   .notice {
-    padding: 9px 12px; border-radius: 5px; margin-bottom: 10px; font-size: 12px;
-    background: var(--card); border: 1px solid var(--border); color: var(--text-2);
-    display: flex; align-items: flex-start; gap: 10px;
+    padding: 10px 14px; border-radius: 2px; margin-bottom: 10px; font-size: 12px;
+    background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--text); color: var(--text-2);
   }
-  .notice.warn { border-color: rgba(251,191,36,0.38); color: #fde68a; }
+  .notice.warn { border-left-color: var(--ochre); }
 
-  /* Power & Interlock */
   .branch-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  .branch-card { background: var(--surface); border: 1px solid var(--border); border-radius: 5px; padding: 9px 11px; }
+  .branch-card { background: var(--surface); border: 1px solid var(--border); border-radius: 2px; padding: 9px 11px; }
   .interlock-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; margin-top: 8px; }
-  .il-item { padding: 8px 6px; border-radius: 5px; text-align: center; background: var(--surface); border: 1px solid var(--border); }
-  .il-item.safe { border-color: rgba(52,211,153,0.28); }
-  .il-item.danger { border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.09); }
+  .il-item { padding: 8px 6px; border-radius: 2px; text-align: center; background: var(--surface); border: 1px solid var(--border); }
+  .il-item.safe { border-top: 2px solid var(--forest); }
+  .il-item.danger { border-top: 2px solid var(--err); background: rgba(217,45,32,0.08); }
   .sbus-deck { display: flex; align-items: center; justify-content: space-around; flex-wrap: wrap; gap: 12px; padding: 6px 0; }
   .sw-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
-  .sw-pill { padding: 5px 9px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); text-align: center; font-size: 11px; }
+  .sw-pill { padding: 5px 9px; border-radius: 2px; background: var(--surface); border: 1px solid var(--border); text-align: center; font-size: 11px; }
 </style>
 </head>
 <body>
   <aside class="sidebar">
     <div class="logo">
-      <div class="logo-mark num">T3</div>
-      <div class="logo-text">
-        <div class="logo-title">Tiangong 3</div>
-        <div class="logo-sub">Xmimic Telemetry</div>
+      <div class="logo-top">
+        <span class="logo-title">TIANGONG 3</span>
+        <span class="logo-dot"></span>
       </div>
+      <div class="logo-sub">XMIMIC TELEMETRY · CH</div>
     </div>
-    <div class="nav-group-label" data-zh="视图" data-en="VIEWS">视图</div>
+    <div class="nav-group-label" data-zh="索引" data-en="INDEX">索引</div>
     <nav class="nav" id="navMenu">
       <div class="nav-item active" data-view="overview">
-        <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          <span class="nav-label" data-zh="总览示波" data-en="Overview">总览示波</span>
-        </span>
+        <span class="nav-item-l"><span class="nav-idx num">01</span><span class="nav-label" data-zh="总览示波" data-en="Overview">总览示波</span></span>
         <span class="nav-badge num">LIVE</span>
       </div>
       <div class="nav-item" data-view="motors">
-        <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-          <span class="nav-label" data-zh="31 电机" data-en="31 Motors">31 电机</span>
-        </span>
+        <span class="nav-item-l"><span class="nav-idx num">02</span><span class="nav-label" data-zh="31 电机" data-en="31 Motors">31 电机</span></span>
         <span class="nav-badge num" id="navMotorCnt">31</span>
       </div>
       <div class="nav-item" data-view="sync">
-        <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
-          <span class="nav-label" data-zh="时间同步" data-en="Sync &amp; ROS">时间同步</span>
-        </span>
+        <span class="nav-item-l"><span class="nav-idx num">03</span><span class="nav-label" data-zh="时间同步" data-en="Sync &amp; ROS">时间同步</span></span>
         <span class="nav-badge num" id="navTopicCnt">--</span>
       </div>
       <div class="nav-item" data-view="power">
-        <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          <span class="nav-label" data-zh="电源遥控" data-en="Power &amp; SBUS">电源遥控</span>
-        </span>
+        <span class="nav-item-l"><span class="nav-idx num">04</span><span class="nav-label" data-zh="电源遥控" data-en="Power &amp; SBUS">电源遥控</span></span>
         <span class="nav-badge num" id="navBatPct">--%</span>
       </div>
       <div class="nav-item" data-view="runs">
-        <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span class="nav-label" data-zh="录包回传" data-en="Flight Logs">录包回传</span>
-        </span>
+        <span class="nav-item-l"><span class="nav-idx num">05</span><span class="nav-label" data-zh="录包回传" data-en="Flight Logs">录包回传</span></span>
         <span class="nav-badge num" id="navRunCnt">--</span>
       </div>
     </nav>
@@ -407,11 +403,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="rec-box">
         <span class="rec-dot"></span>
         <div style="min-width:0">
-          <div style="font-weight:600; font-size:11px; color:var(--text)" data-zh="50Hz 同步录制" data-en="50Hz Sync REC">50Hz 同步录制</div>
+          <div style="font-weight:700; font-size:10.5px; color:var(--text)" data-zh="50Hz 同步录制" data-en="50Hz Sync REC">50Hz 同步录制</div>
           <div id="recMeta" class="num" style="font-size:10px; color:var(--text-3)">0 frames · 0.0s</div>
         </div>
       </div>
-      <div id="distroInfo" class="num" style="padding:0 2px;">ROS 2 · Domain 0</div>
+      <div id="distroInfo" class="num">ROS 2 · Domain 0</div>
       <div class="kbd-hint">
         <span><span class="kbd">1-5</span> 视图</span>
         <span><span class="kbd">Space</span> 暂停</span>
@@ -424,20 +420,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div class="main">
     <header class="header">
       <div class="header-left">
-        <span id="liveChip" class="live-chip off"><span class="live-dot"></span><span id="liveText">Connecting</span></span>
-        <span id="modeChip" class="chip info num">READ-ONLY</span>
+        <span id="liveChip" class="live-chip off"><span class="live-dot"></span><span id="liveText">CONNECTING</span></span>
+        <span id="modeChip" class="chip num">READ-ONLY</span>
         <span id="fsmChip" class="chip num">FSM: READ_ONLY</span>
         <span id="estopChip" class="chip num">E-STOP: --</span>
         <span id="errChip" class="chip ok num">故障: 0</span>
       </div>
       <div class="header-right">
-        <div class="seg" id="rateSeg" title="无线回传刷新率">
+        <div class="seg" id="rateSeg" title="刷新率">
           <button data-hz="2">2Hz</button>
           <button class="active" data-hz="5">5Hz</button>
           <button data-hz="10">10Hz</button>
         </div>
-        <span id="bwChip" class="chip num" title="实时下行带宽">-- KB/s</span>
-        <button id="langBtn" class="btn">EN</button>
+        <span id="bwChip" class="chip num">-- KB/s</span>
+        <button id="themeBtn" class="btn num" title="Swiss Light / Dark">DARK</button>
+        <button id="langBtn" class="btn num">EN</button>
         <button id="pauseBtn" class="btn" data-zh="暂停" data-en="Pause">暂停</button>
         <a class="btn num" href="/api/download/csv" target="_blank">CSV</a>
         <a class="btn num" href="/api/download/meta" target="_blank">META</a>
@@ -446,50 +443,50 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <div id="alertRibbon" class="alert-ribbon">
       <span id="alertText"></span>
-      <span id="alertMeta" class="num" style="opacity:0.8; font-size:10.5px;"></span>
+      <span id="alertMeta" class="num" style="font-size:10.5px;"></span>
     </div>
 
     <div class="content">
       <!-- VIEW 1: OVERVIEW -->
       <section class="view active" id="view-overview">
         <div class="kpi-grid">
-          <div class="card">
+          <div class="card kpi-card">
             <div class="card-hd">
               <span class="card-title" data-zh="躯干 IMU 倾角" data-en="Pelvis IMU Tilt">躯干 IMU 倾角</span>
               <span id="kpiImuHz" class="card-meta num">-- Hz</span>
             </div>
             <div class="kpi-row">
               <div id="kpiTilt" class="kpi-val num">--°</div>
-              <canvas id="cvSparkTilt" class="spark" data-h="28"></canvas>
+              <canvas id="cvSparkTilt" class="spark" data-h="26"></canvas>
             </div>
-            <div id="kpiImuSub" class="kpi-sub num">Roll --° · Pitch --° · Yaw --°</div>
+            <div id="kpiImuSub" class="kpi-sub num">R --° · P --° · Y --°</div>
           </div>
 
-          <div class="card">
+          <div class="card kpi-card">
             <div class="card-hd">
               <span class="card-title" data-zh="31 电机峰值负载" data-en="Peak Speed / Load">31 电机峰值负载</span>
               <span id="kpiLegHz" class="card-meta num">-- Hz</span>
             </div>
             <div class="kpi-row">
               <div id="kpiLoad" class="kpi-val num">-- RPM</div>
-              <canvas id="cvSparkLoad" class="spark" data-h="28"></canvas>
+              <canvas id="cvSparkLoad" class="spark" data-h="26"></canvas>
             </div>
-            <div id="kpiLoadSub" class="kpi-sub num">峰值电流 -- A · 延迟 -- ms</div>
+            <div id="kpiLoadSub" class="kpi-sub num">峰值 -- A · 延迟 -- ms</div>
           </div>
 
-          <div class="card">
+          <div class="card kpi-card">
             <div class="card-hd">
               <span class="card-title" data-zh="热管理 (绕组 / MOS)" data-en="Thermal (Mot / MOS)">热管理 (绕组 / MOS)</span>
               <span id="kpiCpu" class="card-meta num">x86 --°C</span>
             </div>
             <div class="kpi-row">
               <div id="kpiTemp" class="kpi-val num">--° / --°</div>
-              <canvas id="cvSparkTemp" class="spark" data-h="28"></canvas>
+              <canvas id="cvSparkTemp" class="spark" data-h="26"></canvas>
             </div>
             <div id="kpiTempSub" class="kpi-sub num">热点: --</div>
           </div>
 
-          <div class="card">
+          <div class="card kpi-card">
             <div class="card-hd">
               <span class="card-title" data-zh="主电池与母线" data-en="Battery &amp; Bus">主电池与母线</span>
               <span id="kpiPwrState" class="card-meta num">--</span>
@@ -498,16 +495,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <div id="kpiBat" class="kpi-val num">--% · --V</div>
               <span id="kpiBatDelta" class="tag ok num">OK</span>
             </div>
-            <div class="kpi-bar-wrap"><div id="kpiBatBar" class="kpi-bar-fill" style="width:0%; background:var(--emerald)"></div></div>
+            <div class="kpi-bar-wrap"><div id="kpiBatBar" class="kpi-bar-fill" style="width:0%; background:var(--forest)"></div></div>
             <div id="kpiBatSub" class="kpi-sub num">母线 --V · --A · 辅电 --%</div>
           </div>
         </div>
 
         <div class="hero-grid">
-          <!-- Minimalist 31-DoF Digital Twin -->
+          <!-- Sculpted Swiss CAD / MuJoCo Capsule 31-DoF Humanoid -->
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="31 关节拓扑" data-en="31-DoF Twin">31 关节拓扑</span>
+              <span class="card-title" data-zh="31-DoF 胶囊体架构" data-en="31-DoF Capsule Twin">31-DoF 胶囊体架构</span>
               <div class="seg" id="heatSeg">
                 <button class="active" data-heat="mos">MOS°</button>
                 <button data-heat="curr" data-zh="电流" data-en="Curr">电流</button>
@@ -515,23 +512,73 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
             </div>
             <div class="body-stage">
-              <svg id="robotSvg" viewBox="0 0 260 315" width="230" height="270">
-                <g stroke="#2a313d" stroke-width="2.6" stroke-linecap="round" fill="none">
-                  <line x1="130" y1="38" x2="130" y2="152"/>
-                  <line x1="76" y1="68" x2="184" y2="68"/>
-                  <line x1="76" y1="68" x2="54" y2="122"/>
-                  <line x1="54" y1="122" x2="41" y2="176"/>
-                  <line x1="184" y1="68" x2="206" y2="122"/>
-                  <line x1="206" y1="122" x2="219" y2="176"/>
-                  <line x1="96" y1="158" x2="164" y2="158"/>
-                  <line x1="96" y1="158" x2="94" y2="228"/>
-                  <line x1="94" y1="228" x2="92" y2="290"/>
-                  <line x1="164" y1="158" x2="166" y2="228"/>
-                  <line x1="166" y1="228" x2="168" y2="290"/>
+              <svg id="robotSvg" viewBox="0 0 260 322" width="246" height="278">
+                <defs>
+                  <linearGradient id="capGrad" x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stop-color="var(--capsule-fill)"/>
+                    <stop offset="42%" stop-color="var(--card)"/>
+                    <stop offset="100%" stop-color="var(--capsule-fill)"/>
+                  </linearGradient>
+                </defs>
+                <!-- Architectural Swiss elevation scale & datum -->
+                <g stroke="var(--border)" stroke-width="1" fill="var(--text-3)" font-family="ui-monospace,monospace" font-size="7.5">
+                  <line x1="18" y1="24" x2="18" y2="302"/>
+                  <line x1="14" y1="24" x2="22" y2="24"/><text x="4" y="21">1.7m</text>
+                  <line x1="15" y1="160" x2="21" y2="160"/><text x="4" y="157">0.9m</text>
+                  <line x1="14" y1="302" x2="246" y2="302" stroke-dasharray="2 3"/><text x="4" y="311">0.0m</text>
+                  <!-- Center symmetry axis -->
+                  <line x1="130" y1="12" x2="130" y2="304" stroke-dasharray="3 4" opacity="0.65"/>
                 </g>
-                <path d="M106 64 L154 64 L148 112 L112 112 Z" fill="rgba(255,255,255,0.02)" stroke="#2c3340" stroke-width="1"/>
-                <rect x="108" y="145" width="44" height="20" rx="4" fill="rgba(255,255,255,0.02)" stroke="#2c3340" stroke-width="1"/>
-                <circle cx="130" cy="27" r="13" fill="rgba(255,255,255,0.02)" stroke="#2c3340" stroke-width="1"/>
+
+                <!-- Sculpted MuJoCo-style Capsule Limbs (contour + inner body) -->
+                <g stroke="var(--capsule-stroke)" stroke-linecap="round" fill="none">
+                  <!-- Upper arms -->
+                  <line x1="80" y1="74" x2="57" y2="124" stroke-width="17"/>
+                  <line x1="180" y1="74" x2="203" y2="124" stroke-width="17"/>
+                  <!-- Forearms -->
+                  <line x1="57" y1="124" x2="43" y2="176" stroke-width="14"/>
+                  <line x1="203" y1="124" x2="217" y2="176" stroke-width="14"/>
+                  <!-- Thighs -->
+                  <line x1="100" y1="164" x2="96" y2="228" stroke-width="21"/>
+                  <line x1="160" y1="164" x2="164" y2="228" stroke-width="21"/>
+                  <!-- Shins -->
+                  <line x1="96" y1="228" x2="94" y2="288" stroke-width="17"/>
+                  <line x1="164" y1="228" x2="166" y2="288" stroke-width="17"/>
+                </g>
+                <g stroke="url(#capGrad)" stroke-linecap="round" fill="none">
+                  <line x1="80" y1="74" x2="57" y2="124" stroke-width="14.6"/>
+                  <line x1="180" y1="74" x2="203" y2="124" stroke-width="14.6"/>
+                  <line x1="57" y1="124" x2="43" y2="176" stroke-width="11.8"/>
+                  <line x1="203" y1="124" x2="217" y2="176" stroke-width="11.8"/>
+                  <line x1="100" y1="164" x2="96" y2="228" stroke-width="18.6"/>
+                  <line x1="160" y1="164" x2="164" y2="228" stroke-width="18.6"/>
+                  <line x1="96" y1="228" x2="94" y2="288" stroke-width="14.6"/>
+                  <line x1="164" y1="228" x2="166" y2="288" stroke-width="14.6"/>
+                </g>
+
+                <!-- Sculpted Torso, Waist, Pelvis, Head & Foot Capsules -->
+                <g fill="url(#capGrad)" stroke="var(--capsule-stroke)" stroke-width="1.2">
+                  <!-- Neck -->
+                  <rect x="122" y="42" width="16" height="18" rx="6"/>
+                  <!-- Head capsule + Braun visor -->
+                  <rect x="114" y="14" width="32" height="32" rx="14"/>
+                  <rect x="121" y="26" width="18" height="4" rx="2" fill="var(--text)" stroke="none" opacity="0.8"/>
+                  <!-- Upper chest chassis -->
+                  <path d="M92 62 C92 56 97 54 103 54 L157 54 C163 54 168 56 168 62 L160 112 C159 117 154 120 148 120 L112 120 C106 120 101 117 100 112 Z"/>
+                  <!-- Waist articulated core -->
+                  <rect x="109" y="122" width="42" height="22" rx="9"/>
+                  <!-- Pelvis capsule block -->
+                  <rect x="93" y="146" width="74" height="26" rx="12"/>
+                  <!-- Hands -->
+                  <circle cx="40" cy="183" r="6.5"/>
+                  <circle cx="220" cy="183" r="6.5"/>
+                  <!-- Articulated Foot Plates -->
+                  <rect x="78" y="292" width="32" height="10" rx="5"/>
+                  <rect x="150" y="292" width="32" height="10" rx="5"/>
+                </g>
+                <!-- Subtle chest CAD detail line -->
+                <line x1="106" y1="84" x2="154" y2="84" stroke="var(--capsule-stroke)" stroke-width="0.9" opacity="0.7"/>
+                <!-- Dynamic 31-Joint Telemetry Nodes -->
                 <g id="svgJoints"></g>
               </svg>
               <div class="heat-legend num">
@@ -539,56 +586,56 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <div class="heat-bar"></div>
                 <span id="heatMax">70°C+</span>
               </div>
-              <div id="bodyTip" class="hover-tip num">点击关节切波形 · #54 l_knee</div>
+              <div id="bodyTip" class="hover-tip num">#54 l_knee · click any joint</div>
             </div>
           </div>
 
-          <!-- Minimalist Horizon + Dual Parallel Ankle -->
+          <!-- Braun Watch-Dial Attitude + Dual Parallel Ankle CAD -->
           <div class="card" style="display:flex; flex-direction:column; gap:8px;">
-            <div class="card-hd" style="margin-bottom:0">
-              <span class="card-title" data-zh="姿态 · 并联踝" data-en="Attitude · Ankles">姿态 · 并联踝</span>
-              <span id="ankleBeTag" class="tag muted num">cpp</span>
+            <div class="card-hd" style="margin-bottom:2px">
+              <span class="card-title" style="white-space:nowrap" data-zh="姿态 · 并联踝" data-en="Attitude">姿态 · 并联踝</span>
+              <span id="ankleBeTag" class="tag muted num" style="max-width:118px; overflow:hidden; text-overflow:ellipsis;">cpp</span>
             </div>
-            <canvas id="cvHorizon" class="plot" data-h="186" style="height:186px"></canvas>
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+            <canvas id="cvHorizon" class="plot" data-h="192" style="height:192px"></canvas>
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:7px;">
               <div class="branch-card" style="text-align:center; padding:6px;">
-                <div style="font-size:10px; color:var(--text-3); margin-bottom:3px;">L-ANKLE</div>
-                <canvas id="cvAnkleL" class="plot" data-h="64" style="height:64px; border:none;"></canvas>
-                <div id="ankLText" class="num" style="font-size:10.5px; color:var(--text-2); margin-top:3px;">P:--° R:--°</div>
+                <div style="font-size:9.5px; font-weight:700; letter-spacing:0.08em; color:var(--text-3); margin-bottom:3px;">L-ANKLE</div>
+                <canvas id="cvAnkleL" class="plot" data-h="66" style="height:66px; border:none;"></canvas>
+                <div id="ankLText" class="num" style="font-size:10.5px; color:var(--text); margin-top:3px;">P:--° R:--°</div>
               </div>
               <div class="branch-card" style="text-align:center; padding:6px;">
-                <div style="font-size:10px; color:var(--text-3); margin-bottom:3px;">R-ANKLE</div>
-                <canvas id="cvAnkleR" class="plot" data-h="64" style="height:64px; border:none;"></canvas>
-                <div id="ankRText" class="num" style="font-size:10.5px; color:var(--text-2); margin-top:3px;">P:--° R:--°</div>
+                <div style="font-size:9.5px; font-weight:700; letter-spacing:0.08em; color:var(--text-3); margin-bottom:3px;">R-ANKLE</div>
+                <canvas id="cvAnkleR" class="plot" data-h="66" style="height:66px; border:none;"></canvas>
+                <div id="ankRText" class="num" style="font-size:10.5px; color:var(--text); margin-top:3px;">P:--° R:--°</div>
               </div>
             </div>
           </div>
 
-          <!-- Primary Coordinate-Axis Multi-Signal Time-Series Plotter -->
+          <!-- Primary Cartesian Time-Series Multi-Signal Plotter -->
           <div class="card" style="display:flex; flex-direction:column;">
             <div class="card-hd">
-              <span id="oscTitle" class="card-title">TIME-SERIES · #54 l_knee</span>
+              <span id="oscTitle" class="card-title">TIME-SERIES · #54 L_KNEE</span>
               <span id="oscReadout" class="card-meta num">Pos -- · RPM -- · Curr --</span>
             </div>
             <div class="plot-toolbar">
               <div class="quick-pills" id="quickJoints"></div>
               <div class="series-pills" id="seriesToggles">
-                <button class="spill on" data-series="pos"><span class="sdot" style="background:#e2e8f0"></span>Pos</button>
-                <button class="spill on" data-series="rpm"><span class="sdot" style="background:#38bdf8"></span>RPM</button>
-                <button class="spill on" data-series="curr"><span class="sdot" style="background:#fb7185"></span>Curr</button>
+                <button class="spill on" data-series="pos"><span class="sdot" id="dot-pos" style="background:#141413"></span>Pos</button>
+                <button class="spill on" data-series="rpm"><span class="sdot" id="dot-rpm" style="background:#1b5cd6"></span>RPM</button>
+                <button class="spill on" data-series="curr"><span class="sdot" id="dot-curr" style="background:#e5481f"></span>Curr</button>
                 <span class="pill-sep"></span>
-                <button class="spill on" data-series="tilt"><span class="sdot" style="background:#34d399"></span>Tilt°</button>
-                <button class="spill" data-series="gyro"><span class="sdot" style="background:#a78bfa"></span>|ω|</button>
-                <button class="spill" data-series="max_curr"><span class="sdot" style="background:#fbbf24"></span>PeakI</button>
-                <button class="spill" data-series="max_mos"><span class="sdot" style="background:#fb923c"></span>MOS°</button>
-                <button class="spill" data-series="leg_age"><span class="sdot" style="background:#94a3b8"></span>Age</button>
+                <button class="spill on" data-series="tilt"><span class="sdot" id="dot-tilt" style="background:#128258"></span>Tilt°</button>
+                <button class="spill" data-series="gyro"><span class="sdot" style="background:#6d52c9"></span>|ω|</button>
+                <button class="spill" data-series="max_curr"><span class="sdot" style="background:#c4820e"></span>PeakI</button>
+                <button class="spill" data-series="max_mos"><span class="sdot" style="background:#d9531e"></span>MOS°</button>
+                <button class="spill" data-series="leg_age"><span class="sdot" style="background:#7a7770"></span>Age</button>
                 <span class="pill-sep"></span>
-                <button class="spill on" id="normToggle" title="多量纲归一化 (0-100%)，顶部与悬停始终显示真实物理数值">Norm</button>
+                <button class="spill on" id="normToggle">Norm</button>
               </div>
             </div>
-            <canvas id="cvMotor" class="plot" data-h="268" style="height:268px"></canvas>
+            <canvas id="cvMotor" class="plot" data-h="272" style="height:272px"></canvas>
             <div class="hover-readout num">
-              <span id="oscHover">X: timestamp · Y: value — hover curve for exact reading</span>
+              <span id="oscHover">X: Timestamp · Y: Value — hover curve for exact reading</span>
               <span id="oscWindowMeta" style="color:var(--text-3)">-- pts</span>
             </div>
           </div>
@@ -598,7 +645,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <!-- Secondary Synchronized Coordinate-Axis Multi-Signal Plotter -->
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="多通道时间轴对比图" data-en="Multi-Channel Time-Series">多通道时间轴对比图</span>
+              <span class="card-title" data-zh="多通道时间轴对比" data-en="Multi-Channel Plot">多通道时间轴对比</span>
               <div style="display:flex; align-items:center; gap:8px;">
                 <div class="seg" id="secModeSeg">
                   <button class="active" data-mode="att" data-zh="姿态" data-en="Attitude">姿态</button>
@@ -609,16 +656,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <span id="secHover" class="card-meta num">Roll · Pitch · Tilt (°)</span>
               </div>
             </div>
-            <canvas id="cvImu" class="plot" data-h="192" style="height:192px"></canvas>
+            <canvas id="cvImu" class="plot" data-h="194" style="height:194px"></canvas>
           </div>
 
-          <!-- 2D SLAM Trajectory with Explicit Meter Axes -->
+          <!-- 2D SLAM Trajectory -->
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="2D SLAM 轨迹 (/hric/loc/pose)" data-en="2D SLAM Trajectory">2D SLAM 轨迹 (/hric/loc/pose)</span>
+              <span class="card-title" data-zh="2D SLAM 轨迹" data-en="2D SLAM Path">2D SLAM 轨迹</span>
               <span id="odomMeta" class="card-meta num">-- Hz</span>
             </div>
-            <canvas id="cvOdom" class="plot" data-h="192" style="height:192px"></canvas>
+            <canvas id="cvOdom" class="plot" data-h="194" style="height:194px"></canvas>
           </div>
         </div>
       </section>
@@ -636,7 +683,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <button data-grp="head" data-zh="头部 2" data-en="Head 2">头部 2</button>
               </div>
               <input id="motorSearch" class="search" placeholder="搜索关节名或 CAN ID..." />
-              <button id="hotOnlyBtn" class="btn" data-zh="仅看高热/故障" data-en="Hot / Faults Only">仅看高热/故障</button>
+              <button id="hotOnlyBtn" class="btn" data-zh="仅看高热/故障" data-en="Hot / Faults">仅看高热/故障</button>
             </div>
             <span class="card-meta" data-zh="点击表头排序 · 点击行跳转示波" data-en="Sort headers · Click row to plot">点击表头排序 · 点击行跳转示波</span>
           </div>
@@ -674,7 +721,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="card">
           <div class="card-hd">
-            <span class="card-title" data-zh="ROS 2 话题频率、到达延迟与跨板时钟差" data-en="ROS 2 Topic Rates, Age &amp; Clock Skew">ROS 2 话题频率、到达延迟与跨板时钟差</span>
+            <span class="card-title" data-zh="ROS 2 话题频率与时钟同步" data-en="ROS 2 Topic Rates &amp; Clock Sync">ROS 2 话题频率与时钟同步</span>
             <span id="syncSummary" class="card-meta num">--</span>
           </div>
           <div class="tbl-wrap">
@@ -683,12 +730,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <tr>
                   <th class="l">Topic</th>
                   <th data-zh="实测频率" data-en="Rate">实测频率</th>
-                  <th data-zh="发送周期" data-en="Period">发送周期</th>
-                  <th data-zh="距上帧 (age)" data-en="Age">距上帧 (age)</th>
-                  <th data-zh="归一化状态" data-en="Health">归一化状态</th>
-                  <th data-zh="时钟差 (Δclock)" data-en="Clock Δ">时钟差 (Δclock)</th>
+                  <th data-zh="周期" data-en="Period">周期</th>
+                  <th data-zh="延迟 (age)" data-en="Age">延迟 (age)</th>
+                  <th data-zh="状态" data-en="Health">状态</th>
+                  <th data-zh="时钟差 (Δ)" data-en="Clock Δ">时钟差 (Δ)</th>
                   <th>QoS</th>
-                  <th data-zh="累计消息" data-en="Count">累计消息</th>
+                  <th data-zh="计数" data-en="Count">计数</th>
                 </tr>
               </thead>
               <tbody id="topicBody" class="num"></tbody>
@@ -702,21 +749,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="row-eq">
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="电池与急停联锁" data-en="Battery &amp; Interlocks">电池与急停联锁</span>
+              <span class="card-title" data-zh="电池与安全联锁" data-en="Battery &amp; Interlocks">电池与安全联锁</span>
               <span id="pbFw" class="card-meta num">FW --</span>
             </div>
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:8px;">
               <div class="branch-card">
-                <div style="font-size:10.5px; color:var(--text-3)" data-zh="主动力电池 (Master)" data-en="Master Battery">主动力电池 (Master)</div>
-                <div id="batMasterVal" class="kpi-val num" style="font-size:21px; margin-top:4px;">--%</div>
+                <div style="font-size:10px; font-weight:700; color:var(--text-3)" data-zh="主动力电池 (MASTER)" data-en="MASTER BATTERY">主动力电池 (MASTER)</div>
+                <div id="batMasterVal" class="kpi-val num" style="font-size:22px; margin-top:4px;">--%</div>
                 <div id="batMasterSub" class="kpi-sub num">-- V · -- A · PCB --°C</div>
-                <div class="meter-bar" style="width:100%; height:4px; margin-top:8px;"><div id="batMasterBar" class="meter-fill" style="width:0%; background:var(--emerald)"></div></div>
+                <div class="meter-bar" style="width:100%; height:4px; margin-top:8px;"><div id="batMasterBar" class="meter-fill" style="width:0%; background:var(--forest)"></div></div>
               </div>
               <div class="branch-card">
-                <div style="font-size:10.5px; color:var(--text-3)" data-zh="控制辅电池 (Auxiliary)" data-en="Auxiliary Battery">控制辅电池 (Auxiliary)</div>
-                <div id="batAuxVal" class="kpi-val num" style="font-size:21px; margin-top:4px;">--%</div>
+                <div style="font-size:10px; font-weight:700; color:var(--text-3)" data-zh="控制辅电池 (AUX)" data-en="AUX BATTERY">控制辅电池 (AUX)</div>
+                <div id="batAuxVal" class="kpi-val num" style="font-size:22px; margin-top:4px;">--%</div>
                 <div id="batAuxSub" class="kpi-sub num">-- V · 母线 -- V</div>
-                <div class="meter-bar" style="width:100%; height:4px; margin-top:8px;"><div id="batAuxBar" class="meter-fill" style="width:0%; background:var(--cyan)"></div></div>
+                <div class="meter-bar" style="width:100%; height:4px; margin-top:8px;"><div id="batAuxBar" class="meter-fill" style="width:0%; background:var(--cobalt)"></div></div>
               </div>
             </div>
             <div class="interlock-grid" id="interlockGrid"></div>
@@ -724,7 +771,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="SBUS 遥控通道 (/sbus_data/event)" data-en="SBUS Remote (/sbus_data/event)">SBUS 遥控通道 (/sbus_data/event)</span>
+              <span class="card-title" data-zh="SBUS 遥控通道" data-en="SBUS Remote">SBUS 遥控通道</span>
               <span id="sbusHz" class="card-meta num">-- Hz</span>
             </div>
             <div class="sbus-deck">
@@ -753,10 +800,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <!-- VIEW 5: WIRELESS FLIGHT LOG BACKHAUL -->
       <section class="view" id="view-runs">
         <div class="notice">
-          <div>
-            <strong data-zh="端侧断网不丢数：" data-en="Cable-Free Edge Recording:">端侧断网不丢数：</strong>
-            <span data-zh="所有 50 Hz 同步数据均优先落盘至机载 NVMe（~1.2 MB/min 压缩），实时流采用增量 Delta 推送，任务结束后可直接在本页无线下载 .npz / .csv。" data-en="All 50 Hz synchronized telemetry writes locally to onboard NVMe (~1.2 MB/min compressed). Pull completed .npz/.csv logs anytime below.">所有 50 Hz 同步数据均优先落盘至机载 NVMe（~1.2 MB/min 压缩），实时流采用增量 Delta 推送，任务结束后可直接在本页无线下载 .npz / .csv。</span>
-          </div>
+          <strong data-zh="端侧断网不丢数：" data-en="Edge Recording:">端侧断网不丢数：</strong>
+          <span data-zh="所有 50 Hz 同步数据优先落盘机载 NVMe（~1.2 MB/min 压缩），实时流采用增量 Delta 推送，可随时在本页下载 .npz / .csv。" data-en="All 50 Hz synchronized telemetry writes locally to onboard NVMe (~1.2 MB/min compressed). Pull .npz/.csv logs anytime below.">所有 50 Hz 同步数据优先落盘机载 NVMe（~1.2 MB/min 压缩），实时流采用增量 Delta 推送，可随时在本页下载 .npz / .csv。</span>
         </div>
         <div class="card">
           <div class="card-hd">
@@ -769,9 +814,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <tr>
                   <th class="l" data-zh="录包目录" data-en="Run Directory">录包目录</th>
                   <th data-zh="状态" data-en="Status">状态</th>
-                  <th data-zh="同步帧数" data-en="Frames">同步帧数</th>
-                  <th data-zh="NPZ 大小" data-en="NPZ Size">NPZ 大小</th>
-                  <th data-zh="CSV 大小" data-en="CSV Size">CSV 大小</th>
+                  <th data-zh="帧数" data-en="Frames">帧数</th>
+                  <th data-zh="NPZ" data-en="NPZ">NPZ</th>
+                  <th data-zh="CSV" data-en="CSV">CSV</th>
                   <th class="l" data-zh="下载" data-en="Download">下载</th>
                 </tr>
               </thead>
@@ -784,13 +829,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
 
 <script>
+// Precisely aligned with the sculpted Swiss CAD / MuJoCo Capsule Humanoid coordinates
 const BODY_COORDS = [
-  [29, 124, 24, 'H1'], [30, 136, 32, 'H2'],
-  [15, 76, 68, 'LSP'], [16, 68, 78, 'LSR'], [17, 63, 95, 'LSY'], [18, 54, 122, 'LEL'], [19, 48, 146, 'LWY'], [20, 44, 162, 'LWP'], [21, 41, 176, 'LWR'],
-  [22, 184, 68, 'RSP'], [23, 192, 78, 'RSR'], [24, 197, 95, 'RSY'], [25, 206, 122, 'REL'], [26, 212, 146, 'RWY'], [27, 216, 162, 'RWP'], [28, 219, 176, 'RWR'],
-  [12, 130, 114, 'WY'], [13, 130, 130, 'WR'], [14, 130, 146, 'WP'],
-  [0, 96, 160, 'LHP'], [1, 88, 172, 'LHR'], [2, 96, 186, 'LHY'], [3, 94, 228, 'LKN'], [4, 86, 286, 'LA1'], [5, 98, 292, 'LA2'],
-  [6, 164, 160, 'RHP'], [7, 172, 172, 'RHR'], [8, 164, 186, 'RHY'], [9, 166, 228, 'RKN'], [10, 162, 292, 'RA1'], [11, 174, 286, 'RA2'],
+  [29, 123, 21, 'H1'], [30, 137, 21, 'H2'],
+  [15, 80, 74, 'LSP'], [16, 73, 89, 'LSR'], [17, 66, 106, 'LSY'], [18, 57, 124, 'LEL'], [19, 52, 144, 'LWY'], [20, 47, 162, 'LWP'], [21, 43, 176, 'LWR'],
+  [22, 180, 74, 'RSP'], [23, 187, 89, 'RSR'], [24, 194, 106, 'RSY'], [25, 203, 124, 'REL'], [26, 208, 144, 'RWY'], [27, 213, 162, 'RWP'], [28, 217, 176, 'RWR'],
+  [12, 130, 114, 'WY'], [13, 130, 130, 'WR'], [14, 130, 145, 'WP'],
+  [0, 100, 162, 'LHP'], [1, 93, 176, 'LHR'], [2, 103, 184, 'LHY'], [3, 96, 228, 'LKN'], [4, 88, 286, 'LA1'], [5, 100, 290, 'LA2'],
+  [6, 160, 162, 'RHP'], [7, 167, 176, 'RHR'], [8, 157, 184, 'RHY'], [9, 164, 228, 'RKN'], [10, 160, 290, 'RA1'], [11, 172, 286, 'RA2'],
 ];
 const QUICK_SLOTS = [
   [3, '#54 左膝'], [9, '#64 右膝'], [0, '#51 左髋'], [4, '#55 左踝'],
@@ -798,6 +844,7 @@ const QUICK_SLOTS = [
 ];
 const VIEW_ORDER = ['overview', 'motors', 'sync', 'power', 'runs'];
 
+let theme = 'swiss';
 let lang = 'zh';
 let paused = false;
 let activeView = 'overview';
@@ -814,6 +861,42 @@ let secMode = 'att';
 let sortKey = 'id';
 let sortAsc = true;
 let hotOnly = false;
+
+function P() {
+  if (theme === 'dark') {
+    return {
+      bg: '#131417', grid: 'rgba(255,255,255,0.055)', axis: '#4b4e57', tick: '#8b8a85',
+      ink: '#f4f3ee', ink2: '#a5a39c',
+      cPos: '#f4f3ee', cRpm: '#7dd3fc', cCurr: '#e07a5f', cTilt: '#6ee7b7',
+      cGyro: '#c4b5fd', cPeak: '#fbbf24', cMos: '#fb923c', cAge: '#94a3b8',
+      sky: '#1c222b', ground: '#211d1a', reticle: '#e07a5f',
+    };
+  }
+  return {
+    bg: '#faf9f5', grid: 'rgba(20,20,19,0.065)', axis: '#9c9990', tick: '#78756d',
+    ink: '#141413', ink2: '#5b5953',
+    cPos: '#141413', cRpm: '#1b5cd6', cCurr: '#e5481f', cTilt: '#128258',
+    cGyro: '#6d52c9', cPeak: '#c4820e', cMos: '#d9531e', cAge: '#7a7770',
+    sky: '#ebeae4', ground: '#dfdcd2', reticle: '#e5481f',
+  };
+}
+
+function updateSeriesDots() {
+  const pal = P();
+  const map = { pos: pal.cPos, rpm: pal.cRpm, curr: pal.cCurr, tilt: pal.cTilt };
+  for (const [k, c] of Object.entries(map)) {
+    const el = document.getElementById('dot-' + k);
+    if (el) el.style.background = c;
+  }
+}
+
+document.getElementById('themeBtn').onclick = () => {
+  theme = (theme === 'swiss') ? 'dark' : 'swiss';
+  document.documentElement.setAttribute('data-theme', theme);
+  document.getElementById('themeBtn').textContent = (theme === 'swiss') ? 'DARK' : 'SWISS';
+  updateSeriesDots();
+  if (latestSnap) renderAll();
+};
 
 function switchView(view) {
   activeView = view;
@@ -913,11 +996,7 @@ QUICK_SLOTS.forEach(([slot, label]) => {
 function selectSlot(slot) {
   selectedSlot = ((slot % 31) + 31) % 31;
   document.querySelectorAll('#quickJoints .qbtn').forEach(b => b.classList.toggle('active', Number(b.dataset.slot) === selectedSlot));
-  if (latestSnap) {
-    renderHumanoid(latestSnap);
-    renderOsc();
-    renderMotorTable(latestSnap);
-  }
+  if (latestSnap) { renderHumanoid(latestSnap); renderOsc(); renderMotorTable(latestSnap); }
 }
 
 window.addEventListener('keydown', ev => {
@@ -962,48 +1041,51 @@ function fmtTimestamp(tRel, withTenths=false) {
     const hh = String(d.getHours()).padStart(2, '0');
     const mm = String(d.getMinutes()).padStart(2, '0');
     const ss = String(d.getSeconds()).padStart(2, '0');
-    if (withTenths) return `${hh}:${mm}:${ss}.${Math.floor(d.getMilliseconds() / 100)}`;
-    return `${hh}:${mm}:${ss}`;
+    return withTenths ? `${hh}:${mm}:${ss}.${Math.floor(d.getMilliseconds() / 100)}` : `${hh}:${mm}:${ss}`;
   }
   return `${tRel.toFixed(withTenths ? 2 : 1)}s`;
 }
 
 function heatColor(m) {
-  if (!m) return '#2d333f';
-  if (m.error) return '#ef4444';
+  if (!m) return '#b5b1a6';
+  if (m.error) return '#d92d20';
   if (heatMode === 'mos') {
     const t = m.mos_temp_c ?? m.temp_c ?? 25;
-    if (t >= 70) return '#ef4444';
-    if (t >= 52) return '#fbbf24';
-    if (t >= 38) return '#38bdf8';
-    return '#34d399';
+    if (t >= 70) return '#d92d20';
+    if (t >= 52) return '#c4820e';
+    if (t >= 38) return '#1b5cd6';
+    return '#128258';
   }
   if (heatMode === 'curr') {
     const c = Math.abs(m.current_a || 0);
-    if (c >= 15) return '#ef4444';
-    if (c >= 6) return '#fbbf24';
-    if (c >= 1.5) return '#a78bfa';
-    return '#38bdf8';
+    if (c >= 15) return '#d92d20';
+    if (c >= 6) return '#c4820e';
+    if (c >= 1.5) return '#e5481f';
+    return '#1b5cd6';
   }
   const r = Math.abs(m.rpm || 0);
-  if (r >= 40) return '#ef4444';
-  if (r >= 15) return '#fbbf24';
-  if (r >= 2) return '#38bdf8';
-  return '#34d399';
+  if (r >= 40) return '#d92d20';
+  if (r >= 15) return '#c4820e';
+  if (r >= 2) return '#1b5cd6';
+  return '#128258';
 }
 
 function renderHumanoid(snap) {
   const g = document.getElementById('svgJoints');
   const motors = snap.motors || [];
+  const pal = P();
   let html = '';
   for (const [slot, x, y] of BODY_COORDS) {
     const m = motors[slot];
     const col = heatColor(m);
     const sel = (slot === selectedSlot);
     if (sel) {
-      html += `<circle cx="${x}" cy="${y}" r="10.5" fill="none" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="2 2"/>`;
+      // Swiss Braun Vermilion precision target reticle
+      html += `<circle cx="${x}" cy="${y}" r="11.5" fill="none" stroke="${pal.reticle}" stroke-width="1.5"/>`;
+      html += `<line x1="${x-15}" y1="${y}" x2="${x-12}" y2="${y}" stroke="${pal.reticle}" stroke-width="1.2"/>`;
+      html += `<line x1="${x+12}" y1="${y}" x2="${x+15}" y2="${y}" stroke="${pal.reticle}" stroke-width="1.2"/>`;
     }
-    html += `<circle class="joint-node ${sel ? 'selected' : ''}" data-slot="${slot}" cx="${x}" cy="${y}" r="${sel ? 6.2 : 4.6}" fill="${col}" stroke="#090b0f" stroke-width="1.3"/>`;
+    html += `<circle class="joint-node" data-slot="${slot}" cx="${x}" cy="${y}" r="${sel ? 5.6 : 4.2}" fill="${col}" stroke="${pal.bg}" stroke-width="1.6"/>`;
   }
   g.innerHTML = html;
   g.querySelectorAll('.joint-node').forEach(node => {
@@ -1011,17 +1093,11 @@ function renderHumanoid(snap) {
     node.onclick = () => selectSlot(slot);
     node.onmouseenter = () => {
       const m = motors[slot];
-      if (m) {
-        document.getElementById('bodyTip').textContent =
-          `#${m.id} ${m.name} · ${fmt(m.pos_deg,1)}° · ${fmt(m.rpm,1)}rpm · ${fmt(m.current_a,2)}A · ${fmt(m.mos_temp_c,0)}°C`;
-      }
+      if (m) document.getElementById('bodyTip').textContent = `#${m.id} ${m.name} · ${fmt(m.pos_deg,1)}° · ${fmt(m.rpm,1)}rpm · ${fmt(m.current_a,2)}A · ${fmt(m.mos_temp_c,0)}°C`;
     };
   });
   const selM = motors[selectedSlot];
-  if (selM) {
-    document.getElementById('bodyTip').textContent =
-      `#${selM.id} ${selM.name} · ${fmt(selM.pos_deg,1)}° · ${fmt(selM.rpm,1)}rpm · MOS ${fmt(selM.mos_temp_c,1)}°C`;
-  }
+  if (selM) document.getElementById('bodyTip').textContent = `#${selM.id} ${selM.name} · ${fmt(selM.pos_deg,1)}° · ${fmt(selM.rpm,1)}rpm · MOS ${fmt(selM.mos_temp_c,1)}°C`;
 }
 
 function setupCanvas(cv) {
@@ -1050,48 +1126,50 @@ function drawSparkline(canvasId, vals, color) {
   ctx.beginPath();
   let lastX = 0, lastY = h / 2;
   clean.forEach((v, i) => {
-    const x = 1 + (w - 4) * (i / Math.max(n - 1, 1));
+    const x = 1 + (w - 5) * (i / Math.max(n - 1, 1));
     const y = 3 + (h - 6) * (1 - (v - vmin) / (vmax - vmin));
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     lastX = x; lastY = y;
   });
-  ctx.strokeStyle = color; ctx.lineWidth = 1.35; ctx.stroke();
-  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lastX, lastY, 2, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lastX, lastY, 2.2, 0, Math.PI * 2); ctx.fill();
 }
 
 function drawHorizon(im) {
   const cv = document.getElementById('cvHorizon');
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
+  const pal = P();
+  ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h);
 
   const roll = im ? (im.euler_deg[0] * Math.PI / 180) : 0;
   const pitch = im ? im.euler_deg[1] : 0;
   const yaw = im ? im.euler_deg[2] : 0;
 
-  // Minimalist top heading scale
-  const compH = 20;
-  ctx.strokeStyle = '#1d2129'; ctx.lineWidth = 1;
+  // Braun-style precision heading tape
+  const compH = 21;
+  ctx.strokeStyle = pal.axis; ctx.globalAlpha = 0.35; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(0, compH); ctx.lineTo(w, compH); ctx.stroke();
+  ctx.globalAlpha = 1;
   const pxPerDeg = 1.5;
-  ctx.font = '9px ui-monospace, monospace'; ctx.textAlign = 'center';
+  ctx.font = '600 9px ui-monospace, monospace'; ctx.textAlign = 'center';
   for (let d = -180; d <= 180; d += 15) {
     const diff = ((d - yaw + 540) % 360) - 180;
     const tx = w / 2 + diff * pxPerDeg;
     if (tx < 8 || tx > w - 8) continue;
     const major = (d % 45 === 0);
-    ctx.strokeStyle = major ? '#596270' : '#262b35';
+    ctx.strokeStyle = major ? pal.ink2 : pal.axis;
     ctx.beginPath(); ctx.moveTo(tx, compH); ctx.lineTo(tx, compH - (major ? 5 : 2.5)); ctx.stroke();
     if (major) {
       const lbl = d === 0 ? 'N' : (d === 90 ? 'E' : (d === -90 ? 'W' : ((d === 180 || d === -180) ? 'S' : String(d))));
-      ctx.fillStyle = (lbl === 'N') ? '#e2e8f0' : '#596270';
-      ctx.fillText(lbl, tx, 11);
+      ctx.fillStyle = (lbl === 'N') ? pal.reticle : pal.tick;
+      ctx.fillText(lbl, tx, 12);
     }
   }
-  ctx.fillStyle = '#e2e8f0';
-  ctx.beginPath(); ctx.moveTo(w/2, compH); ctx.lineTo(w/2 - 3, compH - 4); ctx.lineTo(w/2 + 3, compH - 4); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = pal.reticle;
+  ctx.beginPath(); ctx.moveTo(w/2, compH); ctx.lineTo(w/2 - 3.5, compH - 4.5); ctx.lineTo(w/2 + 3.5, compH - 4.5); ctx.closePath(); ctx.fill();
   ctx.textAlign = 'left';
 
-  // Flat minimalist attitude ring
+  // Swiss Braun timepiece-inspired flat horizon dial
   const cx = w / 2, cy = compH + (h - compH) / 2 + 1;
   const rad = Math.min(w * 0.40, (h - compH) * 0.42);
 
@@ -1100,13 +1178,13 @@ function drawHorizon(im) {
   ctx.translate(cx, cy);
   ctx.rotate(-roll);
   const pOff = Math.max(-rad, Math.min(rad, pitch * 2.0));
-  ctx.fillStyle = '#0e131b'; ctx.fillRect(-rad * 1.5, -rad * 1.5, rad * 3, rad * 1.5 + pOff);
-  ctx.fillStyle = '#141210'; ctx.fillRect(-rad * 1.5, pOff, rad * 3, rad * 1.5);
+  ctx.fillStyle = pal.sky; ctx.fillRect(-rad * 1.5, -rad * 1.5, rad * 3, rad * 1.5 + pOff);
+  ctx.fillStyle = pal.ground; ctx.fillRect(-rad * 1.5, pOff, rad * 3, rad * 1.5);
 
-  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 1.2;
+  ctx.strokeStyle = pal.ink; ctx.lineWidth = 1.4;
   ctx.beginPath(); ctx.moveTo(-rad * 1.4, pOff); ctx.lineTo(rad * 1.4, pOff); ctx.stroke();
-  ctx.strokeStyle = 'rgba(144,153,166,0.4)'; ctx.lineWidth = 1;
-  ctx.fillStyle = '#6b7280'; ctx.font = '8px ui-monospace, monospace';
+  ctx.strokeStyle = pal.axis; ctx.lineWidth = 1;
+  ctx.fillStyle = pal.tick; ctx.font = '8px ui-monospace, monospace';
   for (const deg of [-20, -10, 10, 20]) {
     const y = pOff - deg * 2.0;
     const lw = (Math.abs(deg) === 10) ? 12 : 18;
@@ -1115,16 +1193,17 @@ function drawHorizon(im) {
   }
   ctx.restore();
 
-  ctx.strokeStyle = '#2d333f'; ctx.lineWidth = 1.2;
+  // Outer dial ring + Braun vermilion reticle
+  ctx.strokeStyle = pal.ink; ctx.lineWidth = 1.25;
   ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
-  ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 1.6;
+  ctx.strokeStyle = pal.reticle; ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.moveTo(cx - 20, cy); ctx.lineTo(cx - 7, cy);
-  ctx.moveTo(cx + 7, cy); ctx.lineTo(cx + 20, cy);
+  ctx.moveTo(cx - 20, cy); ctx.lineTo(cx - 6, cy);
+  ctx.moveTo(cx + 6, cy); ctx.lineTo(cx + 20, cy);
   ctx.moveTo(cx, cy - 4); ctx.lineTo(cx, cy + 4);
   ctx.stroke();
 
-  ctx.fillStyle = '#6b7280'; ctx.font = '9.5px ui-monospace, monospace';
+  ctx.fillStyle = pal.tick; ctx.font = '600 9.5px ui-monospace, monospace';
   ctx.fillText(`YAW ${fmt(yaw,1)}°`, 7, h - 6);
   ctx.textAlign = 'right';
   ctx.fillText(`TILT ${fmt(im ? im.tilt_deg : 0, 2)}°`, w - 7, h - 6);
@@ -1134,37 +1213,33 @@ function drawHorizon(im) {
 function drawAnkleWidget(cvId, pitchDeg, rollDeg) {
   const cv = document.getElementById(cvId);
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
+  const pal = P();
+  ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h);
   const p = (pitchDeg || 0) * Math.PI / 180;
   const r = (rollDeg || 0) * Math.PI / 180;
-  ctx.strokeStyle = '#1d2129'; ctx.lineWidth = 1;
+  ctx.strokeStyle = pal.grid; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(8, h - 10); ctx.lineTo(w - 8, h - 10); ctx.stroke();
-  ctx.strokeStyle = '#262b35'; ctx.lineWidth = 1.5;
+  ctx.strokeStyle = pal.axis; ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.moveTo(w/2 - 22, 9); ctx.lineTo(w/2 + 22, 9); ctx.stroke();
   const rx = w / 2 + Math.max(-20, Math.min(20, r * 40));
-  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(rx, 9, 2.8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = pal.cTilt; ctx.beginPath(); ctx.arc(rx, 9, 3, 0, Math.PI * 2); ctx.fill();
   ctx.save();
   ctx.translate(w / 2, h - 18);
-  ctx.strokeStyle = '#596270'; ctx.lineWidth = 2.4;
+  ctx.strokeStyle = pal.tick; ctx.lineWidth = 3; ctx.lineCap = 'round';
   ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(0, 0); ctx.stroke();
   ctx.rotate(p);
-  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.strokeStyle = pal.ink; ctx.lineWidth = 3.5;
   ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(20, 0); ctx.stroke();
-  ctx.fillStyle = '#38bdf8'; ctx.beginPath(); ctx.arc(0, 0, 2.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = pal.reticle; ctx.beginPath(); ctx.arc(0, 0, 2.8, 0, Math.PI * 2); ctx.fill();
   ctx.restore();
 }
 
-/**
- * Swiss-minimalist Cartesian Time-Series Chart:
- *   - Explicit Left Y-Axis with numeric tick marks + unit
- *   - Explicit Bottom X-Axis with real timestamps + tick marks
- *   - Crisp multi-signal overlaid traces + hover crosshair & exact readout
- */
 function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
   const { hoverFrac, normalize, unit, hoverTargetId } = opts;
   const cv = document.getElementById(canvasId);
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
+  const pal = P();
+  ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h);
 
   const left = 52, right = w - 14, top = 22, bot = h - 30;
   const plotW = Math.max(40, right - left);
@@ -1180,100 +1255,81 @@ function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
   });
 
   let vmin = Infinity, vmax = -Infinity;
-  if (normalize) {
-    vmin = 0; vmax = 1;
-  } else {
-    for (const s of plotSeries) {
-      if (s.smin < vmin) vmin = s.smin;
-      if (s.smax > vmax) vmax = s.smax;
-    }
+  if (normalize) { vmin = 0; vmax = 1; }
+  else {
+    for (const s of plotSeries) { if (s.smin < vmin) vmin = s.smin; if (s.smax > vmax) vmax = s.smax; }
     if (!Number.isFinite(vmin)) { vmin = -1; vmax = 1; }
   }
 
-  // Subtle hairline horizontal grid + explicit Y-axis numeric ticks
-  ctx.font = '9.5px ui-monospace, monospace';
+  // Swiss hairline grid + explicit Y-axis numeric ticks
+  ctx.font = '500 9.5px ui-monospace, monospace';
   ctx.textAlign = 'right';
   const yTicks = 4;
   for (let i = 0; i <= yTicks; i++) {
     const y = top + plotH * (i / yTicks);
-    ctx.strokeStyle = (i === yTicks) ? '#2e3542' : 'rgba(255,255,255,0.045)';
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = pal.grid; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
-    // Left axis tick notch
-    ctx.strokeStyle = '#3b4252';
+    ctx.strokeStyle = pal.axis;
     ctx.beginPath(); ctx.moveTo(left - 4, y); ctx.lineTo(left, y); ctx.stroke();
-
     const val = vmax - (vmax - vmin) * (i / yTicks);
-    ctx.fillStyle = '#6b7280';
+    ctx.fillStyle = pal.tick;
     const lbl = normalize ? `${Math.round(val * 100)}%` : (Math.abs(val) >= 100 ? val.toFixed(0) : (Math.abs(val) >= 10 ? val.toFixed(1) : val.toFixed(2)));
     ctx.fillText(lbl, left - 7, y + 3);
   }
   ctx.textAlign = 'left';
 
-  // Y-axis unit caption at top-left
-  ctx.fillStyle = '#596270';
-  ctx.font = '9px ui-monospace, monospace';
-  ctx.fillText(normalize ? 'Y: %NORM' : `Y: ${unit || 'VAL'}`, 6, 12);
+  ctx.fillStyle = pal.tick; ctx.font = '600 9px ui-monospace, monospace';
+  ctx.fillText(normalize ? 'Y %NORM' : `Y ${unit || 'VAL'}`, 6, 12);
 
-  // Subtle vertical grid + explicit Bottom X-axis timestamps
+  // Explicit Bottom X-axis timestamps
   const nTimes = times.length;
   const xTicks = Math.min(5, Math.max(2, Math.floor(plotW / 110)));
   for (let i = 0; i <= xTicks; i++) {
     const frac = i / xTicks;
     const x = left + plotW * frac;
     if (i > 0 && i < xTicks) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.035)'; ctx.lineWidth = 1;
+      ctx.strokeStyle = pal.grid; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bot); ctx.stroke();
     }
-    ctx.strokeStyle = '#3b4252'; ctx.lineWidth = 1;
+    ctx.strokeStyle = pal.axis; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(x, bot); ctx.lineTo(x, bot + 4); ctx.stroke();
-
     let tLbl = '--';
-    if (nTimes > 0) {
-      const idx = Math.round(frac * (nTimes - 1));
-      tLbl = fmtTimestamp(times[idx], false);
-    }
-    ctx.fillStyle = '#6b7280';
-    ctx.font = '9.5px ui-monospace, monospace';
+    if (nTimes > 0) tLbl = fmtTimestamp(times[Math.round(frac * (nTimes - 1))], false);
+    ctx.fillStyle = pal.tick; ctx.font = '500 9.5px ui-monospace, monospace';
     ctx.textAlign = (i === 0) ? 'left' : (i === xTicks ? 'right' : 'center');
     ctx.fillText(tLbl, x, bot + 15);
   }
   ctx.textAlign = 'left';
 
-  // Cartesian L-axis spines (Left Y + Bottom X)
-  ctx.strokeStyle = '#343b48'; ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(left, top); ctx.lineTo(left, bot); ctx.lineTo(right, bot);
-  ctx.stroke();
+  // Crisp Cartesian L-axis spine
+  ctx.strokeStyle = pal.ink; ctx.globalAlpha = 0.55; ctx.lineWidth = 1.1;
+  ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, bot); ctx.lineTo(right, bot); ctx.stroke();
+  ctx.globalAlpha = 1;
 
-  // Zero dashed reference line when raw & crossing zero
   if (!normalize && vmin < 0 && vmax > 0) {
     const zy = top + plotH * (1 - (0 - vmin) / (vmax - vmin));
-    ctx.strokeStyle = 'rgba(144,153,166,0.22)'; ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = pal.axis; ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(left, zy); ctx.lineTo(right, zy); ctx.stroke();
     ctx.setLineDash([]);
   }
 
-  // Inline minimalist live legend along top bar (never overlaps X-axis timestamps!)
+  // Clean inline Swiss legend along top edge
   let lx = left + 4;
-  ctx.font = '10px ui-monospace, monospace';
+  ctx.font = '600 10px ui-monospace, monospace';
   for (const s of plotSeries) {
     const last = s.vals.length ? s.vals[s.vals.length - 1] : null;
     const txt = `${s.name} ${fmt(last, 2)}${s.unit || ''}`;
-    if (lx + txt.length * 6.2 + 16 > right) break;
-    ctx.fillStyle = s.color;
-    ctx.fillRect(lx, 7, 7, 2);
-    ctx.fillStyle = '#cbd5e1';
-    ctx.fillText(txt, lx + 10, 12);
-    lx += txt.length * 6.2 + 20;
+    if (lx + txt.length * 6.3 + 16 > right) break;
+    ctx.fillStyle = s.color; ctx.fillRect(lx, 7, 8, 2.5);
+    ctx.fillStyle = pal.ink; ctx.fillText(txt, lx + 11, 12);
+    lx += txt.length * 6.3 + 22;
   }
 
-  // Draw crisp anti-aliased signal curves (no heavy area fills)
+  // Swiss precision signal lines
   for (const s of plotSeries) {
     const n = s.vals.length;
     if (n < 2) continue;
-    const lo = normalize ? s.smin : vmin;
-    const hi = normalize ? s.smax : vmax;
+    const lo = normalize ? s.smin : vmin, hi = normalize ? s.smax : vmax;
     const span = Math.max(1e-6, hi - lo);
     ctx.beginPath();
     let started = false, anyPt = false, lastX = left, lastY = bot;
@@ -1286,39 +1342,33 @@ function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
       lastX = x; lastY = y; anyPt = true;
     }
     if (!anyPt) continue;
-    ctx.strokeStyle = s.color; ctx.lineWidth = 1.55; ctx.stroke();
-    ctx.fillStyle = s.color;
-    ctx.beginPath(); ctx.arc(lastX, lastY, 2.3, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = s.color; ctx.lineWidth = 1.65; ctx.stroke();
+    ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(lastX, lastY, 2.5, 0, Math.PI * 2); ctx.fill();
   }
 
-  // Hover vertical crosshair + exact point highlight + lossless timestamp readout
   if (hoverFrac !== null && nTimes > 1) {
     const idx = Math.round(hoverFrac * (nTimes - 1));
     const hx = left + plotW * (idx / Math.max(nTimes - 1, 1));
-    ctx.strokeStyle = 'rgba(243,245,248,0.4)'; ctx.setLineDash([2, 3]); ctx.lineWidth = 1;
+    ctx.strokeStyle = pal.reticle; ctx.setLineDash([2, 3]); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(hx, top); ctx.lineTo(hx, bot); ctx.stroke();
     ctx.setLineDash([]);
-
     for (const s of plotSeries) {
       const v = s.vals[idx];
       if (v === null || v === undefined || !Number.isFinite(v)) continue;
-      const lo = normalize ? s.smin : vmin;
-      const hi = normalize ? s.smax : vmax;
+      const lo = normalize ? s.smin : vmin, hi = normalize ? s.smax : vmax;
       const hy = top + plotH * (1 - (v - lo) / Math.max(1e-6, hi - lo));
-      ctx.fillStyle = s.color;
-      ctx.beginPath(); ctx.arc(hx, hy, 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(hx, hy, 3.4, 0, Math.PI * 2); ctx.fill();
     }
     const parts = plotSeries.map(s => `${s.name}=${fmt(s.vals[idx], 2)}${s.unit || ''}`);
-    const tStr = `${fmtTimestamp(times[idx], true)} (t=${fmt(times[idx], 2)}s)`;
     const el = document.getElementById(hoverTargetId);
-    if (el) el.textContent = `${tStr} · ` + parts.join(' · ');
+    if (el) el.textContent = `${fmtTimestamp(times[idx], true)} (t=${fmt(times[idx], 2)}s) · ` + parts.join(' · ');
   } else if (hoverTargetId === 'oscHover') {
     const el = document.getElementById('oscHover');
     if (el) {
       const span = nTimes > 1 ? Math.max(0, (times[nTimes - 1] || 0) - (times[0] || 0)) : 0;
       el.textContent = lang === 'zh'
-        ? `X轴: 时间戳 (窗口 ${span.toFixed(1)}s) · Y轴: ${normalize ? '多通道归一化 0–100%' : '物理数值'} · 悬停查看精确采样`
-        : `X: Timestamp (${span.toFixed(1)}s window) · Y: ${normalize ? 'Normalized 0–100%' : 'Physical'} · Hover for exact values`;
+        ? `X轴: 时间戳 (${span.toFixed(1)}s 窗口) · Y轴: ${normalize ? '多通道归一化 0–100%' : '真实物理刻度'} · 悬停读取精确采样`
+        : `X: Timestamp (${span.toFixed(1)}s) · Y: ${normalize ? 'Normalized 0–100%' : 'Physical'} · Hover for exact values`;
     }
   }
 }
@@ -1326,10 +1376,11 @@ function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
 function drawOdom(pts) {
   const cv = document.getElementById('cvOdom');
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
+  const pal = P();
+  ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h);
   const xy = pts.map(p => p.odom).filter(o => o && Number.isFinite(o[0]) && Number.isFinite(o[1]));
   if (!xy.length) {
-    ctx.fillStyle = '#596270'; ctx.font = '11px ui-monospace, monospace';
+    ctx.fillStyle = pal.tick; ctx.font = '11px ui-monospace, monospace';
     ctx.fillText(lang === 'zh' ? '等待 SLAM (/hric/loc/pose)...' : 'Waiting for SLAM (/hric/loc/pose)...', 14, h / 2);
     return;
   }
@@ -1340,52 +1391,51 @@ function drawOdom(pts) {
   }
   const cx = (xmin + xmax) / 2, cy = (ymin + ymax) / 2;
   const span = Math.max(0.4, xmax - xmin, ymax - ymin) * 1.4;
-  const left = 44, right = w - 12, top = 12, bot = h - 24;
+  const left = 46, right = w - 12, top = 12, bot = h - 24;
   const scale = Math.min(right - left, bot - top) / span;
   const ox = (left + right) / 2, oy = (top + bot) / 2;
 
-  // Minimalist Cartesian grid + axes
-  ctx.strokeStyle = 'rgba(255,255,255,0.045)'; ctx.lineWidth = 1;
+  ctx.strokeStyle = pal.grid; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(ox, top); ctx.lineTo(ox, bot); ctx.moveTo(left, oy); ctx.lineTo(right, oy); ctx.stroke();
-  ctx.strokeStyle = '#343b48';
+  ctx.strokeStyle = pal.axis;
   ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, bot); ctx.lineTo(right, bot); ctx.stroke();
 
-  ctx.fillStyle = '#596270'; ctx.font = '9px ui-monospace, monospace';
+  ctx.fillStyle = pal.tick; ctx.font = '9px ui-monospace, monospace';
   ctx.textAlign = 'right';
-  ctx.fillText(`${(cy + span/2).toFixed(2)}m`, left - 4, top + 7);
-  ctx.fillText(`${(cy - span/2).toFixed(2)}m`, left - 4, bot);
+  ctx.fillText(`${(cy + span/2).toFixed(2)}m`, left - 5, top + 7);
+  ctx.fillText(`${(cy - span/2).toFixed(2)}m`, left - 5, bot);
   ctx.textAlign = 'left';
 
-  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 1.6;
+  ctx.strokeStyle = pal.ink; ctx.lineWidth = 1.8;
   ctx.beginPath();
   xy.forEach((o, i) => {
-    const px = ox + (o[0] - cx) * scale;
-    const py = oy - (o[1] - cy) * scale;
+    const px = ox + (o[0] - cx) * scale, py = oy - (o[1] - cy) * scale;
     if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
   });
   ctx.stroke();
 
   const last = xy[xy.length - 1];
   const lx = ox + (last[0] - cx) * scale, ly = oy - (last[1] - cy) * scale;
-  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(lx, ly, 3.6, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#9099a6'; ctx.font = '9.5px ui-monospace, monospace';
+  ctx.fillStyle = pal.reticle; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = pal.ink2; ctx.font = '600 9.5px ui-monospace, monospace';
   ctx.fillText(`X:${fmt(last[0],3)}m  Y:${fmt(last[1],3)}m  Z:${fmt(last[2],3)}m  (±${(span/2).toFixed(2)}m)`, left, h - 7);
 }
 
 function drawStick(cvId, x, y) {
   const cv = document.getElementById(cvId);
   const { ctx, w, h } = setupCanvas(cv);
+  const pal = P();
   const r = Math.min(w, h) * 0.4;
-  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
-  ctx.strokeStyle = '#262b35'; ctx.lineWidth = 1;
+  ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = pal.axis; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.arc(w/2, h/2, r, 0, Math.PI*2); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(w/2-r, h/2); ctx.lineTo(w/2+r, h/2); ctx.moveTo(w/2, h/2-r); ctx.lineTo(w/2, h/2+r); ctx.stroke();
   const sx = Math.max(-1, Math.min(1, x || 0)), sy = Math.max(-1, Math.min(1, y || 0));
-  const px = w/2 + sx*r*0.85, py = h/2 - sy*r*0.85;
-  ctx.fillStyle = '#e2e8f0'; ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = pal.reticle; ctx.beginPath(); ctx.arc(w/2 + sx*r*0.85, h/2 - sy*r*0.85, 4.5, 0, Math.PI*2); ctx.fill();
 }
 
 function renderOsc() {
+  const pal = P();
   const motors = (latestSnap && latestSnap.motors) || [];
   const m = motors[selectedSlot];
   if (m) {
@@ -1394,67 +1444,60 @@ function renderOsc() {
   }
   const times = historyPts.map(p => p.t);
   const activeSeries = [];
-  if (showSeries.pos) activeSeries.push({ name: 'Pos', unit: 'r', color: '#e2e8f0', vals: historyPts.map(p => p.pos ? p.pos[selectedSlot] : null) });
-  if (showSeries.rpm) activeSeries.push({ name: 'RPM', unit: '', color: '#38bdf8', vals: historyPts.map(p => p.rpm ? p.rpm[selectedSlot] : null) });
-  if (showSeries.curr) activeSeries.push({ name: 'Curr', unit: 'A', color: '#fb7185', vals: historyPts.map(p => p.curr ? p.curr[selectedSlot] : null) });
-  if (showSeries.tilt) activeSeries.push({ name: 'Tilt', unit: '°', color: '#34d399', vals: historyPts.map(p => p.tilt) });
-  if (showSeries.gyro) activeSeries.push({ name: '|ω|', unit: 'r/s', color: '#a78bfa', vals: historyPts.map(p => (p.wx != null ? Math.hypot(p.wx, p.wy || 0, p.wz || 0) : null)) });
-  if (showSeries.max_curr) activeSeries.push({ name: 'PeakI', unit: 'A', color: '#fbbf24', vals: historyPts.map(p => p.max_curr) });
-  if (showSeries.max_mos) activeSeries.push({ name: 'MOS', unit: '°C', color: '#fb923c', vals: historyPts.map(p => p.max_mos) });
-  if (showSeries.leg_age) activeSeries.push({ name: 'Age', unit: 'ms', color: '#94a3b8', vals: historyPts.map(p => p.leg_age) });
+  if (showSeries.pos) activeSeries.push({ name: 'Pos', unit: 'r', color: pal.cPos, vals: historyPts.map(p => p.pos ? p.pos[selectedSlot] : null) });
+  if (showSeries.rpm) activeSeries.push({ name: 'RPM', unit: '', color: pal.cRpm, vals: historyPts.map(p => p.rpm ? p.rpm[selectedSlot] : null) });
+  if (showSeries.curr) activeSeries.push({ name: 'Curr', unit: 'A', color: pal.cCurr, vals: historyPts.map(p => p.curr ? p.curr[selectedSlot] : null) });
+  if (showSeries.tilt) activeSeries.push({ name: 'Tilt', unit: '°', color: pal.cTilt, vals: historyPts.map(p => p.tilt) });
+  if (showSeries.gyro) activeSeries.push({ name: '|ω|', unit: 'r/s', color: pal.cGyro, vals: historyPts.map(p => (p.wx != null ? Math.hypot(p.wx, p.wy || 0, p.wz || 0) : null)) });
+  if (showSeries.max_curr) activeSeries.push({ name: 'PeakI', unit: 'A', color: pal.cPeak, vals: historyPts.map(p => p.max_curr) });
+  if (showSeries.max_mos) activeSeries.push({ name: 'MOS', unit: '°C', color: pal.cMos, vals: historyPts.map(p => p.max_mos) });
+  if (showSeries.leg_age) activeSeries.push({ name: 'Age', unit: 'ms', color: pal.cAge, vals: historyPts.map(p => p.leg_age) });
 
   const units = [...new Set(activeSeries.map(s => s.unit || 'VAL'))];
-  const singleUnit = units.length === 1 ? units[0] : 'MIX';
   drawTimeSeriesChart('cvMotor', activeSeries, times, {
-    hoverFrac: hoverMainFrac,
-    normalize: normOsc,
-    unit: singleUnit,
-    hoverTargetId: 'oscHover',
+    hoverFrac: hoverMainFrac, normalize: normOsc,
+    unit: units.length === 1 ? units[0] : 'MIX', hoverTargetId: 'oscHover',
   });
   document.getElementById('oscWindowMeta').textContent = `${historyPts.length} pts`;
 }
 
 function renderSecondaryPlot() {
+  const pal = P();
   const times = historyPts.map(p => p.t);
-  let series = [], unit = '°', norm = false, hint = '';
+  let series = [], unit = 'deg', norm = false, hint = '';
   if (secMode === 'att') {
     series = [
-      { name: 'Roll', unit: '°', color: '#38bdf8', vals: historyPts.map(p => p.roll) },
-      { name: 'Pitch', unit: '°', color: '#34d399', vals: historyPts.map(p => p.pitch) },
-      { name: 'Tilt', unit: '°', color: '#fbbf24', vals: historyPts.map(p => p.tilt) },
+      { name: 'Roll', unit: '°', color: pal.cRpm, vals: historyPts.map(p => p.roll) },
+      { name: 'Pitch', unit: '°', color: pal.cTilt, vals: historyPts.map(p => p.pitch) },
+      { name: 'Tilt', unit: '°', color: pal.cCurr, vals: historyPts.map(p => p.tilt) },
     ];
     unit = 'deg'; hint = 'Roll · Pitch · Tilt (°)';
   } else if (secMode === 'gyro') {
     series = [
-      { name: 'ωx', unit: '', color: '#e2e8f0', vals: historyPts.map(p => p.wx) },
-      { name: 'ωy', unit: '', color: '#38bdf8', vals: historyPts.map(p => p.wy) },
-      { name: 'ωz', unit: '', color: '#a78bfa', vals: historyPts.map(p => p.wz) },
+      { name: 'ωx', unit: '', color: pal.cPos, vals: historyPts.map(p => p.wx) },
+      { name: 'ωy', unit: '', color: pal.cRpm, vals: historyPts.map(p => p.wy) },
+      { name: 'ωz', unit: '', color: pal.cGyro, vals: historyPts.map(p => p.wz) },
     ];
     unit = 'rad/s'; hint = 'ωx · ωy · ωz (rad/s)';
   } else if (secMode === 'ankle') {
     series = [
-      { name: 'L-P', unit: '°', color: '#e2e8f0', vals: historyPts.map(p => p.l_ap) },
-      { name: 'L-R', unit: '°', color: '#38bdf8', vals: historyPts.map(p => p.l_ar) },
-      { name: 'R-P', unit: '°', color: '#34d399', vals: historyPts.map(p => p.r_ap) },
-      { name: 'R-R', unit: '°', color: '#fbbf24', vals: historyPts.map(p => p.r_ar) },
+      { name: 'L-P', unit: '°', color: pal.cPos, vals: historyPts.map(p => p.l_ap) },
+      { name: 'L-R', unit: '°', color: pal.cRpm, vals: historyPts.map(p => p.l_ar) },
+      { name: 'R-P', unit: '°', color: pal.cTilt, vals: historyPts.map(p => p.r_ap) },
+      { name: 'R-R', unit: '°', color: pal.cCurr, vals: historyPts.map(p => p.r_ar) },
     ];
     unit = 'deg'; hint = 'Serial L/R Pitch & Roll (°)';
   } else {
     series = [
-      { name: 'PeakI', unit: 'A', color: '#fb7185', vals: historyPts.map(p => p.max_curr) },
-      { name: 'MOS', unit: '°', color: '#fbbf24', vals: historyPts.map(p => p.max_mos) },
-      { name: 'LegAge', unit: 'ms', color: '#38bdf8', vals: historyPts.map(p => p.leg_age) },
-      { name: 'ImuAge', unit: 'ms', color: '#a78bfa', vals: historyPts.map(p => p.imu_age) },
+      { name: 'PeakI', unit: 'A', color: pal.cCurr, vals: historyPts.map(p => p.max_curr) },
+      { name: 'MOS', unit: '°', color: pal.cPeak, vals: historyPts.map(p => p.max_mos) },
+      { name: 'LegAge', unit: 'ms', color: pal.cRpm, vals: historyPts.map(p => p.leg_age) },
+      { name: 'ImuAge', unit: 'ms', color: pal.cGyro, vals: historyPts.map(p => p.imu_age) },
     ];
     unit = 'MIX'; norm = true; hint = 'Normalized Load & Sync Age';
   }
   if (hoverSecFrac === null) document.getElementById('secHover').textContent = hint;
-  drawTimeSeriesChart('cvImu', series, times, {
-    hoverFrac: hoverSecFrac,
-    normalize: norm,
-    unit,
-    hoverTargetId: 'secHover',
-  });
+  drawTimeSeriesChart('cvImu', series, times, { hoverFrac: hoverSecFrac, normalize: norm, unit, hoverTargetId: 'secHover' });
 }
 
 function renderMotorTable(snap) {
@@ -1480,17 +1523,17 @@ function renderMotorTable(snap) {
   for (const m of filtered) {
     const rpmW = Math.min(100, Math.abs(m.rpm || 0) / 60 * 100);
     const curW = Math.min(100, Math.abs(m.current_a || 0) / 25 * 100);
-    const tCol = (t) => t >= 70 ? '#ef4444' : (t >= 52 ? '#fbbf24' : '#9099a6');
+    const tCol = (t) => t >= 70 ? 'var(--err)' : (t >= 52 ? 'var(--ochre)' : 'var(--text-2)');
     const stTag = m.error ? `<span class="tag err">ERR ${m.error}</span>` : `<span class="tag ok">OK</span>`;
     html += `<tr class="clickable ${m._slot === selectedSlot ? 'selected' : ''}" data-slot="${m._slot}">
-      <td class="l" style="color:var(--text-2); font-weight:600">#${m.id}</td>
-      <td class="l" style="color:var(--text); font-weight:500">${m.name}</td>
+      <td class="l" style="color:var(--text-3); font-weight:600">#${m.id}</td>
+      <td class="l" style="color:var(--text); font-weight:600">${m.name}</td>
       <td class="l" style="color:var(--text-3)">${m.group || ''}</td>
       <td>${fmt(m.pos_rad,4)}</td>
       <td>${fmt(m.pos_deg,2)}°</td>
       <td>${fmt(m.vel_rad_s,4)}</td>
-      <td><div class="meter"><span>${fmt(m.rpm,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${rpmW}%;background:#38bdf8"></div></div></div></td>
-      <td><div class="meter"><span>${fmt(m.current_a,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${curW}%;background:#fb7185"></div></div></div></td>
+      <td><div class="meter"><span>${fmt(m.rpm,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${rpmW}%;background:var(--cobalt)"></div></div></div></td>
+      <td><div class="meter"><span>${fmt(m.current_a,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${curW}%;background:var(--accent)"></div></div></div></td>
       <td style="color:${tCol(m.temp_c)}">${fmt(m.temp_c,1)}°</td>
       <td style="color:${tCol(m.mos_temp_c)}">${fmt(m.mos_temp_c,1)}°</td>
       <td>${stTag}</td>
@@ -1498,9 +1541,7 @@ function renderMotorTable(snap) {
   }
   if (!html) html = `<tr><td colspan="11" class="l" style="color:var(--text-3); padding:16px;">${lang === 'zh' ? '无匹配电机' : 'No matching motors'}</td></tr>`;
   tbody.innerHTML = html;
-  tbody.querySelectorAll('tr.clickable').forEach(tr => {
-    tr.onclick = () => { selectSlot(Number(tr.dataset.slot)); switchView('overview'); };
-  });
+  tbody.querySelectorAll('tr.clickable').forEach(tr => { tr.onclick = () => { selectSlot(Number(tr.dataset.slot)); switchView('overview'); }; });
 }
 
 function renderSyncView(snap) {
@@ -1517,16 +1558,12 @@ function renderSyncView(snap) {
     const off = t.clock_offset_ms;
     let offHtml = '<span style="color:var(--text-3)">--</span>';
     if (off !== null && off !== undefined) {
-      if (Math.abs(off) > 200) {
-        skewed.push(`${k} (${(off / 1000).toFixed(2)}s)`);
-        offHtml = `<span class="tag warn">${(off / 1000).toFixed(2)} s</span>`;
-      } else {
-        offHtml = `<span style="color:var(--emerald)">${off.toFixed(1)} ms</span>`;
-      }
+      if (Math.abs(off) > 200) { skewed.push(`${k} (${(off / 1000).toFixed(2)}s)`); offHtml = `<span class="tag warn">${(off / 1000).toFixed(2)} s</span>`; }
+      else offHtml = `<span style="color:var(--forest)">${off.toFixed(1)} ms</span>`;
     }
     html += `<tr>
-      <td class="l" style="color:var(--text)">${k}</td>
-      <td style="color:var(--cyan)">${fmt(t.hz,1)} Hz</td>
+      <td class="l" style="font-weight:600;color:var(--text)">${k}</td>
+      <td style="color:var(--cobalt);font-weight:600">${fmt(t.hz,1)} Hz</td>
       <td style="color:var(--text-3)">${fmt(t.period_ms,1)} ms</td>
       <td>${fmt(t.age_ms,2)} ms</td>
       <td><span class="tag ${tagCls}">${tagTxt}</span></td>
@@ -1536,14 +1573,12 @@ function renderSyncView(snap) {
     </tr>`;
   }
   document.getElementById('topicBody').innerHTML = html;
-
-  const banner = document.getElementById('clockBanner');
-  const detail = document.getElementById('clockWarnDetail');
+  const banner = document.getElementById('clockBanner'), detail = document.getElementById('clockWarnDetail');
   if (skewed.length) {
     banner.className = 'notice warn';
     detail.innerHTML = (lang === 'zh')
-      ? `<strong>跨板时钟偏差：</strong> ${skewed.slice(0, 4).join('、')} —— 同步器已用本机单调到达时间（<code>recv_mono_ns</code>）消除偏差。`
-      : `<strong>Cross-board clock offset:</strong> ${skewed.slice(0, 4).join(', ')} — compensated via local <code>recv_mono_ns</code>.`;
+      ? `<strong>跨板时钟偏差：</strong> ${skewed.slice(0, 4).join('、')} —— 已由 <code>recv_mono_ns</code> 消除。`
+      : `<strong>Clock skew:</strong> ${skewed.slice(0, 4).join(', ')} — compensated via <code>recv_mono_ns</code>.`;
   } else {
     banner.className = 'notice';
     detail.textContent = (lang === 'zh') ? '全部传感器硬件时钟同步正常（偏差 < 200 ms）。' : 'All hardware clocks aligned (< 200 ms skew).';
@@ -1557,8 +1592,7 @@ function renderPowerView(snap) {
     document.getElementById('batMasterSub').textContent = `${fmt(bat.master_voltage_v,2)} V · ${fmt(bat.master_current_a,2)} A · PCB ${fmt(bat.master_pcb_temp_c,1)}°C`;
     const mb = document.getElementById('batMasterBar');
     mb.style.width = `${Math.max(0, Math.min(100, bat.master_power_pct || 0))}%`;
-    mb.style.background = bat.master_power_pct < 20 ? '#ef4444' : (bat.master_power_pct < 35 ? '#fbbf24' : '#34d399');
-
+    mb.style.background = bat.master_power_pct < 20 ? 'var(--err)' : (bat.master_power_pct < 35 ? 'var(--ochre)' : 'var(--forest)');
     document.getElementById('batAuxVal').textContent = `${fmt(bat.little_power_pct,0)}%`;
     document.getElementById('batAuxSub').textContent = `${fmt(bat.little_voltage_v,2)} V · Bus ${fmt(pb ? pb.bus_volt_v : null, 2)} V`;
     document.getElementById('batAuxBar').style.width = `${Math.max(0, Math.min(100, bat.little_power_pct || 0))}%`;
@@ -1576,10 +1610,10 @@ function renderPowerView(snap) {
     document.getElementById('branchGrid').innerHTML = branches.map(([name, v, c, t]) => `
       <div class="branch-card">
         <div style="display:flex;justify-content:space-between;margin-bottom:5px;">
-          <span style="font-weight:500;font-size:11.5px;color:var(--text-2)">${name}</span>
+          <span style="font-weight:600;font-size:11.5px;color:var(--text-2)">${name}</span>
           <span class="num" style="font-size:11px;color:var(--text-3)">${fmt(v,2)} V</span>
         </div>
-        <div class="num" style="font-size:16px;font-weight:600;color:var(--text)">${fmt(c,2)} A</div>
+        <div class="num" style="font-size:17px;font-weight:700;color:var(--text)">${fmt(c,2)} A</div>
         <div class="num" style="font-size:10.5px;color:var(--text-3);margin-top:2px">MOS ${t !== null && t !== undefined ? fmt(t,1) + '°C' : '--'}</div>
       </div>`).join('');
   }
@@ -1594,8 +1628,8 @@ function renderPowerView(snap) {
     ];
     document.getElementById('interlockGrid').innerHTML = items.map(([k, v, ok]) => `
       <div class="il-item ${ok ? 'safe' : 'danger'}">
-        <div style="font-size:10px;color:var(--text-3)">${k}</div>
-        <div class="num" style="font-weight:600;margin-top:3px;color:${ok ? 'var(--emerald)' : '#fca5a5'}">${v}</div>
+        <div style="font-size:9.5px;font-weight:700;color:var(--text-3)">${k}</div>
+        <div class="num" style="font-weight:700;margin-top:3px;color:${ok ? 'var(--forest)' : 'var(--err)'}">${v}</div>
       </div>`).join('');
   }
   const sb = snap.sbus;
@@ -1608,7 +1642,7 @@ function renderPowerView(snap) {
     document.getElementById('sbusRVal').textContent = `R: ${fmt(sb.sticks[2],2)}, ${fmt(sb.sticks[3],2)}`;
     const b = sb.buttons || {};
     document.getElementById('swGrid').innerHTML = 'abcdefgh'.split('').map(k =>
-      `<div class="sw-pill"><div style="color:var(--text-3);font-size:9.5px">${k.toUpperCase()}</div><div style="font-weight:600;color:var(--text)">${b[k] ?? 0}</div></div>`
+      `<div class="sw-pill"><div style="color:var(--text-3);font-size:9.5px;font-weight:700">${k.toUpperCase()}</div><div style="font-weight:700;color:var(--text)">${b[k] ?? 0}</div></div>`
     ).join('');
   }
 }
@@ -1616,31 +1650,27 @@ function renderPowerView(snap) {
 function updateAlertRibbon(snap, lastPt) {
   const alerts = []; let crit = false;
   const pk = snap.power_keys;
-  if (pk && (pk.is_estop || pk.is_remote_estop)) { alerts.push(lang === 'zh' ? '急停已触发 (E-STOP ACTIVE)' : 'E-STOP ACTIVE'); crit = true; }
+  if (pk && (pk.is_estop || pk.is_remote_estop)) { alerts.push('E-STOP ACTIVE'); crit = true; }
   const nErr = (snap.motors_with_errors || []).length;
-  if (nErr > 0) { alerts.push(lang === 'zh' ? `${nErr} 台电机存在故障码` : `${nErr} motor fault(s)`); crit = true; }
+  if (nErr > 0) { alerts.push(`${nErr} MOTOR FAULT(S)`); crit = true; }
   if (snap.battery && snap.battery.master_power_pct !== null && snap.battery.master_power_pct < 25) {
     const pct = Math.round(snap.battery.master_power_pct);
     alerts.push(lang === 'zh' ? `主电池低电量 (${pct}% · ${fmt(snap.battery.master_voltage_v,2)}V)` : `Low Battery (${pct}% · ${fmt(snap.battery.master_voltage_v,2)}V)`);
     if (pct < 15) crit = true;
   }
-  if (lastPt && lastPt.max_mos >= 65) {
-    alerts.push(lang === 'zh' ? `MOS 高温 (${fmt(lastPt.max_mos,1)}°C)` : `High MOS (${fmt(lastPt.max_mos,1)}°C)`);
-    if (lastPt.max_mos >= 75) crit = true;
-  }
+  if (lastPt && lastPt.max_mos >= 65) { alerts.push(`HIGH MOS (${fmt(lastPt.max_mos,1)}°C)`); if (lastPt.max_mos >= 75) crit = true; }
   const rib = document.getElementById('alertRibbon');
   if (alerts.length) {
     rib.className = 'alert-ribbon show' + (crit ? ' crit' : '');
-    document.getElementById('alertText').textContent = '! ' + alerts.join('  ·  ');
+    document.getElementById('alertText').textContent = '▲ ' + alerts.join('  ·  ');
     document.getElementById('alertMeta').textContent = `t=${fmt(snap.elapsed_s,1)}s`;
-  } else {
-    rib.className = 'alert-ribbon';
-  }
+  } else rib.className = 'alert-ribbon';
 }
 
 function renderAll() {
   const snap = latestSnap;
   if (!snap) return;
+  const pal = P();
   const lastPt = historyPts.length ? historyPts[historyPts.length - 1] : null;
 
   document.getElementById('liveChip').className = 'live-chip';
@@ -1704,7 +1734,7 @@ function renderAll() {
       : `Bus ${fmt(snap.power_board?.bus_volt_v,2)}V · ${fmt(b.master_current_a,2)}A · Aux ${fmt(b.little_power_pct,0)}%`;
     const bar = document.getElementById('kpiBatBar');
     bar.style.width = `${pct}%`;
-    bar.style.background = pct < 20 ? '#ef4444' : (pct < 35 ? '#fbbf24' : '#34d399');
+    bar.style.background = pct < 20 ? 'var(--err)' : (pct < 35 ? 'var(--ochre)' : 'var(--forest)');
     const bTag = document.getElementById('kpiBatDelta');
     bTag.textContent = pct < 20 ? 'LOW' : (pct < 35 ? 'WARN' : 'OK');
     bTag.className = 'tag num ' + (pct < 20 ? 'err' : (pct < 35 ? 'warn' : 'ok'));
@@ -1713,9 +1743,9 @@ function renderAll() {
 
   if (activeView === 'overview') {
     const tail = historyPts.slice(-60);
-    drawSparkline('cvSparkTilt', tail.map(p => p.tilt), '#e2e8f0');
-    drawSparkline('cvSparkLoad', tail.map(p => p.max_curr), '#38bdf8');
-    drawSparkline('cvSparkTemp', tail.map(p => p.max_mos), '#fbbf24');
+    drawSparkline('cvSparkTilt', tail.map(p => p.tilt), pal.cPos);
+    drawSparkline('cvSparkLoad', tail.map(p => p.max_curr), pal.cRpm);
+    drawSparkline('cvSparkTemp', tail.map(p => p.max_mos), pal.cCurr);
 
     renderHumanoid(snap);
     drawHorizon(im);
@@ -1732,13 +1762,9 @@ function renderAll() {
     const tOdom = snap.active_topics && snap.active_topics['/hric/loc/pose'];
     document.getElementById('odomMeta').textContent = tOdom ? `${fmt(tOdom.hz,1)} Hz` : '--';
     drawOdom(historyPts);
-  } else if (activeView === 'motors') {
-    renderMotorTable(snap);
-  } else if (activeView === 'sync') {
-    renderSyncView(snap);
-  } else if (activeView === 'power') {
-    renderPowerView(snap);
-  }
+  } else if (activeView === 'motors') renderMotorTable(snap);
+  else if (activeView === 'sync') renderSyncView(snap);
+  else if (activeView === 'power') renderPowerView(snap);
 }
 
 let streamHz = 5, eventSource = null, bwBytes = 0, bwSince = performance.now();
@@ -1750,7 +1776,7 @@ function loadRuns() {
     if (!tb) return;
     if (!list.length) { tb.innerHTML = '<tr><td colspan="6" class="l" style="color:var(--text-3)">暂无录包</td></tr>'; return; }
     tb.innerHTML = list.map(r => `<tr>
-      <td class="l" style="color:var(--text)">${r.name}</td>
+      <td class="l" style="font-weight:600">${r.name}</td>
       <td>${r.is_active ? '<span class="tag ok">LIVE</span>' : '<span class="tag muted">DONE</span>'}</td>
       <td>${r.frames ?? '--'}</td>
       <td>${r.npz_kb !== null ? (r.npz_kb > 1024 ? (r.npz_kb/1024).toFixed(2)+' MB' : r.npz_kb+' KB') : '--'}</td>
@@ -1799,19 +1825,15 @@ function connectSSE() {
   const es = new EventSource(`/api/stream?hz=${streamHz}`);
   eventSource = es;
   let needsBackfill = false;
-  es.onopen = () => {
-    if (needsBackfill) {
-      needsBackfill = false;
-      fetch('/api/snapshot').then(r => r.json()).then(p => applyPayload(p, 0)).catch(() => {});
-    }
-  };
+  es.onopen = () => { if (needsBackfill) { needsBackfill = false; fetch('/api/snapshot').then(r => r.json()).then(p => applyPayload(p, 0)).catch(() => {}); } };
   es.onmessage = ev => { if (!paused) { try { applyPayload(JSON.parse(ev.data), ev.data.length); } catch (e) {} } };
   es.onerror = () => {
     needsBackfill = true;
     document.getElementById('liveChip').className = 'live-chip off';
-    document.getElementById('liveText').textContent = (lang === 'zh') ? '重连中...' : 'Reconnecting';
+    document.getElementById('liveText').textContent = (lang === 'zh') ? '重连中' : 'RECONNECTING';
   };
 }
+updateSeriesDots();
 connectSSE();
 </script>
 </body>

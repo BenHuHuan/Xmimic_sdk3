@@ -1,16 +1,17 @@
-"""Zero-dependency Ultra-Minimalist ANSI TrueColor Terminal TUI for Tiangong 3 (Xmimic_sdk3).
+"""Zero-dependency Claude-Code-inspired Dark High-Contrast Terminal TUI for Tiangong 3 (Xmimic_sdk3).
 
-Swiss-precision minimalist instrumentation with ZERO information loss:
-  - High-resolution Unicode Braille (2x4 sub-pixel) multi-trace coordinate plotter
-    with explicit Y-axis numeric ticks on the left and X-axis timestamps along the bottom.
-  - Multi-signal overlay presets ([c]): JOINT+BODY / ATTITUDE / ANKLES / LOAD+SYNC,
-    plus [n] Normalize toggle and [j/k]/[[]] 31-joint selector.
-  - Hairline monochrome layout across all 4 lossless views:
+Design language:
+  - Warm-charcoal dark base with crisp high-contrast ivory typography & terracotta (`#e07a5f`) accents.
+  - MuJoCo-style articulated capsule-sphere 31-DoF mannequin (pure circles/capsules, zero stick-figure lines).
+  - High-resolution Unicode Braille (2x4 sub-pixel) multi-trace coordinate plotter with
+    explicit Y-axis numeric ticks on the left and X-axis real timestamps along the bottom.
+  - Clean airy Claude-Code-style framing (`╭─╮` header banner + `❯` section cues + prompt footer)
+    with ZERO information loss across all 4 tabs:
       1:Cockpit  2:31 Motors  3:Sync/ROS  4:Power/SBUS
 
 SAFETY GUARANTEE:
   Strictly READ-ONLY visualization (HTTP GET / SSE client or local recorder reader).
-  Works with Python 3.9+ stdlib only — zero external deps, works over SSH or Wi-Fi.
+  Python 3.9+ stdlib only — zero external deps, works over SSH or Wi-Fi.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
-# Ultra-Minimalist Swiss TrueColor Palette + East-Asian-aware width helpers
+# Claude-Code Dark High-Contrast TrueColor Palette + Width Helpers
 # ---------------------------------------------------------------------------
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -51,35 +52,39 @@ def bg(r: int, g: int, b: int) -> str:
     return f"\x1b[48;2;{r};{g};{b}m"
 
 
-# Restrained matte graphite + Swiss precision signal accents
-C_TEXT = fg(242, 244, 248)       # High-contrast ivory numbers
-C_TEXT2 = fg(156, 165, 178)      # Secondary labels
-C_MUTED = fg(96, 106, 120)       # Axis ticks / metadata
-C_RULE = fg(46, 52, 64)          # Hairline rules & grid
-C_AXIS = fg(92, 102, 118)        # Coordinate axes
+# Warm-charcoal dark high-contrast palette (Claude Code inspired)
+C_TEXT = fg(246, 245, 240)       # Crisp warm ivory primary
+C_TEXT2 = fg(188, 185, 178)      # High-contrast warm stone secondary
+C_MUTED = fg(118, 116, 110)      # Calm dim metadata / ticks
+C_RULE = fg(56, 58, 64)          # Subtle charcoal hairlines
+C_AXIS = fg(108, 108, 104)       # Crisp coordinate axis spine
 
-C_ICE = fg(226, 232, 240)        # Trace 1: Pos / Primary
-C_CYAN = fg(56, 189, 248)        # Trace 2: RPM / Primary accent
-C_CORAL = fg(251, 113, 133)      # Trace 3: Current
-C_MINT = fg(52, 211, 153)        # Trace 4: Tilt / OK
-C_AMBER = fg(251, 191, 36)       # Trace 5: Thermal / Warning
-C_VIOLET = fg(167, 139, 250)     # Trace 6: Gyro / Aux
-C_ROSE = fg(239, 68, 68)         # Fault / E-STOP / Critical
+C_CLAY = fg(224, 122, 95)        # Signature warm terracotta accent
+C_CLAY_HI = fg(242, 152, 124)    # Bright terracotta highlight
+C_ICE = fg(244, 243, 238)        # Trace 1: Warm ivory
+C_SKY = fg(125, 211, 252)        # Trace 2: Crisp sky
+C_MINT = fg(110, 231, 183)       # Trace 3 / OK: Fresh sage mint
+C_HONEY = fg(251, 191, 36)       # Trace 4 / Warn: Warm honey
+C_LAV = fg(196, 181, 253)        # Trace 5: Soft lavender
+C_ERR = fg(248, 113, 113)        # Critical / Fault / E-STOP
 
-# Backwards-compatible aliases
+# Compatibility aliases
 C_BORDER = C_RULE
-C_BLUE = C_CYAN
-C_PINK = C_CORAL
+C_CYAN = C_SKY
+C_CORAL = C_CLAY
+C_AMBER = C_HONEY
+C_VIOLET = C_LAV
+C_ROSE = C_ERR
 C_GREEN = C_MINT
+C_BLUE = C_SKY
+C_PINK = C_CLAY
 
-BG_BAR = bg(15, 17, 22)
-BG_SEL = bg(28, 33, 43)
-BG_WARN = bg(52, 34, 10)
-BG_CRIT = bg(64, 14, 20)
+BG_CANVAS = bg(17, 18, 20)
+BG_BAR = bg(24, 25, 29)
+BG_SEL = bg(44, 34, 31)          # Subtle warm terracotta-tinted selection
+BG_WARN = bg(58, 40, 14)
+BG_CRIT = bg(68, 20, 24)
 
-SPARK_CHARS = "▁▂▃▄▅▆▇█"
-
-# Unicode Braille 2x4 dot bitmasks (col 0..1, row 0..3)
 _BRAILLE_BITS = (
     (0x01, 0x08),
     (0x02, 0x10),
@@ -103,7 +108,6 @@ def vis_len(s: str) -> int:
 
 
 def clip_ansi(s: str, max_w: int) -> str:
-    """Truncate string containing ANSI codes to exact visible width `max_w`."""
     if max_w <= 0:
         return ""
     out: List[str] = []
@@ -170,8 +174,7 @@ def fmt_timestamp(t_rel: Optional[float], start_epoch: Optional[float]) -> str:
         return "--:--"
     if start_epoch is not None:
         try:
-            dt = _dt.datetime.fromtimestamp(start_epoch + float(t_rel))
-            return dt.strftime("%H:%M:%S")
+            return _dt.datetime.fromtimestamp(start_epoch + float(t_rel)).strftime("%H:%M:%S")
         except Exception:
             pass
     return f"{float(t_rel):.1f}s"
@@ -184,8 +187,7 @@ def _parse_start_epoch(snap: Optional[Dict[str, Any]]) -> Optional[float]:
     if not raw or not isinstance(raw, str):
         return None
     try:
-        s = raw.replace("Z", "+00:00")
-        return _dt.datetime.fromisoformat(s).timestamp()
+        return _dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
     except Exception:
         return None
 
@@ -206,35 +208,31 @@ def bipolar_bar(val: float, limit: float, half_w: int, color: str) -> str:
         if idx == pos:
             chars.append(f"{BOLD}{color}●{RST}")
         elif idx == half_w:
-            chars.append(f"{C_MUTED}┼{RST}")
+            chars.append(f"{C_MUTED}│{RST}")
         else:
-            chars.append(f"{C_RULE}─{RST}")
+            chars.append(f"{C_RULE}·{RST}")
     return "".join(chars)
 
 
-def make_section(title: str, lines: List[str], width: int, right_meta: str = "") -> List[str]:
-    """Ultra-minimalist Swiss hairline section: thin top rule + clean content."""
-    t_str = f"{BOLD}{C_TEXT2}{title}{RST}"
+def make_claude_section(title: str, lines: List[str], width: int, right_meta: str = "") -> List[str]:
+    """Claude-Code-style open section: terracotta prompt glyph `❯`, crisp title, quiet rule."""
+    t_str = f"{C_CLAY}❯{RST} {BOLD}{C_TEXT}{title}{RST}"
     r_str = f" {C_MUTED}{right_meta}{RST}" if right_meta else ""
-    t_w = vis_len(t_str)
-    r_w = vis_len(r_str)
-    rem = max(1, width - t_w - r_w - 1)
+    rem = max(1, width - vis_len(t_str) - vis_len(r_str) - 1)
     top = pad_ansi(f"{t_str} {C_RULE}{'─' * rem}{RST}{r_str}", width)
     body = [pad_ansi(ln, width) for ln in lines]
     return [top] + body
 
 
-def hstack_minimal(cols: List[List[str]], widths: List[int]) -> List[str]:
-    """Join columns horizontally with a single subtle hairline vertical divider."""
+def hstack_open(cols: List[List[str]], widths: List[int], gap: int = 3) -> List[str]:
+    """Join columns cleanly with airy negative space (no harsh box walls)."""
     if not cols:
         return []
     h = max(len(c) for c in cols)
-    sep = f" {C_RULE}│{RST} "
+    sep = " " * gap
     out: List[str] = []
     for r in range(h):
-        parts = []
-        for c, w in zip(cols, widths):
-            parts.append(pad_ansi(c[r] if r < len(c) else "", w))
+        parts = [pad_ansi(c[r] if r < len(c) else "", w) for c, w in zip(cols, widths)]
         out.append(sep.join(parts))
     return out
 
@@ -250,21 +248,14 @@ def render_braille_chart(
     start_epoch: Optional[float] = None,
     use_braille: bool = True,
 ) -> List[str]:
-    """Render a multi-series Unicode Braille (2x4 sub-pixel) coordinate chart.
-
-    Layout:
-      - Left column: explicit Y-axis numeric ticks (top, mid, bottom) + hairline `│` spine
-      - Main plot: overlaid sub-pixel Braille curves with hairline zero/mid reference
-      - Bottom rows: hairline `└────┴────┴────` X-axis spine + explicit timestamps
-    """
+    """Render a multi-series 2x4 Unicode Braille coordinate chart (Y-left values, X-bottom timestamps)."""
     height = max(5, int(height))
-    plot_rows = max(3, height - 2)  # reserve 2 rows for X-axis spine + timestamp labels
+    plot_rows = max(3, height - 2)
     y_lbl_w = 7
-    plot_cols = max(12, width - y_lbl_w - 2)  # `y_lbl(7) + ' │'(2) + plot_cols`
+    plot_cols = max(12, width - y_lbl_w - 2)
     px_w = plot_cols * 2
     px_h = plot_rows * 4
 
-    # Prepare per-series min/max
     prepared = []
     gmin = float("inf")
     gmax = float("-inf")
@@ -289,7 +280,6 @@ def render_braille_chart(
     if not math.isfinite(gmin) or not math.isfinite(gmax):
         gmin, gmax = -1.0, 1.0
 
-    # Pixel canvas: bitmask + winning color per character cell
     bits = [[0] * plot_cols for _ in range(plot_rows)]
     colors: List[List[str]] = [[""] * plot_cols for _ in range(plot_rows)]
 
@@ -318,7 +308,6 @@ def render_braille_chart(
                 err += dx
                 y0 += sy
 
-    # Rasterize traces (draw later traces on top so primary trace wins color if drawn last)
     for s in reversed(prepared):
         vals = s.get("vals") or []
         n = len(vals)
@@ -343,14 +332,12 @@ def render_braille_chart(
                 _set_px(px, py, col)
             prev = (px, py)
 
-    # Mid-row hairline grid index
     mid_row = plot_rows // 2
     zero_row: Optional[int] = None
     if (not normalize) and gmin < 0.0 < gmax:
         z_frac = 1.0 - (0.0 - gmin) / (gmax - gmin)
         zero_row = max(0, min(plot_rows - 1, int(round(z_frac * (plot_rows - 1)))))
 
-    # Build plot rows with explicit Y-axis numeric labels
     out: List[str] = []
     for r in range(plot_rows):
         if r == 0:
@@ -380,7 +367,7 @@ def render_braille_chart(
                     bg_ch = "┈"
                     bg_col = C_AXIS
                 elif r == mid_row:
-                    bg_ch = "·" if (c % 2 == 0) else " "
+                    bg_ch = "·" if (c % 3 == 0) else " "
                     bg_col = C_RULE
                 else:
                     bg_ch = " "
@@ -393,7 +380,6 @@ def render_braille_chart(
             row_chars.append(RST)
         out.append(pad_ansi(f"{y_txt} {C_AXIS}{tick}{RST}{''.join(row_chars)}", width))
 
-    # X-axis spine with 3 tick marks (left, mid, right)
     mid_x = plot_cols // 2
     axis_chars = ["─"] * plot_cols
     axis_chars[0] = "┴"
@@ -404,19 +390,16 @@ def render_braille_chart(
     u_tag = ("%NORM" if normalize else (unit or "VAL"))[:y_lbl_w]
     out.append(pad_ansi(f"{C_MUTED}{u_tag:>{y_lbl_w}s}{RST} {C_AXIS}└{''.join(axis_chars)}{RST}", width))
 
-    # X-axis explicit timestamp labels (start, mid, latest)
     valid_t = [float(t) for t in times if t is not None and math.isfinite(float(t))]
     if valid_t:
         t0, tm, t1 = valid_t[0], valid_t[len(valid_t) // 2], valid_t[-1]
         l_lbl = fmt_timestamp(t0, start_epoch)
         m_lbl = fmt_timestamp(tm, start_epoch)
         r_lbl = fmt_timestamp(t1, start_epoch)
-        span_s = max(0.0, t1 - t0)
-        x_meta = f"Δ{span_s:.1f}s"
+        x_meta = f"Δ{max(0.0, t1 - t0):.1f}s"
     else:
         l_lbl, m_lbl, r_lbl, x_meta = "t=0.0s", "--", "now", "TIME"
 
-    # Place timestamp labels cleanly aligned under left, mid, right ticks
     lbl_buf = [" "] * plot_cols
 
     def _put(pos: int, txt: str) -> None:
@@ -435,37 +418,37 @@ def render_braille_chart(
 
 def heat_color(m: Optional[Dict[str, Any]], mode: str) -> str:
     if not m:
-        return C_MUTED
+        return C_RULE
     if m.get("error"):
-        return C_ROSE
+        return C_ERR
     if mode == "mos":
         t = m.get("mos_temp_c")
         if t is None or not math.isfinite(float(t)):
             t = m.get("temp_c") or 25.0
         t = float(t)
         if t >= 70:
-            return C_ROSE
+            return C_ERR
         if t >= 52:
-            return C_AMBER
+            return C_HONEY
         if t >= 38:
-            return C_CYAN
+            return C_SKY
         return C_MINT
     if mode == "curr":
         c = abs(float(m.get("current_a") or 0.0))
         if c >= 15:
-            return C_ROSE
+            return C_ERR
         if c >= 6:
-            return C_AMBER
+            return C_HONEY
         if c >= 1.5:
-            return C_VIOLET
-        return C_CYAN
+            return C_CLAY
+        return C_SKY
     r = abs(float(m.get("rpm") or 0.0))
     if r >= 40:
-        return C_ROSE
+        return C_ERR
     if r >= 15:
-        return C_AMBER
+        return C_HONEY
     if r >= 2:
-        return C_CYAN
+        return C_SKY
     return C_MINT
 
 
@@ -495,7 +478,7 @@ class RemoteTelemetryClient:
     def fetch_snapshot_once(self, timeout: float = 4.0) -> Optional[Dict[str, Any]]:
         req = urllib.request.Request(
             f"{self.base_url}/api/snapshot",
-            headers={"Accept-Encoding": "gzip", "User-Agent": "Xmimic-TUI/2.0"},
+            headers={"Accept-Encoding": "gzip", "User-Agent": "Xmimic-TUI/3.0"},
         )
         with self._opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
@@ -526,7 +509,7 @@ class RemoteTelemetryClient:
                 self.fetch_snapshot_once(timeout=4.0)
                 req = urllib.request.Request(
                     f"{self.base_url}/api/stream?hz={self.stream_hz:g}",
-                    headers={"Accept": "text/event-stream", "User-Agent": "Xmimic-TUI/2.0"},
+                    headers={"Accept": "text/event-stream", "User-Agent": "Xmimic-TUI/3.0"},
                 )
                 with self._opener.open(req, timeout=8.0) as resp:
                     while not self._stop_ev.is_set():
@@ -577,11 +560,11 @@ class RemoteTelemetryClient:
 
 
 # ---------------------------------------------------------------------------
-# Pure Ultra-Minimalist Frame Renderer
+# Claude-Code Dark High-Contrast Frame Renderer
 # ---------------------------------------------------------------------------
 
 class TelemetryTUIRenderer:
-    """Renders an ultra-minimalist lossless ANSI TrueColor frame."""
+    """Renders a Claude-Code-inspired dark high-contrast frame with MuJoCo capsule mannequin."""
 
     HEAT_MODES = ("mos", "curr", "rpm")
     SORT_KEYS = ("id", "mos_temp_c", "current_a", "rpm")
@@ -589,7 +572,7 @@ class TelemetryTUIRenderer:
     CHART_PRESETS = ("JOINT+BODY", "ATTITUDE", "ANKLES", "LOAD+SYNC")
 
     def __init__(self) -> None:
-        self.tab = 1  # 1=Cockpit, 2=31 Motors, 3=Sync/ROS, 4=Power/SBUS
+        self.tab = 1
         self.selected_slot = 3  # #54 l_knee
         self.heat_idx = 0
         self.sort_idx = 0
@@ -617,7 +600,6 @@ class TelemetryTUIRenderer:
         return self.CHART_PRESETS[self.chart_idx]
 
     def handle_key(self, ch: str) -> bool:
-        """Process a single keypress; return False to quit."""
         if ch in ("q", "Q", "\x03"):
             return False
         if ch in ("1", "2", "3", "4"):
@@ -654,44 +636,50 @@ class TelemetryTUIRenderer:
             self.paused = not self.paused
         return True
 
-    def _dot(self, motors: List[Dict[str, Any]], slot: int) -> str:
+    def _sphere(self, motors: List[Dict[str, Any]], slot: int, glyph: str = "●") -> str:
+        """Render a single MuJoCo capsule-mannequin sphere node."""
         m = motors[slot] if 0 <= slot < len(motors) else None
         col = heat_color(m, self.heat_mode)
         if slot == self.selected_slot:
-            return f"{BOLD}{C_ICE}◉{RST}"
-        return f"{col}●{RST}"
+            return f"{BOLD}{C_CLAY_HI}◎{RST}"
+        return f"{col}{glyph}{RST}"
 
     def _render_header(self, snap: Optional[Dict[str, Any]], history: List[Dict[str, Any]], meta: Dict[str, Any], width: int) -> List[str]:
+        """Claude-Code signature compact rounded top banner card."""
         conn = bool(meta.get("connected"))
-        live_tag = f"{C_MINT}●{RST} {C_TEXT}LIVE {meta.get('hz', 5):g}Hz{RST}" if conn else f"{C_ROSE}● OFFLINE{RST}"
+        live_tag = f"{C_MINT}●{RST} {C_TEXT}live {meta.get('hz', 5):g}Hz{RST}" if conn else f"{C_ERR}● offline{RST}"
         if self.paused:
-            live_tag = f"{C_AMBER}❚❚ PAUSED{RST}"
-        mode = (snap.get("mode") if snap else "READ_ONLY") or "READ_ONLY"
+            live_tag = f"{C_HONEY}❚❚ paused{RST}"
+        mode = (snap.get("mode") if snap else "readonly") or "readonly"
         fsm = (history[-1].get("fsm") if history else "READ_ONLY") or "READ_ONLY"
         pk = snap.get("power_keys") if snap else None
         estop = bool(pk and (pk.get("is_estop") or pk.get("is_remote_estop")))
-        estop_tag = f"{BOLD}{C_ROSE}ESTOP:TRIP{RST}" if estop else f"{C_MUTED}ESTOP:OK{RST}"
+        estop_tag = f"{BOLD}{C_ERR}E-STOP TRIP{RST}" if estop else f"{C_MINT}E-STOP OK{RST}"
         n_err = len((snap.get("motors_with_errors") if snap else None) or [])
-        err_tag = f"{BOLD}{C_ROSE}ERR:{n_err}{RST}" if n_err else f"{C_MUTED}ERR:0{RST}"
+        err_tag = f"{BOLD}{C_ERR}{n_err} err{RST}" if n_err else f"{C_MUTED}0 err{RST}"
 
-        bat_str = f"{C_MUTED}BAT --%{RST}"
+        bat_str = f"{C_MUTED}bat --%{RST}"
         bat = snap.get("battery") if snap else None
         if bat and bat.get("master_power_pct") is not None:
             pct = float(bat["master_power_pct"])
-            bcol = C_ROSE if pct < 20 else (C_AMBER if pct < 35 else C_TEXT)
-            bat_str = f"{C_MUTED}BAT{RST} {BOLD}{bcol}{pct:.0f}%{RST} {C_MUTED}{fmt_num(bat.get('master_voltage_v'), 1)}V{RST}"
+            bcol = C_ERR if pct < 20 else (C_HONEY if pct < 35 else C_TEXT)
+            bat_str = f"{C_MUTED}bat{RST} {BOLD}{bcol}{pct:.0f}%{RST} {C_MUTED}{fmt_num(bat.get('master_voltage_v'), 1)}V{RST}"
 
         cpu_str = f"{C_MUTED}x86{RST} {C_TEXT2}{fmt_num(snap.get('x86_temp_c') if snap else None, 0)}°{RST}"
         bw_str = f"{meta.get('kbps', 0.0):.1f}KB/s" if meta.get("kbps") else meta.get("source", "local")
         rec_ticks = snap.get("recorded_ticks", 0) if snap else 0
 
-        sep = f" {C_RULE}│{RST} "
-        left = f" {BOLD}{C_TEXT}T3{RST}{sep}{live_tag}{sep}{C_MUTED}{mode.upper()} · {fsm}{RST}{sep}{estop_tag} {err_tag}"
-        right = f"{bat_str}{sep}{cpu_str}{sep}{C_ROSE}●{RST}{C_MUTED}{rec_ticks}f{RST}{sep}{C_TEXT2}{bw_str}{RST} "
-        gap = max(1, width - vis_len(left) - vis_len(right))
-        bar = f"{BG_BAR}{pad_ansi(left + (' ' * gap) + right, width)}{RST}"
+        inner = max(20, width - 2)
+        left = f" {C_CLAY}◆{RST} {BOLD}{C_TEXT}Tiangong 3{RST} {C_MUTED}·{RST} {live_tag} {C_MUTED}·{RST} {C_TEXT2}{fsm}{RST} {C_MUTED}({mode}){RST} {C_MUTED}·{RST} {estop_tag} {C_MUTED}·{RST} {err_tag}"
+        right = f"{bat_str} {C_MUTED}·{RST} {cpu_str} {C_MUTED}·{RST} {C_CLAY}●{RST} {C_TEXT2}{rec_ticks}f{RST} {C_MUTED}·{RST} {C_MUTED}{bw_str}{RST} "
+        gap = max(1, inner - vis_len(left) - vis_len(right))
+        row = pad_ansi(left + (" " * gap) + right, inner)
 
-        out = [bar]
+        top = f"{C_RULE}╭{'─' * inner}╮{RST}"
+        mid = f"{C_RULE}│{RST}{row}{C_RULE}│{RST}"
+        bot = f"{C_RULE}╰{'─' * inner}╯{RST}"
+        out = [top, mid, bot]
+
         alerts: List[str] = []
         crit = False
         if estop:
@@ -701,7 +689,7 @@ class TelemetryTUIRenderer:
             alerts.append(f"{n_err} MOTOR FAULT(S)")
             crit = True
         if bat and bat.get("master_power_pct") is not None and float(bat["master_power_pct"]) < 25.0:
-            alerts.append(f"LOW BAT {float(bat['master_power_pct']):.0f}% ({fmt_num(bat.get('master_voltage_v'), 2)}V)")
+            alerts.append(f"LOW BATTERY {float(bat['master_power_pct']):.0f}% ({fmt_num(bat.get('master_voltage_v'), 2)}V)")
             if float(bat["master_power_pct"]) < 15.0:
                 crit = True
         if history and (history[-1].get("max_mos") or 0) >= 65.0:
@@ -710,8 +698,8 @@ class TelemetryTUIRenderer:
             alerts.append(f"LINK {meta['err']}")
         if alerts:
             bgc = BG_CRIT if crit else BG_WARN
-            fgc = C_ROSE if crit else C_AMBER
-            out.append(f"{bgc}{BOLD}{fgc}{pad_ansi(' ! ' + '  ·  '.join(alerts), width)}{RST}")
+            fgc = C_ERR if crit else C_HONEY
+            out.append(f"{bgc}{BOLD}{fgc}{pad_ansi('  ▲ ' + '  ·  '.join(alerts), width)}{RST}")
         return out
 
     def _build_chart_spec(
@@ -719,7 +707,6 @@ class TelemetryTUIRenderer:
         snap: Dict[str, Any],
         history: List[Dict[str, Any]],
     ) -> Tuple[List[Dict[str, Any]], str, bool]:
-        """Return (series_list, unit_str, recommended_normalize) for active chart preset."""
         slot = self.selected_slot
         preset = self.chart_preset
 
@@ -731,8 +718,8 @@ class TelemetryTUIRenderer:
             return (
                 [
                     {"name": "Pos", "unit": "r", "color": C_ICE, "vals": pos_s},
-                    {"name": "RPM", "unit": "", "color": C_CYAN, "vals": rpm_s},
-                    {"name": "Curr", "unit": "A", "color": C_CORAL, "vals": cur_s},
+                    {"name": "RPM", "unit": "", "color": C_SKY, "vals": rpm_s},
+                    {"name": "Curr", "unit": "A", "color": C_CLAY, "vals": cur_s},
                     {"name": "Tilt", "unit": "°", "color": C_MINT, "vals": tlt_s},
                 ],
                 "MIX",
@@ -750,10 +737,10 @@ class TelemetryTUIRenderer:
             ]
             return (
                 [
-                    {"name": "Roll", "unit": "°", "color": C_CYAN, "vals": roll_s},
+                    {"name": "Roll", "unit": "°", "color": C_SKY, "vals": roll_s},
                     {"name": "Pitch", "unit": "°", "color": C_MINT, "vals": pitch_s},
-                    {"name": "Tilt", "unit": "°", "color": C_AMBER, "vals": tilt_s},
-                    {"name": "|ω|", "unit": "r/s", "color": C_VIOLET, "vals": wmag_s},
+                    {"name": "Tilt", "unit": "°", "color": C_CLAY, "vals": tilt_s},
+                    {"name": "|ω|", "unit": "r/s", "color": C_LAV, "vals": wmag_s},
                 ],
                 "°",
                 self.norm_chart,
@@ -763,30 +750,30 @@ class TelemetryTUIRenderer:
             return (
                 [
                     {"name": "L-P", "unit": "°", "color": C_ICE, "vals": [p.get("l_ap") for p in history]},
-                    {"name": "L-R", "unit": "°", "color": C_CYAN, "vals": [p.get("l_ar") for p in history]},
+                    {"name": "L-R", "unit": "°", "color": C_SKY, "vals": [p.get("l_ar") for p in history]},
                     {"name": "R-P", "unit": "°", "color": C_MINT, "vals": [p.get("r_ap") for p in history]},
-                    {"name": "R-R", "unit": "°", "color": C_AMBER, "vals": [p.get("r_ar") for p in history]},
+                    {"name": "R-R", "unit": "°", "color": C_CLAY, "vals": [p.get("r_ar") for p in history]},
                 ],
                 "°",
                 self.norm_chart,
             )
 
-        # LOAD+SYNC
         return (
             [
-                {"name": "MaxI", "unit": "A", "color": C_CORAL, "vals": [p.get("max_curr") for p in history]},
-                {"name": "MOS", "unit": "°", "color": C_AMBER, "vals": [p.get("max_mos") for p in history]},
-                {"name": "LegAge", "unit": "ms", "color": C_CYAN, "vals": [p.get("leg_age") for p in history]},
-                {"name": "ImuAge", "unit": "ms", "color": C_VIOLET, "vals": [p.get("imu_age") for p in history]},
+                {"name": "MaxI", "unit": "A", "color": C_CLAY, "vals": [p.get("max_curr") for p in history]},
+                {"name": "MOS", "unit": "°", "color": C_HONEY, "vals": [p.get("max_mos") for p in history]},
+                {"name": "LegAge", "unit": "ms", "color": C_SKY, "vals": [p.get("leg_age") for p in history]},
+                {"name": "ImuAge", "unit": "ms", "color": C_LAV, "vals": [p.get("imu_age") for p in history]},
             ],
             "MIX",
             self.norm_chart,
         )
 
     def _render_left_column(self, snap: Dict[str, Any], width: int) -> List[str]:
-        """Minimalist 31-DoF skeleton + lossless attitude, ankles, SLAM pose."""
+        """MuJoCo-inspired articulated capsule-sphere 31-DoF mannequin (ZERO stick lines!) + attitude/ankles/SLAM."""
         m = snap.get("motors") or []
-        d = lambda s: self._dot(m, s)
+        s = lambda slot, g="●": self._sphere(m, slot, g)
+        c = f"{C_RULE}○{RST}"  # Neutral structural capsule link sphere (like MuJoCo torso/limb capsules)
         sel = m[self.selected_slot] if 0 <= self.selected_slot < len(m) else None
         sel_txt = f"#{sel['id']} {sel['name']}" if sel else f"Slot {self.selected_slot}"
 
@@ -800,32 +787,35 @@ class TelemetryTUIRenderer:
         od = snap.get("odometry") or {}
         pos = od.get("pos_xyz") or [None, None, None]
 
-        skel = [
-            f"      {d(29)}─{d(30)}       {C_MUTED}HEAD{RST}",
-            f"       │",
-            f"  {d(15)}──┬─┴─┬──{d(22)}   {C_MUTED}SHDR{RST}",
-            f" {d(16)}   │ {d(12)} │   {d(23)}",
-            f"{d(17)}    │ {d(13)} │    {d(24)} {C_MUTED}WAIST{RST}",
-            f"{d(18)}    └─{d(14)}─┘    {d(25)} {C_MUTED}ELBOW{RST}",
-            f"{d(19)}   {d(0)}───{d(6)}   {d(26)}  {C_MUTED}HIP{RST}",
-            f"{d(20)}{d(21)} {d(1)} {d(2)} {d(8)} {d(7)} {d(27)}{d(28)} {C_MUTED}WRIST{RST}",
-            f"    {d(3)}     {d(9)}     {C_MUTED}KNEE{RST}",
-            f"   {d(4)}{d(5)}   {d(10)}{d(11)}    {C_MUTED}ANKLE{RST}",
-            f"{C_ICE}◉{RST} {BOLD}{C_TEXT}{sel_txt[:18]}{RST}",
+        # MuJoCo Capsule-Sphere Mannequin: sculpted purely from spheres & rounded capsule dots
+        # 31 live motor spheres + subtle structural capsule spheres (`○`) giving solid humanoid volume
+        mannequin = [
+            f"        {s(29,'●')}{s(30,'●')}         {C_MUTED}HEAD{RST}",
+            f"     {s(15,'●')} {c}{c}{c}{c} {s(22,'●')}      {C_MUTED}SHDR{RST}",
+            f"    {s(16,'●')}  {c}{s(12,'●')}{c}  {s(23,'●')}     {C_MUTED}CHEST{RST}",
+            f"   {s(17,'●')}   {c}{s(13,'●')}{c}   {s(24,'●')}    {C_MUTED}WAIST{RST}",
+            f"  {s(18,'●')}    {c}{s(14,'●')}{c}    {s(25,'●')}   {C_MUTED}ELBOW{RST}",
+            f"  {s(19,'●')}   {s(0,'●')}{c}{c}{s(6,'●')}   {s(26,'●')}   {C_MUTED}HIP{RST}",
+            f" {s(20,'●')}{s(21,'●')}  {s(1,'●')}{s(2,'●')}  {s(8,'●')}{s(7,'●')}  {s(27,'●')}{s(28,'●')}  {C_MUTED}WRIST{RST}",
+            f"      {c}    {c}       {C_MUTED}THIGH{RST}",
+            f"      {s(3,'●')}    {s(9,'●')}       {C_MUTED}KNEE{RST}",
+            f"      {c}    {c}       {C_MUTED}SHIN{RST}",
+            f"     {s(4,'●')}{s(5,'●')}  {s(10,'●')}{s(11,'●')}      {C_MUTED}ANKLE{RST}",
+            f" {C_CLAY_HI}◎{RST} {BOLD}{C_TEXT}{sel_txt[:19]}{RST}",
         ]
-        out = make_section("31-DOF", skel, width, right_meta=f"{self.heat_mode.upper()}")
+        out = make_claude_section("31-DOF CAPSULE", mannequin, width, right_meta=self.heat_mode)
 
         half_w = max(3, min(6, (width - 14) // 2))
         att = [
-            f"{C_MUTED}Tilt{RST} {BOLD}{C_TEXT}{fmt_num(tilt,2):>5s}°{RST} {C_MUTED}Y:{fmt_num(yaw,0)}°{RST}",
-            f"{C_MUTED}Roll{RST} {bipolar_bar(roll or 0, 30, half_w, C_CYAN)} {C_TEXT2}{fmt_num(roll,1):>4s}°{RST}",
-            f"{C_MUTED}Ptch{RST} {bipolar_bar(pitch or 0, 30, half_w, C_MINT)} {C_TEXT2}{fmt_num(pitch,1):>4s}°{RST}",
-            f"{C_MUTED}L-Ank{RST} {C_TEXT2}P:{fmt_num(sd[0],1):>5s}° R:{fmt_num(sd[1],1):>4s}°{RST}",
-            f"{C_MUTED}R-Ank{RST} {C_TEXT2}P:{fmt_num(sd[2],1):>5s}° R:{fmt_num(sd[3],1):>4s}°{RST}",
+            f"{C_MUTED}Tilt{RST}  {BOLD}{C_TEXT}{fmt_num(tilt,2):>5s}°{RST}  {C_MUTED}yaw {fmt_num(yaw,0)}°{RST}",
+            f"{C_MUTED}Roll{RST}  {bipolar_bar(roll or 0, 30, half_w, C_SKY)} {C_TEXT2}{fmt_num(roll,1):>4s}°{RST}",
+            f"{C_MUTED}Ptch{RST}  {bipolar_bar(pitch or 0, 30, half_w, C_MINT)} {C_TEXT2}{fmt_num(pitch,1):>4s}°{RST}",
+            f"{C_MUTED}L-Ank{RST} {C_TEXT2}P {fmt_num(sd[0],1):>5s}° R {fmt_num(sd[1],1):>4s}°{RST}",
+            f"{C_MUTED}R-Ank{RST} {C_TEXT2}P {fmt_num(sd[2],1):>5s}° R {fmt_num(sd[3],1):>4s}°{RST}",
             f"{C_MUTED}SLAM{RST}  {C_TEXT2}{fmt_num(pos[0],2)},{fmt_num(pos[1],2)},{fmt_num(pos[2],2)}m{RST}",
         ]
         out.append("")
-        out.extend(make_section("IMU · ANKLE", att, width, right_meta=f"{fmt_num(t_imu.get('hz'),0)}Hz"))
+        out.extend(make_claude_section("IMU · ANKLE", att, width, right_meta=f"{fmt_num(t_imu.get('hz'),0)}Hz"))
         return out
 
     def _render_right_column(
@@ -835,36 +825,32 @@ class TelemetryTUIRenderer:
         width: int,
         avail_h: int,
     ) -> List[str]:
-        """Centerpiece Braille coordinate-axis multi-trace plot + lossless summary strip."""
         motors = snap.get("motors") or []
         m = motors[self.selected_slot] if 0 <= self.selected_slot < len(motors) else None
         series_list, unit, use_norm = self._build_chart_spec(snap, history)
         times = [p.get("t") for p in history]
         start_epoch = _parse_start_epoch(snap)
 
-        # Build concise lossless legend strip with exact physical values
         leg_parts = []
         for s in series_list:
             vals = [v for v in (s.get("vals") or []) if v is not None and math.isfinite(float(v))]
             last_v = vals[-1] if vals else None
-            leg_parts.append(f"{s['color']}●{RST} {C_TEXT2}{s['name']}{RST} {BOLD}{C_TEXT}{fmt_num(last_v, 2)}{s.get('unit','')}{RST}")
-        legend_line = "  ".join(leg_parts)
+            leg_parts.append(f"{s['color']}●{RST} {C_MUTED}{s['name']}{RST} {BOLD}{C_TEXT}{fmt_num(last_v, 2)}{s.get('unit','')}{RST}")
+        legend_line = "   ".join(leg_parts)
 
-        # Lossless selected-joint full telemetry line
         if m:
             t_col = heat_color(m, "mos")
-            e_col = C_ROSE if m.get("error") else C_MINT
+            e_col = C_ERR if m.get("error") else C_MINT
             j_line = (
-                f"{C_MUTED}#{m['id']} {m['name']}{RST}  "
-                f"{C_TEXT}{fmt_num(m.get('pos_rad'),3)}r ({fmt_num(m.get('pos_deg'),1)}°){RST}  "
-                f"{C_TEXT2}v:{fmt_num(m.get('vel_rad_s'),2)}r/s  {fmt_num(m.get('rpm'),1)}rpm  {fmt_num(m.get('current_a'),2)}A{RST}  "
-                f"{C_MUTED}M:{fmt_num(m.get('temp_c'),0)}°{RST} {t_col}MOS:{fmt_num(m.get('mos_temp_c'),0)}°{RST} {e_col}E:{m.get('error',0)}{RST}"
+                f"{C_CLAY}❯{RST} {BOLD}{C_TEXT}#{m['id']} {m['name']}{RST}  "
+                f"{C_TEXT2}{fmt_num(m.get('pos_rad'),3)}r ({fmt_num(m.get('pos_deg'),1)}°) · "
+                f"{fmt_num(m.get('vel_rad_s'),2)}r/s · {fmt_num(m.get('rpm'),1)}rpm · {fmt_num(m.get('current_a'),2)}A{RST}  "
+                f"{C_MUTED}mot {fmt_num(m.get('temp_c'),0)}°{RST} {t_col}mos {fmt_num(m.get('mos_temp_c'),0)}°{RST} {e_col}err:{m.get('error',0)}{RST}"
             )
         else:
-            j_line = f"{C_MUTED}No live motor data (standby / motor power off){RST}"
+            j_line = f"{C_MUTED}No live motor telemetry (motor power off / standby){RST}"
 
-        # Reserve rows for bottom lossless table (top motors + ROS summary)
-        bottom_rows = min(8, max(5, avail_h // 3))
+        bottom_rows = min(7, max(5, avail_h // 3))
         chart_h = max(7, avail_h - bottom_rows - 4)
 
         chart_lines = [legend_line]
@@ -882,24 +868,23 @@ class TelemetryTUIRenderer:
         )
         chart_lines.append(j_line)
 
-        mode_tag = f"{self.chart_preset} · {'NORM' if use_norm else 'RAW'} · [c]switch [n]scale"
-        out = make_section("TIME-SERIES OSCILLOSCOPE", chart_lines, width, right_meta=mode_tag)
+        mode_tag = f"{self.chart_preset} · {'NORM' if use_norm else 'RAW'}"
+        out = make_claude_section("TIME-SERIES", chart_lines, width, right_meta=mode_tag)
 
-        # Bottom lossless split: Left = Top Thermal/Load Motors, Right = Group Health + Key ROS Topics
         out.append("")
         rem = max(4, avail_h - len(out))
-        l_w = max(34, int(width * 0.56))
+        l_w = max(34, int(width * 0.54))
         r_w = max(24, width - l_w - 3)
 
         if motors:
             by_mos = sorted(enumerate(motors), key=lambda kv: float(kv[1].get("mos_temp_c") or 0.0), reverse=True)
             m_lines = [f"{C_MUTED}{'ID':>3s} {'Joint':14s} {'Pos°':>6s} {'RPM':>5s} {'Curr':>6s} {'MOS':>5s}{RST}"]
             for idx, mo in by_mos[: max(2, rem - 1)]:
-                mark = f"{C_ICE}▸{RST}" if idx == self.selected_slot else " "
+                mark = f"{C_CLAY}❯{RST}" if idx == self.selected_slot else " "
                 tc = heat_color(mo, "mos")
                 cc = heat_color(mo, "curr")
                 m_lines.append(
-                    f"{mark}{C_TEXT2}{mo['id']:2d}{RST} {C_TEXT}{mo['name'][:14]:14s}{RST} "
+                    f"{mark}{C_MUTED}{mo['id']:2d}{RST} {C_TEXT}{mo['name'][:14]:14s}{RST} "
                     f"{C_TEXT2}{fmt_num(mo.get('pos_deg'),1):>6s}{RST} {C_TEXT2}{fmt_num(mo.get('rpm'),1):>5s}{RST} "
                     f"{cc}{fmt_num(mo.get('current_a'),2):>6s}{RST} {tc}{fmt_num(mo.get('mos_temp_c'),0):>4s}°{RST}"
                 )
@@ -916,7 +901,7 @@ class TelemetryTUIRenderer:
             if not st:
                 continue
             h = st.get("health", "ok")
-            hc = C_MINT if h == "ok" else (C_AMBER if h == "warn" else C_ROSE)
+            hc = C_MINT if h == "ok" else (C_HONEY if h == "warn" else C_ERR)
             r_lines.append(f"{C_TEXT2}{tp[:tp_w]:{tp_w}s}{RST} {C_TEXT}{fmt_num(st.get('hz'),0):>4s}Hz{RST} {hc}{fmt_num(st.get('age_ms'),1):>5s}ms{RST}")
             shown += 1
         if shown == 0:
@@ -924,9 +909,9 @@ class TelemetryTUIRenderer:
                 st = topics[tp]
                 r_lines.append(f"{C_TEXT2}{tp[:tp_w]:{tp_w}s}{RST} {C_TEXT}{fmt_num(st.get('hz'),0):>4s}Hz{RST} {C_MUTED}{fmt_num(st.get('age_ms'),1):>5s}ms{RST}")
 
-        left_sec = make_section("HOTTEST MOTORS", m_lines, l_w, right_meta="MOS°C")
-        right_sec = make_section("ROS 2 SYNC", r_lines, r_w, right_meta=f"{len(topics)}/{snap.get('total_discovered_topics', 0)}")
-        out.extend(hstack_minimal([left_sec, right_sec], [l_w, r_w]))
+        left_sec = make_claude_section("HOTTEST MOTORS", m_lines, l_w, right_meta="MOS°C")
+        right_sec = make_claude_section("ROS 2 SYNC", r_lines, r_w, right_meta=f"{len(topics)}/{snap.get('total_discovered_topics', 0)}")
+        out.extend(hstack_open([left_sec, right_sec], [l_w, r_w], gap=3))
         return out
 
     def _render_motors_tab(self, snap: Dict[str, Any], width: int, max_rows: int) -> List[str]:
@@ -950,60 +935,58 @@ class TelemetryTUIRenderer:
         window = motors[self.scroll : self.scroll + vis_n]
 
         lines = [
-            f" {C_MUTED}{'ID':>3s}  {'Joint':18s} {'Grp':7s} {'Pos(r)':>8s} {'Pos(°)':>7s} {'Vel':>7s} {'RPM':>7s} {'Curr(A)':>8s} {'Mot°':>6s} {'MOS°':>6s}  {'State'}{RST}"
+            f"  {C_MUTED}{'ID':>3s}  {'Joint':18s} {'Grp':7s} {'Pos(r)':>8s} {'Pos(°)':>7s} {'Vel':>7s} {'RPM':>7s} {'Curr(A)':>8s} {'Mot°':>6s} {'MOS°':>6s}  {'State'}{RST}"
         ]
         for idx, m in window:
             tc = heat_color(m, "mos")
             cc = heat_color(m, "curr")
-            st = f"{C_ROSE}ERR:{m['error']}{RST}" if m.get("error") else f"{C_MINT}OK{RST}"
+            st = f"{C_ERR}ERR:{m['error']}{RST}" if m.get("error") else f"{C_MINT}OK{RST}"
             sel = idx == self.selected_slot
             row = (
-                f"{C_ICE if sel else ' '}{'▸' if sel else ' '}"
-                f"{C_TEXT2}{m['id']:3d}{RST}  {BOLD if sel else ''}{C_TEXT}{m['name'][:18]:18s}{RST} "
+                f"{C_CLAY if sel else ' '}{'❯' if sel else ' '} "
+                f"{C_MUTED}{m['id']:3d}{RST}  {BOLD if sel else ''}{C_TEXT}{m['name'][:18]:18s}{RST} "
                 f"{C_MUTED}{(m.get('group') or '')[:7]:7s}{RST} "
                 f"{fmt_num(m.get('pos_rad'),3):>8s} {fmt_num(m.get('pos_deg'),1):>7s} "
-                f"{fmt_num(m.get('vel_rad_s'),3):>7s} {C_CYAN}{fmt_num(m.get('rpm'),2):>7s}{RST} "
+                f"{fmt_num(m.get('vel_rad_s'),3):>7s} {C_SKY}{fmt_num(m.get('rpm'),2):>7s}{RST} "
                 f"{cc}{fmt_num(m.get('current_a'),2):>8s}{RST} "
                 f"{fmt_num(m.get('temp_c'),1):>5s}° {tc}{fmt_num(m.get('mos_temp_c'),1):>5s}°{RST}  {st}"
             )
             lines.append(f"{BG_SEL}{pad_ansi(row, width)}{RST}" if sel else row)
         if not window:
-            lines.append(f" {C_MUTED}No motors in group '{grp}' (standby / motor power off){RST}")
-        meta_s = f"{len(motors)} motors · grp:{grp.upper()} · sort:{sk} · [g]grp [s]sort [j/k]scroll"
-        return make_section("31 MOTORS — FULL LOSSLESS TELEMETRY", lines, width, right_meta=meta_s)
+            lines.append(f"  {C_MUTED}No motors in group '{grp}'{RST}")
+        return make_claude_section("31 MOTORS", lines, width, right_meta=f"{len(motors)} · grp:{grp} · sort:{sk}")
 
     def _render_sync_tab(self, snap: Dict[str, Any], width: int, max_rows: int) -> List[str]:
         topics = snap.get("active_topics") or {}
         keys = sorted(topics.keys())
         lines = [
-            f" {C_MUTED}{'ROS 2 Topic':32s} {'Rate':>8s} {'Period':>8s} {'Age':>8s} {'Status':>7s} {'Clock Δ':>10s} {'QoS':>10s} {'Count':>8s}{RST}"
+            f"  {C_MUTED}{'ROS 2 Topic':32s} {'Rate':>8s} {'Period':>8s} {'Age':>8s} {'Status':>7s} {'Clock Δ':>10s} {'QoS':>10s} {'Count':>8s}{RST}"
         ]
         skewed = []
         for k in keys[: max(6, max_rows - 4)]:
             t = topics[k]
             h = t.get("health", "ok")
-            hc = C_MINT if h == "ok" else (C_AMBER if h == "warn" else C_ROSE)
+            hc = C_MINT if h == "ok" else (C_HONEY if h == "warn" else C_ERR)
             ht = "OK" if h == "ok" else ("SLOW" if h == "warn" else "STALE")
             off = t.get("clock_offset_ms")
             if off is None:
                 off_s = f"{C_MUTED}{'--':>10s}{RST}"
             elif abs(float(off)) > 200.0:
                 skewed.append(f"{k} ({float(off)/1000.0:.2f}s)")
-                off_s = f"{C_AMBER}{float(off)/1000.0:>8.2f}s{RST}"
+                off_s = f"{C_HONEY}{float(off)/1000.0:>8.2f}s{RST}"
             else:
                 off_s = f"{C_MINT}{float(off):>8.1f}ms{RST}"
             lines.append(
-                f" {C_TEXT}{k[:32]:32s}{RST} {C_CYAN}{fmt_num(t.get('hz'),1):>6s}Hz{RST} "
+                f"  {C_TEXT}{k[:32]:32s}{RST} {C_SKY}{fmt_num(t.get('hz'),1):>6s}Hz{RST} "
                 f"{C_MUTED}{fmt_num(t.get('period_ms'),1):>6s}ms{RST} {fmt_num(t.get('age_ms'),2):>6s}ms "
                 f"{hc}{ht:>7s}{RST} {off_s} {C_MUTED}{str(t.get('qos') or '')[:10]:>10s}{RST} {C_TEXT2}{int(t.get('count') or 0):>8d}{RST}"
             )
+        lines.append("")
         if skewed:
-            lines.append("")
-            lines.append(f" {C_AMBER}! Cross-board clock skew ({', '.join(skewed[:3])}) compensated via local recv_mono_ns{RST}")
+            lines.append(f"  {C_HONEY}▲ Cross-board clock skew ({', '.join(skewed[:3])}) compensated via local recv_mono_ns{RST}")
         else:
-            lines.append("")
-            lines.append(f" {C_MINT}✓ All hardware clocks aligned (< 200ms skew) · 50Hz monotonic sync grid active{RST}")
-        return make_section("TIMESTAMP SYNC & ROS 2 TOPICS", lines, width, right_meta=f"{len(keys)}/{snap.get('total_discovered_topics', 0)} active")
+            lines.append(f"  {C_MINT}✓ All hardware clocks aligned (< 200ms skew) · 50Hz monotonic sync grid active{RST}")
+        return make_claude_section("TIMESTAMP SYNC & ROS 2", lines, width, right_meta=f"{len(keys)}/{snap.get('total_discovered_topics', 0)}")
 
     def _render_power_tab(self, snap: Dict[str, Any], width: int, max_rows: int) -> List[str]:
         l_w = max(44, int(width * 0.58))
@@ -1015,24 +998,24 @@ class TelemetryTUIRenderer:
 
         mpct = float(bat.get("master_power_pct") or 0.0)
         apct = float(bat.get("little_power_pct") or 0.0)
-        mcol = C_ROSE if mpct < 20 else (C_AMBER if mpct < 35 else C_MINT)
+        mcol = C_ERR if mpct < 20 else (C_HONEY if mpct < 35 else C_MINT)
 
         l_lines = [
-            f" {C_MUTED}Master{RST} {meter_bar(mpct/100.0, 14, mcol)} {BOLD}{mcol}{mpct:4.0f}%{RST}  {C_TEXT}{fmt_num(bat.get('master_voltage_v'),2)}V{RST} {C_TEXT2}{fmt_num(bat.get('master_current_a'),2)}A  PCB:{fmt_num(bat.get('master_pcb_temp_c'),1)}°{RST}",
-            f" {C_MUTED}Aux   {RST} {meter_bar(apct/100.0, 14, C_CYAN)} {BOLD}{C_CYAN}{apct:4.0f}%{RST}  {C_TEXT}{fmt_num(bat.get('little_voltage_v'),2)}V{RST} {C_TEXT2}Bus:{fmt_num(pb.get('bus_volt_v'),2)}V  FW:{pb.get('sw_version','--')}{RST}",
+            f"  {C_MUTED}Master{RST} {meter_bar(mpct/100.0, 14, mcol)} {BOLD}{mcol}{mpct:4.0f}%{RST}  {C_TEXT}{fmt_num(bat.get('master_voltage_v'),2)}V{RST} {C_TEXT2}{fmt_num(bat.get('master_current_a'),2)}A  PCB {fmt_num(bat.get('master_pcb_temp_c'),1)}°{RST}",
+            f"  {C_MUTED}Aux   {RST} {meter_bar(apct/100.0, 14, C_SKY)} {BOLD}{C_SKY}{apct:4.0f}%{RST}  {C_TEXT}{fmt_num(bat.get('little_voltage_v'),2)}V{RST} {C_TEXT2}Bus {fmt_num(pb.get('bus_volt_v'),2)}V  FW {pb.get('sw_version','--')}{RST}",
             "",
-            f" {C_MUTED}Safety Interlocks{RST}",
+            f"  {C_MUTED}Safety Interlocks{RST}",
         ]
         il = [
             ("PWR", "ON" if pk.get("is_power_on") else "OFF", bool(pk.get("is_power_on"))),
             ("HW-ESTOP", "TRIP" if pk.get("is_estop") else "OK", not pk.get("is_estop")),
             ("RF-ESTOP", "TRIP" if pk.get("is_remote_estop") else "OK", not pk.get("is_remote_estop")),
-            ("BAT-LOCK", "OPEN" if pk.get("is_battery_unlock") else "LOCK", not pk.get("is_battery_unlock")),
+            ("LOCK", "OPEN" if pk.get("is_battery_unlock") else "LOCK", not pk.get("is_battery_unlock")),
             ("SYS", "HALT" if pk.get("is_shutting_down") else "RUN", not pk.get("is_shutting_down")),
         ]
-        l_lines.append(" " + "  ".join(f"{C_MUTED}{k}:{RST}{BOLD}{C_MINT if ok else C_ROSE}{v}{RST}" for k, v, ok in il))
+        l_lines.append("  " + "  ".join(f"{C_MUTED}{k}:{RST}{BOLD}{C_MINT if ok else C_ERR}{v}{RST}" for k, v, ok in il))
         l_lines.append("")
-        l_lines.append(f" {C_MUTED}{'Branch':10s} {'Volt':>8s} {'Curr':>8s} {'MOS':>8s}{RST}")
+        l_lines.append(f"  {C_MUTED}{'Branch':10s} {'Volt':>8s} {'Curr':>8s} {'MOS':>8s}{RST}")
         bv = pb.get("branch_volts_v") or {}
         bc = pb.get("branch_currs_a") or {}
         bt = pb.get("mos_temps_c") or {}
@@ -1040,36 +1023,36 @@ class TelemetryTUIRenderer:
             v = bv.get(key, pb.get("bus_volt_v") if key == "head" else None)
             c = bc.get(key)
             t = bt.get(key)
-            l_lines.append(f" {C_TEXT}{label:10s}{RST} {C_CYAN}{fmt_num(v,2):>7s}V{RST} {C_TEXT2}{fmt_num(c,2):>7s}A{RST} {C_MUTED}{fmt_num(t,1)+'°' if t is not None else '--':>8s}{RST}")
+            l_lines.append(f"  {C_TEXT}{label:10s}{RST} {C_SKY}{fmt_num(v,2):>7s}V{RST} {C_TEXT2}{fmt_num(c,2):>7s}A{RST} {C_MUTED}{fmt_num(t,1)+'°' if t is not None else '--':>8s}{RST}")
 
         st = sb.get("sticks") or [0.0, 0.0, 0.0, 0.0]
         btns = sb.get("buttons") or {}
         sb_stat = (snap.get("active_topics") or {}).get("/sbus_data/event") or {}
         hw = max(4, min(9, (r_w - 20) // 2))
         r_lines = [
-            f" {C_MUTED}L-X{RST} {bipolar_bar(st[0], 1.0, hw, C_CYAN)} {C_TEXT}{fmt_num(st[0],2):>5s}{RST}",
-            f" {C_MUTED}L-Y{RST} {bipolar_bar(st[1], 1.0, hw, C_CYAN)} {C_TEXT}{fmt_num(st[1],2):>5s}{RST}",
-            f" {C_MUTED}R-X{RST} {bipolar_bar(st[2], 1.0, hw, C_VIOLET)} {C_TEXT}{fmt_num(st[2],2):>5s}{RST}",
-            f" {C_MUTED}R-Y{RST} {bipolar_bar(st[3], 1.0, hw, C_VIOLET)} {C_TEXT}{fmt_num(st[3],2):>5s}{RST}",
+            f"  {C_MUTED}L-X{RST} {bipolar_bar(st[0], 1.0, hw, C_SKY)} {C_TEXT}{fmt_num(st[0],2):>5s}{RST}",
+            f"  {C_MUTED}L-Y{RST} {bipolar_bar(st[1], 1.0, hw, C_SKY)} {C_TEXT}{fmt_num(st[1],2):>5s}{RST}",
+            f"  {C_MUTED}R-X{RST} {bipolar_bar(st[2], 1.0, hw, C_CLAY)} {C_TEXT}{fmt_num(st[2],2):>5s}{RST}",
+            f"  {C_MUTED}R-Y{RST} {bipolar_bar(st[3], 1.0, hw, C_CLAY)} {C_TEXT}{fmt_num(st[3],2):>5s}{RST}",
             "",
-            f" {C_MUTED}Switches A-H{RST}",
-            " " + "  ".join(f"{C_MUTED}{k.upper()}:{RST}{C_TEXT}{btns.get(k, 0)}{RST}" for k in "abcd"),
-            " " + "  ".join(f"{C_MUTED}{k.upper()}:{RST}{C_TEXT}{btns.get(k, 0)}{RST}" for k in "efgh"),
+            f"  {C_MUTED}Switches A-H{RST}",
+            "  " + "  ".join(f"{C_MUTED}{k.upper()}:{RST}{C_TEXT}{btns.get(k, 0)}{RST}" for k in "abcd"),
+            "  " + "  ".join(f"{C_MUTED}{k.upper()}:{RST}{C_TEXT}{btns.get(k, 0)}{RST}" for k in "efgh"),
         ]
-        left_sec = make_section("POWER & INTERLOCKS", l_lines, l_w)
-        right_sec = make_section("SBUS REMOTE", r_lines, r_w, right_meta=f"{fmt_num(sb_stat.get('hz'),1)}Hz")
-        return hstack_minimal([left_sec, right_sec], [l_w, r_w])
+        left_sec = make_claude_section("POWER & INTERLOCKS", l_lines, l_w)
+        right_sec = make_claude_section("SBUS REMOTE", r_lines, r_w, right_meta=f"{fmt_num(sb_stat.get('hz'),1)}Hz")
+        return hstack_open([left_sec, right_sec], [l_w, r_w], gap=3)
 
     def _render_footer(self, width: int) -> str:
-        tabs = [(1, "Cockpit"), (2, "31 Motors"), (3, "Sync/ROS"), (4, "Power/SBUS")]
+        tabs = [(1, "Cockpit"), (2, "Motors"), (3, "Sync"), (4, "Power")]
         t_parts = []
         for idx, name in tabs:
             if idx == self.tab:
-                t_parts.append(f"{BG_SEL}{BOLD}{C_TEXT} {idx}:{name} {RST}{BG_BAR}")
+                t_parts.append(f"{BG_SEL}{BOLD}{C_CLAY_HI} {idx}:{name} {RST}{BG_BAR}")
             else:
                 t_parts.append(f"{C_MUTED} {idx}:{name} {RST}{BG_BAR}")
-        keys = f" {C_MUTED}[c]Trace:{self.chart_preset}  [n]{'NORM' if self.norm_chart else 'RAW'}  [j/k]Joint  [h]Heat:{self.heat_mode.upper()}  [Space]Pause  [q]Quit{RST}"
-        line = f" {''.join(t_parts)} {C_RULE}│{RST}{keys}"
+        keys = f" {C_MUTED}[c]{self.chart_preset}  [n]{'NORM' if self.norm_chart else 'RAW'}  [j/k]joint  [h]{self.heat_mode}  [b]braille  [space]pause  [q]quit{RST}"
+        line = f" {C_CLAY}❯{RST} {''.join(t_parts)} {C_RULE}│{RST}{keys}"
         return f"{BG_BAR}{pad_ansi(line, width)}{RST}"
 
     def render(
@@ -1091,12 +1074,12 @@ class TelemetryTUIRenderer:
         if snap is None:
             out.append("")
             out.extend(
-                make_section(
+                make_claude_section(
                     "CONNECTING",
                     [
                         "",
-                        f"  {C_TEXT}Waiting for live telemetry from {meta.get('source', 'local recorder')} ...{RST}",
-                        f"  {C_MUTED}{meta.get('err') or 'Establishing read-only HTTP/SSE link'}{RST}",
+                        f"  {C_TEXT}Waiting for telemetry from {meta.get('source', 'local recorder')} ...{RST}",
+                        f"  {C_MUTED}{meta.get('err') or 'Establishing read-only HTTP/SSE stream'}{RST}",
                     ],
                     w,
                 )
@@ -1104,11 +1087,11 @@ class TelemetryTUIRenderer:
         else:
             avail_h = max(14, h - len(out) - 1)
             if self.tab == 1:
-                left_w = 24 if w < 112 else 26
+                left_w = 26 if w >= 112 else 24
                 right_w = max(50, w - left_w - 3)
                 l_col = self._render_left_column(snap, left_w)
                 r_col = self._render_right_column(snap, history, right_w, avail_h)
-                out.extend(hstack_minimal([l_col, r_col], [left_w, right_w]))
+                out.extend(hstack_open([l_col, r_col], [left_w, right_w], gap=3))
             elif self.tab == 2:
                 out.extend(self._render_motors_tab(snap, w, avail_h))
             elif self.tab == 3:
@@ -1157,7 +1140,6 @@ def run_terminal_tui(
     duration_s: float = 0.0,
     one_shot: bool = False,
 ) -> None:
-    """Run the interactive full-screen ANSI Terminal TUI (or one-shot snapshot print)."""
     renderer = TelemetryTUIRenderer()
 
     if one_shot or not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -1218,7 +1200,6 @@ def run_remote_tui(
     duration_s: float = 0.0,
     one_shot: bool = False,
 ) -> None:
-    """Connect to a remote robot telemetry URL (wired or Wi-Fi) and launch the Terminal TUI."""
     client = RemoteTelemetryClient(url, stream_hz=stream_hz)
     if one_shot:
         try:
