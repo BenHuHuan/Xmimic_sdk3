@@ -55,6 +55,19 @@ from .retarget_direct_se3 import DirectSE3Retargeter
 PICO24_TO_TIANGONG14 = (0, 1, 4, 7, 2, 5, 8, 9, 16, 18, 20, 17, 19, 21)
 
 
+def _is_valid_pose7(raw: Any) -> bool:
+    """Return True iff `raw` is a finite 7-vector [x,y,z,q0,q1,q2,q3] with non-zero quaternion.
+
+    XRoboToolkit C++ bindings (`xrobotoolkit_sdk`) zero-initialize controller/tracker poses as
+    `[0, 0, 0, 0, 0, 0, 0]` before a device connects; filtering on quaternion norm prevents
+    disconnected controllers from overwriting valid 24-joint body-tracking wrists or faking liveness.
+    """
+    if raw is None or len(raw) != 7:
+        return False
+    arr = np.asarray(raw, dtype=np.float32)
+    return bool(arr.shape == (7,) and np.isfinite(arr).all() and float(np.linalg.norm(arr[3:7])) > 0.1)
+
+
 def _pose7_to_pos_quat_wxyz(pose7: Sequence[float], quat_order: str = "xyzw") -> Tuple[np.ndarray, np.ndarray]:
     """Parse [x, y, z, q0, q1, q2, q3] into (pos[3], quat_wxyz[4])."""
     arr = np.asarray(pose7, dtype=np.float32)
@@ -122,12 +135,11 @@ def parse_xrobotoolkit_payload(
             raw = payload.get(k)
             if raw is None and isinstance(trackers, dict):
                 raw = trackers.get(k)
-            if raw is not None and len(raw) == 7:
+            if _is_valid_pose7(raw):
                 p, q = _pose7_to_pos_quat_wxyz(raw, quat_order=quat_order)
-                if np.isfinite(p).all() and np.isfinite(q).all():
-                    pos[dst_idx] = p
-                    quat[dst_idx] = q
-                    valid[dst_idx] = True
+                pos[dst_idx] = p
+                quat[dst_idx] = q
+                valid[dst_idx] = True
                 break
 
     if "valid_mask" in payload and len(payload["valid_mask"]) == 14:
@@ -273,31 +285,45 @@ class XRoboToolkitPicoSource(TeleopSource):
         if xrt is None:
             return None
         payload: Dict[str, Any] = {}
+        has_pose_data = False
         if hasattr(xrt, "is_body_data_available") and xrt.is_body_data_available():
             body = xrt.get_body_joints_pose() if hasattr(xrt, "get_body_joints_pose") else None
             if body is not None:
-                payload["body_poses"] = body
+                bp = np.asarray(body, dtype=np.float32)
+                if bp.ndim == 2 and bp.shape[1] == 7 and float(np.linalg.norm(bp[:, 3:7])) > 0.1:
+                    payload["body_poses"] = body
+                    has_pose_data = True
         if hasattr(xrt, "get_left_controller_pose"):
             lp = xrt.get_left_controller_pose()
-            if lp is not None:
+            if _is_valid_pose7(lp):
                 payload["left_controller"] = lp
+                has_pose_data = True
         if hasattr(xrt, "get_right_controller_pose"):
             rp = xrt.get_right_controller_pose()
-            if rp is not None:
+            if _is_valid_pose7(rp):
                 payload["right_controller"] = rp
+                has_pose_data = True
         if hasattr(xrt, "num_motion_data_available") and xrt.num_motion_data_available() > 0:
             poses = xrt.get_motion_tracker_pose()
             sns = xrt.get_motion_tracker_serial_numbers() if hasattr(xrt, "get_motion_tracker_serial_numbers") else []
             if poses is not None:
                 trackers = {}
+                valid_poses = []
                 for idx, p7 in enumerate(poses):
+                    if not _is_valid_pose7(p7):
+                        continue
                     key = str(sns[idx]) if idx < len(sns) else f"tracker_{idx}"
                     trackers[key] = p7
-                # Map first two trackers if explicit serials aren't configured
-                if len(poses) >= 2 and self.ankle_tracker_roles[0] not in trackers:
-                    trackers[self.ankle_tracker_roles[0]] = poses[0]
-                    trackers[self.ankle_tracker_roles[1]] = poses[1]
-                payload["motion_trackers"] = trackers
+                    valid_poses.append(p7)
+                # Map first two valid trackers if explicit serials aren't configured
+                if len(valid_poses) >= 2 and self.ankle_tracker_roles[0] not in trackers:
+                    trackers[self.ankle_tracker_roles[0]] = valid_poses[0]
+                    trackers[self.ankle_tracker_roles[1]] = valid_poses[1]
+                if trackers:
+                    payload["motion_trackers"] = trackers
+                    has_pose_data = True
+        if not has_pose_data:
+            return None
         buttons = {}
         if hasattr(xrt, "get_A_button"):
             buttons["calibrate"] = bool(xrt.get_A_button())
@@ -305,7 +331,7 @@ class XRoboToolkitPicoSource(TeleopSource):
             buttons["estop"] = bool(xrt.get_B_button())
         if buttons:
             payload["buttons"] = buttons
-        return payload if payload else None
+        return payload
 
     def _worker_loop(self) -> None:
         if self.cpu_affinity and hasattr(os, "sched_setaffinity"):
