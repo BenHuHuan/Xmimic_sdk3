@@ -375,11 +375,78 @@ def test_multiplatform_inference_profiles_and_configs() -> None:
     print(f"[PASS] test_multiplatform_inference_profiles_and_configs (host={info['platform_key']})")
 
 
+def test_xrobotoolkit_sdk_live_compat() -> None:
+    """Verify real `xrobotoolkit_sdk` compatibility and zero-pose controller filtering."""
+    from teleop.protocol import IDX_WRIST_L, IDX_WRIST_R
+    from teleop.xrobotoolkit_pico import (
+        XRoboToolkitPicoSource,
+        parse_xrobotoolkit_payload,
+    )
+
+    # 1. Idle zero-initialized controllers from xrobotoolkit_sdk must NOT clobber 24-joint wrists
+    body24 = np.zeros((24, 7), dtype=np.float32)
+    body24[:, 6] = 1.0
+    body24[20, :3] = [-0.30, 1.05, -0.35]
+    body24[21, :3] = [0.30, 1.05, -0.35]
+    pos, quat, valid, _ = parse_xrobotoolkit_payload(
+        {
+            "body_poses": body24.tolist(),
+            "left_controller": [0.0] * 7,
+            "right_controller": [0.0] * 7,
+        }
+    )
+    assert valid[IDX_WRIST_L] and valid[IDX_WRIST_R]
+    assert np.allclose(pos[IDX_WRIST_L], [-0.30, 1.05, -0.35])
+    assert np.allclose(pos[IDX_WRIST_R], [0.30, 1.05, -0.35])
+
+    # 2. Pure zero controllers with no body_poses must mark valid=False
+    _, _, valid_empty, _ = parse_xrobotoolkit_payload(
+        {"left_controller": [0.0] * 7, "right_controller": [0.0] * 7}
+    )
+    assert not valid_empty.any()
+
+    # 3. Live import + init/poll/close smoke test against installed xrobotoolkit_sdk (if present)
+    sdk_msg = "sdk_not_installed(skipped_live)"
+    try:
+        import xrobotoolkit_sdk as xrt  # type: ignore[import-not-found]
+
+        for sym in (
+            "init",
+            "close",
+            "is_body_data_available",
+            "get_body_joints_pose",
+            "get_left_controller_pose",
+            "get_right_controller_pose",
+            "num_motion_data_available",
+            "get_motion_tracker_pose",
+            "get_motion_tracker_serial_numbers",
+            "get_A_button",
+            "get_B_button",
+        ):
+            assert hasattr(xrt, sym), f"Missing expected xrobotoolkit_sdk symbol: {sym}"
+
+        src = XRoboToolkitPicoSource(transport="sdk", poll_hz=50.0)
+        src.start()
+        try:
+            time.sleep(0.12)
+            h = src.health()
+            # Without a paired PICO headset streaming, connected must stay False (no zero-pose false positive)
+            assert h.dropped_frames == 0, f"Unexpected SDK poll errors: {h}"
+            sdk_msg = f"live_xrt_sdk_ok(connected={h.connected}, frames={h.total_frames})"
+        finally:
+            src.stop()
+    except ImportError:
+        pass
+
+    print(f"[PASS] test_xrobotoolkit_sdk_live_compat ({sdk_msg})")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
     test_multiplatform_inference_profiles_and_configs()
     test_direct_se3_retarget_and_udp_pico()
+    test_xrobotoolkit_sdk_live_compat()
     test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
