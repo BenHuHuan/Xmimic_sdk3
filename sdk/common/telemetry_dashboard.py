@@ -1,11 +1,11 @@
-"""Product-grade zero-dependency real-time web telemetry cockpit for Tiangong 3 (Xmimic_sdk3).
+"""Ultra-minimalist Swiss-precision real-time web telemetry cockpit for Tiangong 3 (Xmimic_sdk3).
 
 SAFETY GUARANTEE:
   Strictly READ-ONLY HTTP server (GET endpoints only, ZERO motor/control actions).
   Uses Python stdlib `http.server` + Server-Sent Events (`/api/stream`) with an
-  embedded offline dark-mode cockpit UI (SVG humanoid digital twin + HiDPI Canvas
-  avionics/oscilloscopes + rate-aware timestamp sync diagnostics + wireless log
-  backhaul) — zero Node.js, Flask, or external CDN deps.
+  embedded offline dark-mode minimalist cockpit UI — explicit X-timestamp & Y-numeric
+  multi-trace time-series plots, 31-DoF SVG digital twin, HiDPI attitude/ankle gauges,
+  rate-aware timestamp sync diagnostics, and wireless flight-log backhaul.
 """
 
 from __future__ import annotations
@@ -39,41 +39,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tiangong 3 · Xmimic Telemetry Cockpit</title>
+<title>Tiangong 3 · Telemetry</title>
 <style>
   :root {
-    --bg: #05080f;
-    --bg-panel: #0a101b;
-    --card: rgba(15, 22, 36, 0.86);
-    --card-hi: rgba(22, 32, 52, 0.94);
-    --surface: #070b13;
-    --border: rgba(148, 163, 184, 0.13);
-    --border-top: rgba(226, 232, 240, 0.10);
-    --border-hi: rgba(56, 189, 248, 0.48);
-    --text: #f1f5f9;
-    --text-2: #9fb1cb;
-    --text-3: #64748b;
+    --bg: #08090b;
+    --bg-panel: #0c0e12;
+    --card: #0e1015;
+    --card-hi: #14171e;
+    --surface: #090b0f;
+    --border: #1d2129;
+    --border-hi: #343b48;
+    --text: #f3f5f8;
+    --text-2: #9099a6;
+    --text-3: #596270;
+    --ice: #e2e8f0;
     --cyan: #38bdf8;
-    --blue: #60a5fa;
-    --emerald: #22c55e;
-    --amber: #f59e0b;
-    --rose: #f43f5e;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --coral: #fb7185;
+    --rose: #ef4444;
     --violet: #a78bfa;
-    --pink: #f472b6;
-    --radius: 14px;
-    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    --radius: 6px;
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
-    background:
-      radial-gradient(900px 520px at 14% -8%, rgba(56, 189, 248, 0.11), transparent 60%),
-      radial-gradient(800px 480px at 88% -5%, rgba(139, 92, 246, 0.09), transparent 58%),
-      radial-gradient(circle at 1px 1px, rgba(148, 163, 184, 0.065) 1px, transparent 0) 0 0 / 24px 24px,
-      var(--bg);
+    background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 13px;
+    font-size: 12.5px;
     line-height: 1.45;
     display: flex;
     overflow: hidden;
@@ -83,343 +77,328 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     font-family: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums;
   }
-  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.22); border-radius: 99px; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.38); }
+  ::-webkit-scrollbar-thumb { background: #262b35; border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: #3b4252; }
 
-  /* Sidebar */
+  /* Minimalist Hairline Sidebar */
   .sidebar {
-    width: 232px; flex-shrink: 0;
-    background: linear-gradient(180deg, rgba(10, 16, 27, 0.96), rgba(7, 11, 19, 0.98));
+    width: 196px; flex-shrink: 0;
+    background: var(--bg-panel);
     border-right: 1px solid var(--border);
     display: flex; flex-direction: column;
-    padding: 16px 12px 14px;
-    z-index: 10;
+    padding: 14px 10px 12px;
   }
   .logo {
-    display: flex; align-items: center; gap: 11px;
-    padding: 2px 6px 15px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+    display: flex; align-items: center; gap: 10px;
+    padding: 2px 6px 14px; border-bottom: 1px solid var(--border); margin-bottom: 12px;
   }
   .logo-mark {
-    width: 36px; height: 36px; border-radius: 10px; flex-shrink: 0;
-    background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+    width: 28px; height: 28px; border-radius: 5px; flex-shrink: 0;
+    border: 1px solid var(--border-hi); background: var(--surface);
     display: flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 14px; color: #fff; letter-spacing: -0.02em;
-    box-shadow: 0 6px 18px rgba(14, 165, 233, 0.34), inset 0 1px 0 rgba(255,255,255,0.28);
+    font-weight: 700; font-size: 11.5px; color: var(--text); letter-spacing: 0.02em;
   }
-  .logo-title { font-weight: 700; font-size: 14.5px; letter-spacing: -0.015em; color: #fff; }
-  .logo-sub { font-size: 11px; color: var(--text-3); margin-top: 1px; }
+  .logo-title { font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em; color: var(--text); }
+  .logo-sub { font-size: 10.5px; color: var(--text-3); margin-top: 1px; }
 
   .nav-group-label {
-    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
-    color: var(--text-3); padding: 0 10px 6px;
+    font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em;
+    color: var(--text-3); padding: 0 8px 6px;
   }
-  .nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+  .nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
   .nav-item {
     position: relative;
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 9px 11px; border-radius: 10px; cursor: pointer;
-    color: var(--text-2); font-weight: 500; transition: all 0.14s ease;
-    border: 1px solid transparent; user-select: none;
+    padding: 7px 9px; border-radius: 5px; cursor: pointer;
+    color: var(--text-2); font-weight: 500; transition: background 0.12s, color 0.12s;
+    user-select: none;
   }
-  .nav-item-l { display: flex; align-items: center; gap: 9px; min-width: 0; }
-  .nav-ico { width: 16px; height: 16px; flex-shrink: 0; opacity: 0.72; transition: opacity 0.14s; }
-  .nav-item:hover { background: rgba(148,163,184,0.08); color: var(--text); }
-  .nav-item:hover .nav-ico { opacity: 1; }
+  .nav-item-l { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .nav-ico { width: 14px; height: 14px; flex-shrink: 0; opacity: 0.65; }
+  .nav-item:hover { background: rgba(255,255,255,0.03); color: var(--text); }
+  .nav-item:hover .nav-ico { opacity: 0.95; }
   .nav-item.active {
-    background: linear-gradient(90deg, rgba(56,189,248,0.16), rgba(99,102,241,0.05));
-    border-color: rgba(56,189,248,0.28); color: #fff; font-weight: 600;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
+    background: var(--card-hi); color: var(--text); font-weight: 600;
   }
   .nav-item.active::before {
-    content: ""; position: absolute; left: -1px; top: 8px; bottom: 8px; width: 3px;
-    border-radius: 0 4px 4px 0; background: var(--cyan); box-shadow: 0 0 10px var(--cyan);
+    content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px;
+    background: var(--text);
   }
-  .nav-item.active .nav-ico { opacity: 1; color: var(--cyan); }
+  .nav-item.active .nav-ico { opacity: 1; color: var(--text); }
   .nav-badge {
-    font-size: 10px; padding: 2px 7px; border-radius: 999px; font-weight: 600;
-    background: rgba(148,163,184,0.13); color: var(--text-2);
+    font-size: 10px; padding: 1px 6px; border-radius: 4px; font-weight: 500;
+    background: transparent; border: 1px solid var(--border); color: var(--text-3);
   }
-  .nav-item.active .nav-badge { background: rgba(56,189,248,0.22); color: #bae6fd; }
-  .nav-badge.warn { background: rgba(244,63,94,0.2); color: #fda4af; }
+  .nav-item.active .nav-badge { border-color: var(--border-hi); color: var(--text-2); }
+  .nav-badge.warn { border-color: rgba(239,68,68,0.45); color: #fca5a5; }
 
   .sidebar-footer {
-    border-top: 1px solid var(--border); padding-top: 12px; margin-top: 10px;
-    font-size: 11px; color: var(--text-3);
+    border-top: 1px solid var(--border); padding-top: 10px; margin-top: 10px;
+    font-size: 10.5px; color: var(--text-3);
   }
   .rec-box {
-    display: flex; align-items: center; gap: 9px;
-    padding: 9px 10px; border-radius: 10px;
-    background: linear-gradient(135deg, rgba(244,63,94,0.11), rgba(244,63,94,0.03));
-    border: 1px solid rgba(244,63,94,0.24); margin-bottom: 10px; color: #fda4af;
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 8px; border-radius: 5px;
+    background: var(--surface); border: 1px solid var(--border);
+    margin-bottom: 8px; color: var(--text-2);
   }
-  .rec-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--rose); box-shadow: 0 0 10px var(--rose); animation: pulse 1.4s infinite; }
-  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.82); } }
-  .kbd-hint {
-    display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; padding: 0 2px;
-    font-size: 10px; color: var(--text-3);
-  }
+  .rec-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--rose); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+  .kbd-hint { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; font-size: 10px; color: var(--text-3); }
   .kbd {
-    display: inline-block; padding: 1px 5px; border-radius: 4px;
-    background: rgba(148,163,184,0.12); border: 1px solid rgba(148,163,184,0.2);
+    display: inline-block; padding: 0 4px; border-radius: 3px;
+    background: var(--surface); border: 1px solid var(--border);
     color: var(--text-2); font-family: ui-monospace, monospace; font-size: 9.5px;
   }
 
   /* Main Area */
   .main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
   .header {
-    height: 58px; flex-shrink: 0;
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 0 20px; background: rgba(10, 16, 27, 0.84);
-    backdrop-filter: blur(12px);
+    height: 48px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 0 18px; background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
   }
   .header-left, .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .live-chip {
-    display: inline-flex; align-items: center; gap: 7px;
-    padding: 4px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
-    background: rgba(34,197,94,0.13); border: 1px solid rgba(34,197,94,0.34); color: #86efac;
-    box-shadow: 0 0 16px rgba(34,197,94,0.12);
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text);
   }
-  .live-chip.off { background: rgba(244,63,94,0.14); border-color: rgba(244,63,94,0.4); color: #fda4af; box-shadow: none; }
-  .live-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+  .live-chip .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); }
+  .live-chip.off { border-color: rgba(239,68,68,0.4); color: #fca5a5; }
+  .live-chip.off .live-dot { background: var(--rose); }
+
   .chip {
-    display: inline-flex; align-items: center; gap: 5px;
-    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
-    background: rgba(15, 22, 36, 0.85); border: 1px solid var(--border); color: var(--text-2);
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 500;
+    background: transparent; border: 1px solid var(--border); color: var(--text-2);
   }
-  .chip.ok { background: rgba(34,197,94,0.10); border-color: rgba(34,197,94,0.3); color: #86efac; }
-  .chip.warn { background: rgba(245,158,11,0.13); border-color: rgba(245,158,11,0.38); color: #fcd34d; }
-  .chip.err { background: rgba(244,63,94,0.16); border-color: rgba(244,63,94,0.46); color: #fda4af; }
-  .chip.info { background: rgba(56,189,248,0.11); border-color: rgba(56,189,248,0.32); color: #7dd3fc; }
+  .chip.ok { color: var(--text-2); }
+  .chip.warn { border-color: rgba(251,191,36,0.4); color: var(--amber); }
+  .chip.err { border-color: rgba(239,68,68,0.45); color: #fca5a5; background: rgba(239,68,68,0.08); }
+  .chip.info { color: var(--text-2); }
+
   .btn {
-    cursor: pointer; padding: 5px 11px; border-radius: 8px; font-size: 12px; font-weight: 500;
-    background: rgba(17, 25, 41, 0.9); border: 1px solid var(--border); color: var(--text);
-    text-decoration: none; transition: all 0.14s ease; display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; padding: 4px 9px; border-radius: 4px; font-size: 11.5px; font-weight: 500;
+    background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
+    text-decoration: none; transition: border-color 0.12s, color 0.12s; display: inline-flex; align-items: center; gap: 5px;
   }
-  .btn:hover { background: var(--card-hi); border-color: var(--border-hi); color: #fff; }
-  .btn.active { background: rgba(56,189,248,0.2); border-color: var(--cyan); color: #e0f2fe; }
+  .btn:hover { border-color: var(--border-hi); color: var(--text); }
+  .btn.active { border-color: var(--text-2); color: var(--text); background: var(--card-hi); }
 
   /* Alert ribbon */
   .alert-ribbon {
     display: none; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 8px 20px; font-size: 12px; font-weight: 600;
-    border-bottom: 1px solid rgba(245,158,11,0.3);
-    background: linear-gradient(90deg, rgba(245,158,11,0.16), rgba(244,63,94,0.08));
-    color: #fef3c7;
+    padding: 6px 18px; font-size: 11.5px; font-weight: 500;
+    border-bottom: 1px solid rgba(251,191,36,0.3);
+    background: rgba(251,191,36,0.07); color: #fde68a;
   }
   .alert-ribbon.show { display: flex; }
   .alert-ribbon.crit {
-    border-bottom-color: rgba(244,63,94,0.45);
-    background: linear-gradient(90deg, rgba(244,63,94,0.22), rgba(244,63,94,0.08));
-    color: #ffe4e6;
+    border-bottom-color: rgba(239,68,68,0.4);
+    background: rgba(239,68,68,0.10); color: #fecaca;
   }
 
-  .content { flex: 1; overflow-y: auto; padding: 16px 20px 28px; }
-  .view { display: none; animation: fadeIn 0.16s ease; }
+  .content { flex: 1; overflow-y: auto; padding: 14px 18px 24px; }
+  .view { display: none; }
   .view.active { display: block; }
-  @keyframes fadeIn { from { opacity: 0.4; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
 
-  /* Cards & Grids */
-  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin-bottom: 14px; }
-  .hero-grid { display: grid; grid-template-columns: 318px 276px 1fr; gap: 14px; margin-bottom: 14px; }
-  .row-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; margin-bottom: 14px; }
-  .row-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
-  @media (max-width: 1360px) {
-    .hero-grid { grid-template-columns: 292px 1fr; }
+  /* Grids & Hairline Cards */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .hero-grid { display: grid; grid-template-columns: 266px 248px 1fr; gap: 10px; margin-bottom: 10px; }
+  .row-2 { display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .row-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  @media (max-width: 1320px) {
+    .hero-grid { grid-template-columns: 260px 1fr; }
     .hero-grid > :nth-child(3) { grid-column: 1 / -1; }
   }
-  @media (max-width: 1024px) {
-    .sidebar { width: 66px; padding: 12px 7px; }
+  @media (max-width: 980px) {
+    .sidebar { width: 58px; padding: 12px 6px; }
     .logo-text, .nav-label, .nav-badge, .nav-group-label, .sidebar-footer { display: none; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .hero-grid, .row-2, .row-eq { grid-template-columns: 1fr; }
   }
 
   .card {
-    background: linear-gradient(180deg, rgba(19, 27, 44, 0.90), rgba(12, 18, 30, 0.94));
+    background: var(--card);
     border: 1px solid var(--border);
-    border-top-color: var(--border-top);
     border-radius: var(--radius);
-    padding: 14px 16px;
-    box-shadow: var(--shadow);
+    padding: 12px 14px;
     position: relative;
     overflow: hidden;
     min-width: 0;
   }
-  .card.accent-cyan::before, .card.accent-emerald::before, .card.accent-amber::before, .card.accent-violet::before {
-    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+  .card-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 9px;
   }
-  .card.accent-cyan::before { background: linear-gradient(90deg, #38bdf8, rgba(56,189,248,0.1)); }
-  .card.accent-emerald::before { background: linear-gradient(90deg, #22c55e, rgba(34,197,94,0.1)); }
-  .card.accent-amber::before { background: linear-gradient(90deg, #f59e0b, rgba(245,158,11,0.1)); }
-  .card.accent-violet::before { background: linear-gradient(90deg, #a78bfa, rgba(167,139,250,0.1)); }
-
-  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
-  .card-title { font-size: 12px; font-weight: 600; color: var(--text-2); letter-spacing: 0.015em; display: inline-flex; align-items: center; gap: 6px; }
-  .card-meta { font-size: 11px; color: var(--text-3); }
+  .card-title {
+    font-size: 11px; font-weight: 600; color: var(--text-2);
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .card-meta { font-size: 10.5px; color: var(--text-3); }
 
   .kpi-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; }
-  .kpi-val { font-size: 21.5px; font-weight: 700; letter-spacing: -0.025em; color: #fff; line-height: 1.18; white-space: nowrap; }
-  .kpi-sub { font-size: 11.5px; color: var(--text-2); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  canvas.spark { width: 74px; height: 32px; display: block; flex-shrink: 0; }
-  .kpi-bar-wrap { width: 100%; height: 5px; border-radius: 99px; background: rgba(148,163,184,0.15); margin-top: 8px; overflow: hidden; }
-  .kpi-bar-fill { height: 100%; border-radius: 99px; transition: width 0.25s ease; }
+  .kpi-val { font-size: 21px; font-weight: 600; letter-spacing: -0.03em; color: var(--text); line-height: 1.15; white-space: nowrap; }
+  .kpi-sub { font-size: 11px; color: var(--text-3); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  canvas.spark { width: 68px; height: 28px; display: block; flex-shrink: 0; }
+  .kpi-bar-wrap { width: 100%; height: 3px; background: #1a1e26; margin-top: 8px; overflow: hidden; }
+  .kpi-bar-fill { height: 100%; transition: width 0.25s ease; }
 
-  .seg { display: inline-flex; background: rgba(6, 9, 15, 0.8); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 1px; gap: 1px; }
   .seg button {
-    border: none; background: transparent; color: var(--text-2); cursor: pointer;
-    padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 500; white-space: nowrap;
-    transition: all 0.12s ease;
+    border: none; background: transparent; color: var(--text-3); cursor: pointer;
+    padding: 2px 7px; border-radius: 3px; font-size: 10.5px; font-weight: 500; white-space: nowrap;
   }
-  .seg button:hover { color: #fff; }
-  .seg button.active { background: rgba(56,189,248,0.22); color: #e0f2fe; font-weight: 600; }
+  .seg button:hover { color: var(--text-2); }
+  .seg button.active { background: var(--card-hi); color: var(--text); font-weight: 600; }
 
-  /* Humanoid SVG container */
+  /* Minimalist Humanoid SVG container */
   .body-stage {
     position: relative; display: flex; flex-direction: column; align-items: center; justify-content: space-between;
-    background:
-      radial-gradient(circle at 50% 42%, rgba(56,189,248,0.09), rgba(6,9,15,0.65) 72%),
-      var(--surface);
-    border: 1px solid rgba(148,163,184,0.10); border-radius: 11px; padding: 8px 8px 10px; min-height: 342px;
+    background: var(--surface);
+    border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px 8px; min-height: 326px;
   }
-  .joint-node { cursor: pointer; transition: r 0.12s ease, filter 0.12s ease; }
-  .joint-node:hover { stroke: #fff; stroke-width: 2.4px; }
-  .joint-node.selected { stroke: #38bdf8; stroke-width: 2.8px; filter: drop-shadow(0 0 7px #38bdf8); }
+  .joint-node { cursor: pointer; }
+  .joint-node:hover { stroke: #fff; stroke-width: 2px; }
+  .joint-node.selected { stroke: #fff; stroke-width: 2.2px; }
   .heat-legend {
-    width: 100%; display: flex; align-items: center; gap: 8px; padding: 2px 6px 0;
+    width: 100%; display: flex; align-items: center; gap: 8px; padding: 2px 4px 0;
     font-size: 10px; color: var(--text-3);
   }
   .heat-bar {
-    flex: 1; height: 5px; border-radius: 99px;
-    background: linear-gradient(90deg, #22c55e 0%, #38bdf8 35%, #f59e0b 70%, #f43f5e 100%);
+    flex: 1; height: 3px; border-radius: 2px;
+    background: linear-gradient(90deg, #34d399 0%, #38bdf8 38%, #fbbf24 72%, #ef4444 100%);
   }
   .hover-tip {
     width: 100%; margin-top: 6px;
-    background: rgba(8, 12, 20, 0.94); border: 1px solid var(--border); border-radius: 8px;
-    padding: 6px 9px; font-size: 11px; color: var(--text-2); text-align: center;
+    border-top: 1px solid var(--border);
+    padding: 5px 4px 0; font-size: 10.5px; color: var(--text-2); text-align: center;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
-  /* Canvas */
-  canvas.plot { width: 100%; display: block; border-radius: 9px; background: var(--surface); border: 1px solid rgba(148,163,184,0.09); }
-  .quick-joints { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
-  .quick-pills, .series-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  /* Canvas Plots */
+  canvas.plot { width: 100%; display: block; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); }
+  .plot-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 7px; }
+  .quick-pills, .series-pills { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   .qbtn {
-    cursor: pointer; font-size: 11px; padding: 3px 8px; border-radius: 6px;
-    background: rgba(148,163,184,0.08); border: 1px solid var(--border); color: var(--text-2);
-    transition: all 0.12s ease;
+    cursor: pointer; font-size: 10.5px; padding: 2px 7px; border-radius: 4px;
+    background: transparent; border: 1px solid var(--border); color: var(--text-3);
   }
-  .qbtn:hover { border-color: var(--cyan); color: #fff; }
-  .qbtn.active { background: rgba(56,189,248,0.18); border-color: var(--cyan); color: #e0f2fe; font-weight: 600; }
+  .qbtn:hover { border-color: var(--border-hi); color: var(--text); }
+  .qbtn.active { background: var(--card-hi); border-color: var(--text-2); color: var(--text); font-weight: 600; }
+
   .spill {
-    cursor: pointer; font-size: 10.5px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
-    border: 1px solid var(--border); background: rgba(15,22,36,0.7); color: var(--text-3);
-    display: inline-flex; align-items: center; gap: 5px; transition: all 0.12s;
+    cursor: pointer; font-size: 10.5px; padding: 2px 7px; border-radius: 4px; font-weight: 500;
+    border: 1px solid var(--border); background: transparent; color: var(--text-3);
+    display: inline-flex; align-items: center; gap: 5px;
   }
-  .spill.on { color: #fff; border-color: rgba(148,163,184,0.35); background: rgba(30,41,59,0.75); }
-  .sdot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .spill:hover { border-color: var(--border-hi); color: var(--text-2); }
+  .spill.on { color: var(--text); border-color: var(--border-hi); background: var(--card-hi); }
+  .sdot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+  .pill-sep { width: 1px; height: 14px; background: var(--border); margin: 0 2px; }
+
+  .hover-readout {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 10.5px; color: var(--text-3); margin-top: 6px; min-height: 16px;
+  }
 
   /* Tables */
   .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
   .search {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
-    padding: 6px 11px; color: var(--text); font-size: 12px; width: 215px; outline: none;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
+    padding: 5px 10px; color: var(--text); font-size: 12px; width: 210px; outline: none;
   }
-  .search:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(56,189,248,0.14); }
-  .tbl-wrap { overflow: auto; max-height: 550px; border-radius: 10px; border: 1px solid var(--border); }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid rgba(148,163,184,0.08); white-space: nowrap; }
+  .search:focus { border-color: var(--border-hi); }
+  .tbl-wrap { overflow: auto; max-height: 560px; border-radius: 5px; border: 1px solid var(--border); }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th {
-    position: sticky; top: 0; background: #0c1322; color: var(--text-3);
-    font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; z-index: 2;
+    position: sticky; top: 0; background: var(--bg-panel); color: var(--text-3);
+    font-weight: 600; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; z-index: 2;
   }
   th.sortable { cursor: pointer; user-select: none; }
-  th.sortable:hover { color: var(--cyan); }
+  th.sortable:hover { color: var(--text); }
   td.l, th.l { text-align: left; }
-  tbody tr { transition: background 0.1s ease; }
   tbody tr.clickable { cursor: pointer; }
-  tbody tr.clickable:hover { background: rgba(56,189,248,0.08); }
-  tbody tr.selected { background: rgba(56,189,248,0.15); }
+  tbody tr.clickable:hover { background: rgba(255,255,255,0.025); }
+  tbody tr.selected { background: var(--card-hi); }
 
   .meter { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
-  .meter-bar { width: 52px; height: 5px; border-radius: 99px; background: rgba(148,163,184,0.15); overflow: hidden; }
-  .meter-fill { height: 100%; border-radius: 99px; }
+  .meter-bar { width: 48px; height: 3px; background: #1a1e26; overflow: hidden; }
+  .meter-fill { height: 100%; }
 
-  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600; }
-  .tag.ok { background: rgba(34,197,94,0.14); color: #86efac; }
-  .tag.warn { background: rgba(245,158,11,0.15); color: #fcd34d; }
-  .tag.err { background: rgba(244,63,94,0.18); color: #fda4af; }
-  .tag.muted { background: rgba(148,163,184,0.13); color: var(--text-2); }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 10px; font-weight: 600; border: 1px solid transparent; }
+  .tag.ok { border-color: rgba(52,211,153,0.3); color: var(--emerald); }
+  .tag.warn { border-color: rgba(251,191,36,0.35); color: var(--amber); }
+  .tag.err { border-color: rgba(239,68,68,0.45); color: #fca5a5; background: rgba(239,68,68,0.1); }
+  .tag.muted { border-color: var(--border); color: var(--text-3); }
 
   .notice {
-    padding: 11px 14px; border-radius: 11px; margin-bottom: 14px; font-size: 12.5px;
-    background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.24); color: #dbeafe;
+    padding: 9px 12px; border-radius: 5px; margin-bottom: 10px; font-size: 12px;
+    background: var(--card); border: 1px solid var(--border); color: var(--text-2);
     display: flex; align-items: flex-start; gap: 10px;
   }
-  .notice.warn { background: rgba(245,158,11,0.10); border-color: rgba(245,158,11,0.34); color: #fef3c7; }
+  .notice.warn { border-color: rgba(251,191,36,0.38); color: #fde68a; }
 
   /* Power & Interlock */
-  .branch-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-  .branch-card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
-  }
-  .interlock-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
-  .il-item {
-    padding: 10px 8px; border-radius: 10px; text-align: center;
-    background: var(--surface); border: 1px solid var(--border);
-  }
-  .il-item.safe { border-color: rgba(34,197,94,0.36); background: rgba(34,197,94,0.07); }
-  .il-item.danger { border-color: rgba(244,63,94,0.55); background: rgba(244,63,94,0.14); }
-  .sbus-deck { display: flex; align-items: center; justify-content: space-around; flex-wrap: wrap; gap: 14px; padding: 8px 0; }
-  .sw-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-  .sw-pill { padding: 6px 10px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); text-align: center; font-size: 11.5px; }
+  .branch-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .branch-card { background: var(--surface); border: 1px solid var(--border); border-radius: 5px; padding: 9px 11px; }
+  .interlock-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 7px; margin-top: 8px; }
+  .il-item { padding: 8px 6px; border-radius: 5px; text-align: center; background: var(--surface); border: 1px solid var(--border); }
+  .il-item.safe { border-color: rgba(52,211,153,0.28); }
+  .il-item.danger { border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.09); }
+  .sbus-deck { display: flex; align-items: center; justify-content: space-around; flex-wrap: wrap; gap: 12px; padding: 6px 0; }
+  .sw-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+  .sw-pill { padding: 5px 9px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); text-align: center; font-size: 11px; }
 </style>
 </head>
 <body>
   <aside class="sidebar">
     <div class="logo">
-      <div class="logo-mark">T3</div>
+      <div class="logo-mark num">T3</div>
       <div class="logo-text">
         <div class="logo-title">Tiangong 3</div>
-        <div class="logo-sub">Xmimic Cockpit · Pro</div>
+        <div class="logo-sub">Xmimic Telemetry</div>
       </div>
     </div>
-    <div class="nav-group-label" data-zh="监控视图" data-en="TELEMETRY">监控视图</div>
+    <div class="nav-group-label" data-zh="视图" data-en="VIEWS">视图</div>
     <nav class="nav" id="navMenu">
       <div class="nav-item active" data-view="overview">
         <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
-          <span class="nav-label" data-zh="总览驾驶舱" data-en="Cockpit">总览驾驶舱</span>
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span class="nav-label" data-zh="总览示波" data-en="Overview">总览示波</span>
         </span>
-        <span class="nav-badge">LIVE</span>
+        <span class="nav-badge num">LIVE</span>
       </div>
       <div class="nav-item" data-view="motors">
         <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span class="nav-label" data-zh="31 电机全量" data-en="31 Motors">31 电机全量</span>
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+          <span class="nav-label" data-zh="31 电机" data-en="31 Motors">31 电机</span>
         </span>
         <span class="nav-badge num" id="navMotorCnt">31</span>
       </div>
       <div class="nav-item" data-view="sync">
         <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
-          <span class="nav-label" data-zh="时间同步与话题" data-en="Sync &amp; ROS">时间同步与话题</span>
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+          <span class="nav-label" data-zh="时间同步" data-en="Sync &amp; ROS">时间同步</span>
         </span>
         <span class="nav-badge num" id="navTopicCnt">--</span>
       </div>
       <div class="nav-item" data-view="power">
         <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-          <span class="nav-label" data-zh="电源与遥控" data-en="Power &amp; SBUS">电源与遥控</span>
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          <span class="nav-label" data-zh="电源遥控" data-en="Power &amp; SBUS">电源遥控</span>
         </span>
         <span class="nav-badge num" id="navBatPct">--%</span>
       </div>
       <div class="nav-item" data-view="runs">
         <span class="nav-item-l">
-          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span class="nav-label" data-zh="离线回传录包" data-en="Flight Logs">离线回传录包</span>
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span class="nav-label" data-zh="录包回传" data-en="Flight Logs">录包回传</span>
         </span>
         <span class="nav-badge num" id="navRunCnt">--</span>
       </div>
@@ -428,15 +407,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="rec-box">
         <span class="rec-dot"></span>
         <div style="min-width:0">
-          <div style="font-weight:600; font-size:11.5px" data-zh="50Hz 自动同步录制" data-en="50Hz Auto Sync REC">50Hz 自动同步录制</div>
-          <div id="recMeta" class="num" style="font-size:10.5px; color:#fecdd3">0 frames · 0.0s</div>
+          <div style="font-weight:600; font-size:11px; color:var(--text)" data-zh="50Hz 同步录制" data-en="50Hz Sync REC">50Hz 同步录制</div>
+          <div id="recMeta" class="num" style="font-size:10px; color:var(--text-3)">0 frames · 0.0s</div>
         </div>
       </div>
-      <div id="distroInfo" class="num" style="padding:0 4px;">ROS 2 · Domain 0</div>
+      <div id="distroInfo" class="num" style="padding:0 2px;">ROS 2 · Domain 0</div>
       <div class="kbd-hint">
-        <span><span class="kbd">1-5</span> 切页</span>
+        <span><span class="kbd">1-5</span> 视图</span>
         <span><span class="kbd">Space</span> 暂停</span>
-        <span><span class="kbd">[ ]</span> 切关节</span>
+        <span><span class="kbd">[ ]</span> 关节</span>
+        <span><span class="kbd">N</span> 归一</span>
       </div>
     </div>
   </aside>
@@ -445,111 +425,98 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <header class="header">
       <div class="header-left">
         <span id="liveChip" class="live-chip off"><span class="live-dot"></span><span id="liveText">Connecting</span></span>
-        <span id="modeChip" class="chip info">READ-ONLY</span>
+        <span id="modeChip" class="chip info num">READ-ONLY</span>
         <span id="fsmChip" class="chip num">FSM: READ_ONLY</span>
-        <span id="estopChip" class="chip">E-STOP: --</span>
+        <span id="estopChip" class="chip num">E-STOP: --</span>
         <span id="errChip" class="chip ok num">故障: 0</span>
       </div>
       <div class="header-right">
-        <div class="seg" id="rateSeg" title="无线回传刷新率 (省带宽选 2/5 Hz)">
+        <div class="seg" id="rateSeg" title="无线回传刷新率">
           <button data-hz="2">2Hz</button>
           <button class="active" data-hz="5">5Hz</button>
           <button data-hz="10">10Hz</button>
         </div>
-        <span id="bwChip" class="chip num" title="实时无线下行带宽">-- KB/s</span>
+        <span id="bwChip" class="chip num" title="实时下行带宽">-- KB/s</span>
         <button id="langBtn" class="btn">EN</button>
         <button id="pauseBtn" class="btn" data-zh="暂停" data-en="Pause">暂停</button>
-        <a class="btn" href="/api/download/csv" target="_blank">CSV</a>
-        <a class="btn" href="/api/download/meta" target="_blank">Meta</a>
+        <a class="btn num" href="/api/download/csv" target="_blank">CSV</a>
+        <a class="btn num" href="/api/download/meta" target="_blank">META</a>
       </div>
     </header>
 
     <div id="alertRibbon" class="alert-ribbon">
       <span id="alertText"></span>
-      <span id="alertMeta" class="num" style="opacity:0.85; font-size:11px;"></span>
+      <span id="alertMeta" class="num" style="opacity:0.8; font-size:10.5px;"></span>
     </div>
 
     <div class="content">
       <!-- VIEW 1: OVERVIEW -->
       <section class="view active" id="view-overview">
         <div class="kpi-grid">
-          <div class="card accent-cyan">
+          <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="躯干 IMU 倾角与姿态" data-en="Pelvis IMU Tilt">躯干 IMU 倾角与姿态</span>
+              <span class="card-title" data-zh="躯干 IMU 倾角" data-en="Pelvis IMU Tilt">躯干 IMU 倾角</span>
               <span id="kpiImuHz" class="card-meta num">-- Hz</span>
             </div>
             <div class="kpi-row">
               <div id="kpiTilt" class="kpi-val num">--°</div>
-              <canvas id="cvSparkTilt" class="spark" data-h="34"></canvas>
+              <canvas id="cvSparkTilt" class="spark" data-h="28"></canvas>
             </div>
             <div id="kpiImuSub" class="kpi-sub num">Roll --° · Pitch --° · Yaw --°</div>
           </div>
 
-          <div class="card accent-violet">
+          <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="31 电机峰值转速 / 电流" data-en="Peak Speed / Load">31 电机峰值转速 / 电流</span>
+              <span class="card-title" data-zh="31 电机峰值负载" data-en="Peak Speed / Load">31 电机峰值负载</span>
               <span id="kpiLegHz" class="card-meta num">-- Hz</span>
             </div>
             <div class="kpi-row">
               <div id="kpiLoad" class="kpi-val num">-- RPM</div>
-              <canvas id="cvSparkLoad" class="spark" data-h="34"></canvas>
+              <canvas id="cvSparkLoad" class="spark" data-h="28"></canvas>
             </div>
             <div id="kpiLoadSub" class="kpi-sub num">峰值电流 -- A · 延迟 -- ms</div>
           </div>
 
-          <div class="card accent-amber">
+          <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="整机热管理 (绕组 / MOS)" data-en="Thermal (Motor / MOS)">整机热管理 (绕组 / MOS)</span>
+              <span class="card-title" data-zh="热管理 (绕组 / MOS)" data-en="Thermal (Mot / MOS)">热管理 (绕组 / MOS)</span>
               <span id="kpiCpu" class="card-meta num">x86 --°C</span>
             </div>
             <div class="kpi-row">
-              <div id="kpiTemp" class="kpi-val num">--°C / --°C</div>
-              <canvas id="cvSparkTemp" class="spark" data-h="34"></canvas>
+              <div id="kpiTemp" class="kpi-val num">--° / --°</div>
+              <canvas id="cvSparkTemp" class="spark" data-h="28"></canvas>
             </div>
-            <div id="kpiTempSub" class="kpi-sub num">热点电机: --</div>
+            <div id="kpiTempSub" class="kpi-sub num">热点: --</div>
           </div>
 
-          <div class="card accent-emerald">
+          <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="主电池与母线供电" data-en="Battery &amp; Bus">主电池与母线供电</span>
-              <span id="kpiPwrState" class="card-meta">--</span>
+              <span class="card-title" data-zh="主电池与母线" data-en="Battery &amp; Bus">主电池与母线</span>
+              <span id="kpiPwrState" class="card-meta num">--</span>
             </div>
             <div class="kpi-row">
               <div id="kpiBat" class="kpi-val num">--% · --V</div>
-              <span id="kpiBatDelta" class="tag ok num" style="margin-bottom:3px;">OK</span>
+              <span id="kpiBatDelta" class="tag ok num">OK</span>
             </div>
             <div class="kpi-bar-wrap"><div id="kpiBatBar" class="kpi-bar-fill" style="width:0%; background:var(--emerald)"></div></div>
-            <div id="kpiBatSub" class="kpi-sub num">母线 -- V · 电流 -- A · 辅电 --%</div>
+            <div id="kpiBatSub" class="kpi-sub num">母线 --V · --A · 辅电 --%</div>
           </div>
         </div>
 
         <div class="hero-grid">
-          <!-- Interactive Humanoid Digital Twin -->
+          <!-- Minimalist 31-DoF Digital Twin -->
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="全身 31 关节热力图" data-en="31-DoF Digital Twin">全身 31 关节热力图</span>
+              <span class="card-title" data-zh="31 关节拓扑" data-en="31-DoF Twin">31 关节拓扑</span>
               <div class="seg" id="heatSeg">
-                <button class="active" data-heat="mos">MOS°C</button>
+                <button class="active" data-heat="mos">MOS°</button>
                 <button data-heat="curr" data-zh="电流" data-en="Curr">电流</button>
                 <button data-heat="rpm">RPM</button>
               </div>
             </div>
             <div class="body-stage">
-              <svg id="robotSvg" viewBox="0 0 260 315" width="248" height="284">
-                <defs>
-                  <linearGradient id="armorGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="rgba(56,189,248,0.16)"/>
-                    <stop offset="100%" stop-color="rgba(99,102,241,0.05)"/>
-                  </linearGradient>
-                  <radialGradient id="floorGlow" cx="50%" cy="50%" r="50%">
-                    <stop offset="0%" stop-color="rgba(56,189,248,0.22)"/>
-                    <stop offset="100%" stop-color="rgba(56,189,248,0)"/>
-                  </radialGradient>
-                </defs>
-                <!-- Ground reference shadow -->
-                <ellipse cx="130" cy="300" rx="68" ry="9" fill="url(#floorGlow)"/>
-                <!-- Articulated skeleton links -->
-                <g stroke="rgba(148,163,184,0.34)" stroke-width="5" stroke-linecap="round" fill="none">
+              <svg id="robotSvg" viewBox="0 0 260 315" width="230" height="270">
+                <g stroke="#2a313d" stroke-width="2.6" stroke-linecap="round" fill="none">
                   <line x1="130" y1="38" x2="130" y2="152"/>
                   <line x1="76" y1="68" x2="184" y2="68"/>
                   <line x1="76" y1="68" x2="54" y2="122"/>
@@ -562,11 +529,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <line x1="164" y1="158" x2="166" y2="228"/>
                   <line x1="166" y1="228" x2="168" y2="290"/>
                 </g>
-                <!-- Torso & Pelvis Armor Plates -->
-                <path d="M104 62 L156 62 L150 112 L110 112 Z" fill="url(#armorGrad)" stroke="rgba(148,163,184,0.28)" stroke-width="1.2"/>
-                <rect x="108" y="144" width="44" height="22" rx="8" fill="rgba(56,189,248,0.08)" stroke="rgba(148,163,184,0.25)"/>
-                <circle cx="130" cy="27" r="15" fill="url(#armorGrad)" stroke="rgba(148,163,184,0.32)"/>
-                <rect x="119" y="23" width="22" height="5" rx="2.5" fill="rgba(56,189,248,0.45)"/>
+                <path d="M106 64 L154 64 L148 112 L112 112 Z" fill="rgba(255,255,255,0.02)" stroke="#2c3340" stroke-width="1"/>
+                <rect x="108" y="145" width="44" height="20" rx="4" fill="rgba(255,255,255,0.02)" stroke="#2c3340" stroke-width="1"/>
+                <circle cx="130" cy="27" r="13" fill="rgba(255,255,255,0.02)" stroke="#2c3340" stroke-width="1"/>
                 <g id="svgJoints"></g>
               </svg>
               <div class="heat-legend num">
@@ -574,65 +539,86 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <div class="heat-bar"></div>
                 <span id="heatMax">70°C+</span>
               </div>
-              <div id="bodyTip" class="hover-tip num">点击任意关节查看实时波形 · 当前: #54 l_knee</div>
+              <div id="bodyTip" class="hover-tip num">点击关节切波形 · #54 l_knee</div>
             </div>
           </div>
 
-          <!-- Avionics Artificial Horizon + Dual Parallel Ankle -->
-          <div class="card" style="display:flex; flex-direction:column; gap:10px;">
+          <!-- Minimalist Horizon + Dual Parallel Ankle -->
+          <div class="card" style="display:flex; flex-direction:column; gap:8px;">
             <div class="card-hd" style="margin-bottom:0">
-              <span class="card-title" data-zh="姿态仪 &amp; 并联踝解算" data-en="Attitude &amp; Ankles">姿态仪 &amp; 并联踝解算</span>
-              <span id="ankleBeTag" class="tag muted">numpy</span>
+              <span class="card-title" data-zh="姿态 · 并联踝" data-en="Attitude · Ankles">姿态 · 并联踝</span>
+              <span id="ankleBeTag" class="tag muted num">cpp</span>
             </div>
-            <canvas id="cvHorizon" class="plot" data-h="194" style="height:194px"></canvas>
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-              <div class="branch-card" style="text-align:center; padding:8px;">
-                <div style="font-size:10.5px; color:var(--text-3); margin-bottom:4px;" data-zh="左踝串联 (L Ankle)" data-en="Left Ankle (Serial)">左踝串联 (L Ankle)</div>
-                <canvas id="cvAnkleL" class="plot" data-h="68" style="height:68px; border:none;"></canvas>
-                <div id="ankLText" class="num" style="font-size:11px; color:var(--cyan); margin-top:4px;">P:--° R:--°</div>
+            <canvas id="cvHorizon" class="plot" data-h="186" style="height:186px"></canvas>
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+              <div class="branch-card" style="text-align:center; padding:6px;">
+                <div style="font-size:10px; color:var(--text-3); margin-bottom:3px;">L-ANKLE</div>
+                <canvas id="cvAnkleL" class="plot" data-h="64" style="height:64px; border:none;"></canvas>
+                <div id="ankLText" class="num" style="font-size:10.5px; color:var(--text-2); margin-top:3px;">P:--° R:--°</div>
               </div>
-              <div class="branch-card" style="text-align:center; padding:8px;">
-                <div style="font-size:10.5px; color:var(--text-3); margin-bottom:4px;" data-zh="右踝串联 (R Ankle)" data-en="Right Ankle (Serial)">右踝串联 (R Ankle)</div>
-                <canvas id="cvAnkleR" class="plot" data-h="68" style="height:68px; border:none;"></canvas>
-                <div id="ankRText" class="num" style="font-size:11px; color:var(--cyan); margin-top:4px;">P:--° R:--°</div>
+              <div class="branch-card" style="text-align:center; padding:6px;">
+                <div style="font-size:10px; color:var(--text-3); margin-bottom:3px;">R-ANKLE</div>
+                <canvas id="cvAnkleR" class="plot" data-h="64" style="height:64px; border:none;"></canvas>
+                <div id="ankRText" class="num" style="font-size:10.5px; color:var(--text-2); margin-top:3px;">P:--° R:--°</div>
               </div>
             </div>
           </div>
 
-          <!-- Selected Joint Oscilloscope -->
+          <!-- Primary Coordinate-Axis Multi-Signal Time-Series Plotter -->
           <div class="card" style="display:flex; flex-direction:column;">
             <div class="card-hd">
-              <span id="oscTitle" class="card-title">单关节实时示波器 · #54 l_knee</span>
+              <span id="oscTitle" class="card-title">TIME-SERIES · #54 l_knee</span>
               <span id="oscReadout" class="card-meta num">Pos -- · RPM -- · Curr --</span>
             </div>
-            <div class="quick-joints">
+            <div class="plot-toolbar">
               <div class="quick-pills" id="quickJoints"></div>
               <div class="series-pills" id="seriesToggles">
-                <button class="spill on" data-series="pos"><span class="sdot" style="background:#38bdf8"></span>Pos</button>
-                <button class="spill on" data-series="rpm"><span class="sdot" style="background:#a78bfa"></span>RPM</button>
-                <button class="spill on" data-series="curr"><span class="sdot" style="background:#f472b6"></span>Curr</button>
-                <button class="spill" id="normToggle" title="多量纲归一化显示，避免小幅位置曲线被压扁">Norm</button>
+                <button class="spill on" data-series="pos"><span class="sdot" style="background:#e2e8f0"></span>Pos</button>
+                <button class="spill on" data-series="rpm"><span class="sdot" style="background:#38bdf8"></span>RPM</button>
+                <button class="spill on" data-series="curr"><span class="sdot" style="background:#fb7185"></span>Curr</button>
+                <span class="pill-sep"></span>
+                <button class="spill on" data-series="tilt"><span class="sdot" style="background:#34d399"></span>Tilt°</button>
+                <button class="spill" data-series="gyro"><span class="sdot" style="background:#a78bfa"></span>|ω|</button>
+                <button class="spill" data-series="max_curr"><span class="sdot" style="background:#fbbf24"></span>PeakI</button>
+                <button class="spill" data-series="max_mos"><span class="sdot" style="background:#fb923c"></span>MOS°</button>
+                <button class="spill" data-series="leg_age"><span class="sdot" style="background:#94a3b8"></span>Age</button>
+                <span class="pill-sep"></span>
+                <button class="spill on" id="normToggle" title="多量纲归一化 (0-100%)，顶部与悬停始终显示真实物理数值">Norm</button>
               </div>
             </div>
-            <canvas id="cvMotor" class="plot" data-h="256" style="height:256px"></canvas>
-            <div id="oscHover" class="num" style="font-size:11px; color:var(--text-3); margin-top:7px;" data-zh="悬停曲线可查看精确采样值与时间戳 · 快捷键 [ / ] 切换关节" data-en="Hover curve for exact value &amp; timestamp · Press [ / ] to cycle joints">悬停曲线可查看精确采样值与时间戳 · 快捷键 [ / ] 切换关节</div>
+            <canvas id="cvMotor" class="plot" data-h="268" style="height:268px"></canvas>
+            <div class="hover-readout num">
+              <span id="oscHover">X: timestamp · Y: value — hover curve for exact reading</span>
+              <span id="oscWindowMeta" style="color:var(--text-3)">-- pts</span>
+            </div>
           </div>
         </div>
 
         <div class="row-2">
+          <!-- Secondary Synchronized Coordinate-Axis Multi-Signal Plotter -->
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="IMU 姿态与角速度实时曲线 (6 秒窗口)" data-en="IMU Attitude &amp; Tilt (6s Window)">IMU 姿态与角速度实时曲线 (6 秒窗口)</span>
-              <span class="card-meta num">Roll · Pitch · Tilt (deg)</span>
+              <span class="card-title" data-zh="多通道时间轴对比图" data-en="Multi-Channel Time-Series">多通道时间轴对比图</span>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <div class="seg" id="secModeSeg">
+                  <button class="active" data-mode="att" data-zh="姿态" data-en="Attitude">姿态</button>
+                  <button data-mode="gyro" data-zh="角速度" data-en="Gyro ω">角速度</button>
+                  <button data-mode="ankle" data-zh="并联踝" data-en="Ankles">并联踝</button>
+                  <button data-mode="load" data-zh="负载/延迟" data-en="Load/Sync">负载/延迟</button>
+                </div>
+                <span id="secHover" class="card-meta num">Roll · Pitch · Tilt (°)</span>
+              </div>
             </div>
-            <canvas id="cvImu" class="plot" data-h="178" style="height:178px"></canvas>
+            <canvas id="cvImu" class="plot" data-h="192" style="height:192px"></canvas>
           </div>
+
+          <!-- 2D SLAM Trajectory with Explicit Meter Axes -->
           <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="2D SLAM 全局定位轨迹 (/hric/loc/pose)" data-en="2D SLAM Global Trajectory (/hric/loc/pose)">2D SLAM 全局定位轨迹 (/hric/loc/pose)</span>
+              <span class="card-title" data-zh="2D SLAM 轨迹 (/hric/loc/pose)" data-en="2D SLAM Trajectory">2D SLAM 轨迹 (/hric/loc/pose)</span>
               <span id="odomMeta" class="card-meta num">-- Hz</span>
             </div>
-            <canvas id="cvOdom" class="plot" data-h="178" style="height:178px"></canvas>
+            <canvas id="cvOdom" class="plot" data-h="192" style="height:192px"></canvas>
           </div>
         </div>
       </section>
@@ -641,7 +627,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <section class="view" id="view-motors">
         <div class="card">
           <div class="toolbar">
-            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <div class="seg" id="grpTabs">
                 <button class="active" data-grp="all" data-zh="全部 31" data-en="All 31">全部 31</button>
                 <button data-grp="leg" data-zh="双腿 12" data-en="Legs 12">双腿 12</button>
@@ -652,7 +638,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <input id="motorSearch" class="search" placeholder="搜索关节名或 CAN ID..." />
               <button id="hotOnlyBtn" class="btn" data-zh="仅看高热/故障" data-en="Hot / Faults Only">仅看高热/故障</button>
             </div>
-            <span class="card-meta" data-zh="点击表头可排序 · 点击任意一行跳转总览画波形" data-en="Click headers to sort · Click row to plot">点击表头可排序 · 点击任意一行跳转总览画波形</span>
+            <span class="card-meta" data-zh="点击表头排序 · 点击行跳转示波" data-en="Sort headers · Click row to plot">点击表头排序 · 点击行跳转示波</span>
           </div>
           <div class="tbl-wrap">
             <table>
@@ -681,14 +667,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <section class="view" id="view-sync">
         <div id="clockBanner" class="notice">
           <div>
-            <strong data-zh="时间同步机制说明：" data-en="Timestamp Synchronization:">时间同步机制说明：</strong>
-            <span data-zh="录制器以本机统一 50 Hz 单调时钟网格（t_mono_ns）对齐全部 21 路传感器，并同时保存每路原始硬件时间戳（ros_stamp_ns）与到达偏斜（age_ms）。低频 1 Hz 话题帧间 age_ms 在 0~1000 ms 属正常，下表按实测周期归一化判定健康状态。" data-en="Recorder aligns all 21 sensor streams onto a unified 50 Hz monotonic grid (t_mono_ns) while preserving raw hardware timestamps (ros_stamp_ns) and arrival age. Health is normalized by each topic's observed period.">录制器以本机统一 50 Hz 单调时钟网格（t_mono_ns）对齐全部 21 路传感器，并同时保存每路原始硬件时间戳（ros_stamp_ns）与到达偏斜（age_ms）。低频 1 Hz 话题帧间 age_ms 在 0~1000 ms 属正常，下表按实测周期归一化判定健康状态。</span>
+            <strong data-zh="时间同步机制：" data-en="Timestamp Sync:">时间同步机制：</strong>
+            <span data-zh="录制器以本机统一 50 Hz 单调时钟网格（t_mono_ns）对齐全部传感器，同时保留每路原始硬件时间戳（ros_stamp_ns）与到达偏斜（age_ms），下表按实测周期归一化判定健康状态。" data-en="Recorder aligns all streams onto a unified 50 Hz monotonic grid (t_mono_ns) while preserving raw hardware timestamps (ros_stamp_ns) and arrival age.">录制器以本机统一 50 Hz 单调时钟网格（t_mono_ns）对齐全部传感器，同时保留每路原始硬件时间戳（ros_stamp_ns）与到达偏斜（age_ms），下表按实测周期归一化判定健康状态。</span>
             <div id="clockWarnDetail" style="margin-top:4px;"></div>
           </div>
         </div>
         <div class="card">
           <div class="card-hd">
-            <span class="card-title" data-zh="ROS 2 底层话题频率、到达延迟与跨板时钟偏差" data-en="ROS 2 Topic Rates, Arrival Age &amp; Cross-Board Clock Skew">ROS 2 底层话题频率、到达延迟与跨板时钟偏差</span>
+            <span class="card-title" data-zh="ROS 2 话题频率、到达延迟与跨板时钟差" data-en="ROS 2 Topic Rates, Age &amp; Clock Skew">ROS 2 话题频率、到达延迟与跨板时钟差</span>
             <span id="syncSummary" class="card-meta num">--</span>
           </div>
           <div class="tbl-wrap">
@@ -699,8 +685,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <th data-zh="实测频率" data-en="Rate">实测频率</th>
                   <th data-zh="发送周期" data-en="Period">发送周期</th>
                   <th data-zh="距上帧 (age)" data-en="Age">距上帧 (age)</th>
-                  <th data-zh="周期归一化状态" data-en="Health">周期归一化状态</th>
-                  <th data-zh="硬件时钟差 (Δclock)" data-en="Clock Δ">硬件时钟差 (Δclock)</th>
+                  <th data-zh="归一化状态" data-en="Health">归一化状态</th>
+                  <th data-zh="时钟差 (Δclock)" data-en="Clock Δ">时钟差 (Δclock)</th>
                   <th>QoS</th>
                   <th data-zh="累计消息" data-en="Count">累计消息</th>
                 </tr>
@@ -714,42 +700,42 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <!-- VIEW 4: POWER & REMOTE -->
       <section class="view" id="view-power">
         <div class="row-eq">
-          <div class="card accent-emerald">
+          <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="电池状态与急停安全联锁" data-en="Battery &amp; Safety Interlocks">电池状态与急停安全联锁</span>
+              <span class="card-title" data-zh="电池与急停联锁" data-en="Battery &amp; Interlocks">电池与急停联锁</span>
               <span id="pbFw" class="card-meta num">FW --</span>
             </div>
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:10px;">
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:8px;">
               <div class="branch-card">
-                <div style="font-size:11px; color:var(--text-3)" data-zh="主动力电池 (Master)" data-en="Master Battery">主动力电池 (Master)</div>
-                <div id="batMasterVal" class="kpi-val num" style="font-size:23px; margin-top:4px;">--%</div>
+                <div style="font-size:10.5px; color:var(--text-3)" data-zh="主动力电池 (Master)" data-en="Master Battery">主动力电池 (Master)</div>
+                <div id="batMasterVal" class="kpi-val num" style="font-size:21px; margin-top:4px;">--%</div>
                 <div id="batMasterSub" class="kpi-sub num">-- V · -- A · PCB --°C</div>
-                <div class="meter-bar" style="width:100%; height:7px; margin-top:8px;"><div id="batMasterBar" class="meter-fill" style="width:0%; background:var(--emerald)"></div></div>
+                <div class="meter-bar" style="width:100%; height:4px; margin-top:8px;"><div id="batMasterBar" class="meter-fill" style="width:0%; background:var(--emerald)"></div></div>
               </div>
               <div class="branch-card">
-                <div style="font-size:11px; color:var(--text-3)" data-zh="控制辅电池 (Auxiliary)" data-en="Auxiliary Battery">控制辅电池 (Auxiliary)</div>
-                <div id="batAuxVal" class="kpi-val num" style="font-size:23px; margin-top:4px;">--%</div>
+                <div style="font-size:10.5px; color:var(--text-3)" data-zh="控制辅电池 (Auxiliary)" data-en="Auxiliary Battery">控制辅电池 (Auxiliary)</div>
+                <div id="batAuxVal" class="kpi-val num" style="font-size:21px; margin-top:4px;">--%</div>
                 <div id="batAuxSub" class="kpi-sub num">-- V · 母线 -- V</div>
-                <div class="meter-bar" style="width:100%; height:7px; margin-top:8px;"><div id="batAuxBar" class="meter-fill" style="width:0%; background:var(--cyan)"></div></div>
+                <div class="meter-bar" style="width:100%; height:4px; margin-top:8px;"><div id="batAuxBar" class="meter-fill" style="width:0%; background:var(--cyan)"></div></div>
               </div>
             </div>
             <div class="interlock-grid" id="interlockGrid"></div>
           </div>
 
-          <div class="card accent-cyan">
+          <div class="card">
             <div class="card-hd">
-              <span class="card-title" data-zh="SBUS 遥控器实时通道 (/sbus_data/event)" data-en="SBUS Remote Channels (/sbus_data/event)">SBUS 遥控器实时通道 (/sbus_data/event)</span>
+              <span class="card-title" data-zh="SBUS 遥控通道 (/sbus_data/event)" data-en="SBUS Remote (/sbus_data/event)">SBUS 遥控通道 (/sbus_data/event)</span>
               <span id="sbusHz" class="card-meta num">-- Hz</span>
             </div>
             <div class="sbus-deck">
-              <div style="text-align:center; width:132px;">
-                <canvas id="cvSbusL" class="plot" data-h="126" style="height:126px"></canvas>
-                <div id="sbusLVal" class="num" style="font-size:11px; color:var(--text-2); margin-top:4px;">L: 0.00, 0.00</div>
+              <div style="text-align:center; width:124px;">
+                <canvas id="cvSbusL" class="plot" data-h="120" style="height:120px"></canvas>
+                <div id="sbusLVal" class="num" style="font-size:10.5px; color:var(--text-2); margin-top:4px;">L: 0.00, 0.00</div>
               </div>
               <div class="sw-grid num" id="swGrid"></div>
-              <div style="text-align:center; width:132px;">
-                <canvas id="cvSbusR" class="plot" data-h="126" style="height:126px"></canvas>
-                <div id="sbusRVal" class="num" style="font-size:11px; color:var(--text-2); margin-top:4px;">R: 0.00, 0.00</div>
+              <div style="text-align:center; width:124px;">
+                <canvas id="cvSbusR" class="plot" data-h="120" style="height:120px"></canvas>
+                <div id="sbusRVal" class="num" style="font-size:10.5px; color:var(--text-2); margin-top:4px;">R: 0.00, 0.00</div>
               </div>
             </div>
           </div>
@@ -757,7 +743,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
         <div class="card">
           <div class="card-hd">
-            <span class="card-title" data-zh="电源板 6 支路实时供电与 MOS 温度分布" data-en="Power Board 6-Branch Bus &amp; MOS Thermals">电源板 6 支路实时供电与 MOS 温度分布</span>
+            <span class="card-title" data-zh="电源板 6 支路供电与 MOS 温度" data-en="Power Board 6-Branch Bus &amp; MOS">电源板 6 支路供电与 MOS 温度</span>
             <span class="card-meta num">/power/board/status</span>
           </div>
           <div class="branch-grid" id="branchGrid"></div>
@@ -768,14 +754,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <section class="view" id="view-runs">
         <div class="notice">
           <div>
-            <strong data-zh="无线端侧部署 · 断网不丢数：" data-en="Cable-Free Edge Recording:">无线端侧部署 · 断网不丢数：</strong>
-            <span data-zh="所有 50 Hz 时间戳对齐数据均优先写入机载 NVMe 固态盘（压缩后约 1.2 MB/min）。无线实时流采用增量 Delta 推送，断线自动重连补帧，任务结束后可在本页直接一键无线拉取 .npz / .csv。" data-en="All 50 Hz synchronized telemetry is persisted locally to onboard NVMe (~1.2 MB/min compressed). Wireless live view uses incremental Delta SSE with automatic reconnect backfill; pull completed .npz/.csv logs anytime below.">所有 50 Hz 时间戳对齐数据均优先写入机载 NVMe 固态盘（压缩后约 1.2 MB/min）。无线实时流采用增量 Delta 推送，断线自动重连补帧，任务结束后可在本页直接一键无线拉取 .npz / .csv。</span>
+            <strong data-zh="端侧断网不丢数：" data-en="Cable-Free Edge Recording:">端侧断网不丢数：</strong>
+            <span data-zh="所有 50 Hz 同步数据均优先落盘至机载 NVMe（~1.2 MB/min 压缩），实时流采用增量 Delta 推送，任务结束后可直接在本页无线下载 .npz / .csv。" data-en="All 50 Hz synchronized telemetry writes locally to onboard NVMe (~1.2 MB/min compressed). Pull completed .npz/.csv logs anytime below.">所有 50 Hz 同步数据均优先落盘至机载 NVMe（~1.2 MB/min 压缩），实时流采用增量 Delta 推送，任务结束后可直接在本页无线下载 .npz / .csv。</span>
           </div>
         </div>
         <div class="card">
           <div class="card-hd">
-            <span class="card-title" data-zh="机载已录制任务列表（点击无线下载）" data-en="Onboard Recorded Flight Logs (Wireless Download)">机载已录制任务列表（点击无线下载）</span>
-            <button id="refreshRunsBtn" class="btn" data-zh="刷新列表" data-en="Refresh">刷新列表</button>
+            <span class="card-title" data-zh="机载已录制任务列表" data-en="Onboard Recorded Flight Logs">机载已录制任务列表</span>
+            <button id="refreshRunsBtn" class="btn" data-zh="刷新" data-en="Refresh">刷新</button>
           </div>
           <div class="tbl-wrap">
             <table>
@@ -786,7 +772,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <th data-zh="同步帧数" data-en="Frames">同步帧数</th>
                   <th data-zh="NPZ 大小" data-en="NPZ Size">NPZ 大小</th>
                   <th data-zh="CSV 大小" data-en="CSV Size">CSV 大小</th>
-                  <th class="l" data-zh="一键无线下载" data-en="Download">一键无线下载</th>
+                  <th class="l" data-zh="下载" data-en="Download">下载</th>
                 </tr>
               </thead>
               <tbody id="runsBody" class="num"></tbody>
@@ -807,8 +793,8 @@ const BODY_COORDS = [
   [6, 164, 160, 'RHP'], [7, 172, 172, 'RHR'], [8, 164, 186, 'RHY'], [9, 166, 228, 'RKN'], [10, 162, 292, 'RA1'], [11, 174, 286, 'RA2'],
 ];
 const QUICK_SLOTS = [
-  [3, '左膝 #54'], [9, '右膝 #64'], [0, '左髋 #51'], [4, '左踝 #55'],
-  [12, '腰偏航 #33'], [15, '左肩 #11'], [18, '左肘 #14']
+  [3, '#54 左膝'], [9, '#64 右膝'], [0, '#51 左髋'], [4, '#55 左踝'],
+  [12, '#33 腰'], [15, '#11 左肩'], [18, '#14 左肘']
 ];
 const VIEW_ORDER = ['overview', 'motors', 'sync', 'power', 'runs'];
 
@@ -820,9 +806,11 @@ let heatMode = 'mos';
 let selectedSlot = 3;
 let latestSnap = null;
 let historyPts = [];
-let hoverFrac = null;
-let showSeries = { pos: true, rpm: true, curr: true };
-let normOsc = false;
+let hoverMainFrac = null;
+let hoverSecFrac = null;
+let showSeries = { pos: true, rpm: true, curr: true, tilt: true, gyro: false, max_curr: false, max_mos: false, leg_age: false };
+let normOsc = true;
+let secMode = 'att';
 let sortKey = 'id';
 let sortAsc = true;
 let hotOnly = false;
@@ -834,9 +822,7 @@ function switchView(view) {
   if (view === 'runs') loadRuns();
   if (latestSnap) renderAll();
 }
-document.querySelectorAll('#navMenu .nav-item').forEach(el => {
-  el.onclick = () => switchView(el.dataset.view);
-});
+document.querySelectorAll('#navMenu .nav-item').forEach(el => { el.onclick = () => switchView(el.dataset.view); });
 
 function togglePause() {
   paused = !paused;
@@ -849,12 +835,8 @@ document.getElementById('pauseBtn').onclick = togglePause;
 function toggleLang() {
   lang = (lang === 'zh') ? 'en' : 'zh';
   document.getElementById('langBtn').textContent = (lang === 'zh') ? 'EN' : '中文';
-  document.querySelectorAll('[data-zh]').forEach(el => {
-    el.textContent = (lang === 'zh') ? el.dataset.zh : el.dataset.en;
-  });
-  if (paused) {
-    document.getElementById('pauseBtn').textContent = (lang === 'zh') ? '继续' : 'Resume';
-  }
+  document.querySelectorAll('[data-zh]').forEach(el => { el.textContent = (lang === 'zh') ? el.dataset.zh : el.dataset.en; });
+  if (paused) document.getElementById('pauseBtn').textContent = (lang === 'zh') ? '继续' : 'Resume';
   if (latestSnap) renderAll();
 }
 document.getElementById('langBtn').onclick = toggleLang;
@@ -864,17 +846,22 @@ document.querySelectorAll('#heatSeg button').forEach(b => {
     document.querySelectorAll('#heatSeg button').forEach(x => x.classList.remove('active'));
     b.classList.add('active');
     heatMode = b.dataset.heat;
-    updateHeatLegend();
+    const mn = document.getElementById('heatMin'), mx = document.getElementById('heatMax');
+    if (heatMode === 'mos') { mn.textContent = '25°C'; mx.textContent = '70°C+'; }
+    else if (heatMode === 'curr') { mn.textContent = '0 A'; mx.textContent = '15 A+'; }
+    else { mn.textContent = '0 RPM'; mx.textContent = '40+'; }
     if (latestSnap) renderHumanoid(latestSnap);
   };
 });
-function updateHeatLegend() {
-  const mn = document.getElementById('heatMin');
-  const mx = document.getElementById('heatMax');
-  if (heatMode === 'mos') { mn.textContent = '25°C'; mx.textContent = '70°C+'; }
-  else if (heatMode === 'curr') { mn.textContent = '0 A'; mx.textContent = '15 A+'; }
-  else { mn.textContent = '0 RPM'; mx.textContent = '40+'; }
-}
+
+document.querySelectorAll('#secModeSeg button').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('#secModeSeg button').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    secMode = b.dataset.mode;
+    renderSecondaryPlot();
+  };
+});
 
 document.querySelectorAll('#grpTabs button').forEach(b => {
   b.onclick = () => {
@@ -893,18 +880,16 @@ document.getElementById('hotOnlyBtn').onclick = (e) => {
 document.querySelectorAll('th.sortable').forEach(th => {
   th.onclick = () => {
     const k = th.dataset.sort;
-    if (sortKey === k) sortAsc = !sortAsc;
-    else { sortKey = k; sortAsc = (k === 'id'); }
+    if (sortKey === k) sortAsc = !sortAsc; else { sortKey = k; sortAsc = (k === 'id'); }
     if (latestSnap) renderMotorTable(latestSnap);
   };
 });
 
-// Series toggles + Normalize toggle
 document.querySelectorAll('#seriesToggles .spill[data-series]').forEach(btn => {
   btn.onclick = () => {
     const k = btn.dataset.series;
     showSeries[k] = !showSeries[k];
-    if (!showSeries.pos && !showSeries.rpm && !showSeries.curr) showSeries[k] = true;
+    if (!Object.values(showSeries).some(Boolean)) showSeries[k] = true;
     btn.classList.toggle('on', showSeries[k]);
     renderOsc();
   };
@@ -915,11 +900,10 @@ document.getElementById('normToggle').onclick = (e) => {
   renderOsc();
 };
 
-// Quick joint selector pills
 const qWrap = document.getElementById('quickJoints');
 QUICK_SLOTS.forEach(([slot, label]) => {
   const btn = document.createElement('button');
-  btn.className = 'qbtn' + (slot === selectedSlot ? ' active' : '');
+  btn.className = 'qbtn num' + (slot === selectedSlot ? ' active' : '');
   btn.textContent = label;
   btn.dataset.slot = slot;
   btn.onclick = () => selectSlot(slot);
@@ -936,49 +920,76 @@ function selectSlot(slot) {
   }
 }
 
-// Keyboard shortcuts
 window.addEventListener('keydown', ev => {
   if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA')) return;
-  if (ev.key >= '1' && ev.key <= '5') { switchView(VIEW_ORDER[Number(ev.key) - 1]); }
+  if (ev.key >= '1' && ev.key <= '5') switchView(VIEW_ORDER[Number(ev.key) - 1]);
   else if (ev.key === ' ') { ev.preventDefault(); togglePause(); }
-  else if (ev.key === 'l' || ev.key === 'L') { toggleLang(); }
-  else if (ev.key === '[') { selectSlot(selectedSlot - 1); }
-  else if (ev.key === ']') { selectSlot(selectedSlot + 1); }
+  else if (ev.key === 'l' || ev.key === 'L') toggleLang();
+  else if (ev.key === 'n' || ev.key === 'N') { normOsc = !normOsc; document.getElementById('normToggle').classList.toggle('on', normOsc); renderOsc(); }
+  else if (ev.key === '[') selectSlot(selectedSlot - 1);
+  else if (ev.key === ']') selectSlot(selectedSlot + 1);
 });
 
-// Interactive hover crosshair on motor oscilloscope
 const cvMotorEl = document.getElementById('cvMotor');
 cvMotorEl.addEventListener('mousemove', ev => {
   const rect = cvMotorEl.getBoundingClientRect();
-  hoverFrac = Math.max(0, Math.min(1, (ev.clientX - rect.left - 44) / Math.max(1, rect.width - 54)));
+  hoverMainFrac = Math.max(0, Math.min(1, (ev.clientX - rect.left - 52) / Math.max(1, rect.width - 66)));
   renderOsc();
 });
-cvMotorEl.addEventListener('mouseleave', () => { hoverFrac = null; renderOsc(); });
+cvMotorEl.addEventListener('mouseleave', () => { hoverMainFrac = null; renderOsc(); });
+
+const cvImuEl = document.getElementById('cvImu');
+cvImuEl.addEventListener('mousemove', ev => {
+  const rect = cvImuEl.getBoundingClientRect();
+  hoverSecFrac = Math.max(0, Math.min(1, (ev.clientX - rect.left - 52) / Math.max(1, rect.width - 66)));
+  renderSecondaryPlot();
+});
+cvImuEl.addEventListener('mouseleave', () => { hoverSecFrac = null; renderSecondaryPlot(); });
 
 function fmt(v, d=2) { return (v === null || v === undefined || Number.isNaN(v)) ? '--' : Number(v).toFixed(d); }
 
+function getStartEpochMs() {
+  if (!latestSnap || !latestSnap.start_iso) return null;
+  const ms = Date.parse(latestSnap.start_iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function fmtTimestamp(tRel, withTenths=false) {
+  if (tRel === null || tRel === undefined || !Number.isFinite(tRel)) return '--:--';
+  const base = getStartEpochMs();
+  if (base !== null) {
+    const d = new Date(base + tRel * 1000);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    if (withTenths) return `${hh}:${mm}:${ss}.${Math.floor(d.getMilliseconds() / 100)}`;
+    return `${hh}:${mm}:${ss}`;
+  }
+  return `${tRel.toFixed(withTenths ? 2 : 1)}s`;
+}
+
 function heatColor(m) {
-  if (!m) return '#334155';
-  if (m.error) return '#f43f5e';
+  if (!m) return '#2d333f';
+  if (m.error) return '#ef4444';
   if (heatMode === 'mos') {
     const t = m.mos_temp_c ?? m.temp_c ?? 25;
-    if (t >= 70) return '#f43f5e';
-    if (t >= 52) return '#f59e0b';
+    if (t >= 70) return '#ef4444';
+    if (t >= 52) return '#fbbf24';
     if (t >= 38) return '#38bdf8';
-    return '#22c55e';
+    return '#34d399';
   }
   if (heatMode === 'curr') {
     const c = Math.abs(m.current_a || 0);
-    if (c >= 15) return '#f43f5e';
-    if (c >= 6) return '#f59e0b';
+    if (c >= 15) return '#ef4444';
+    if (c >= 6) return '#fbbf24';
     if (c >= 1.5) return '#a78bfa';
     return '#38bdf8';
   }
   const r = Math.abs(m.rpm || 0);
-  if (r >= 40) return '#f43f5e';
-  if (r >= 15) return '#f59e0b';
+  if (r >= 40) return '#ef4444';
+  if (r >= 15) return '#fbbf24';
   if (r >= 2) return '#38bdf8';
-  return '#22c55e';
+  return '#34d399';
 }
 
 function renderHumanoid(snap) {
@@ -990,9 +1001,9 @@ function renderHumanoid(snap) {
     const col = heatColor(m);
     const sel = (slot === selectedSlot);
     if (sel) {
-      html += `<circle cx="${x}" cy="${y}" r="12" fill="rgba(56,189,248,0.16)" stroke="rgba(56,189,248,0.55)" stroke-width="1.2"/>`;
+      html += `<circle cx="${x}" cy="${y}" r="10.5" fill="none" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="2 2"/>`;
     }
-    html += `<circle class="joint-node ${sel ? 'selected' : ''}" data-slot="${slot}" cx="${x}" cy="${y}" r="${sel ? 7.2 : 5.4}" fill="${col}" stroke="rgba(5,8,15,0.9)" stroke-width="1.5"/>`;
+    html += `<circle class="joint-node ${sel ? 'selected' : ''}" data-slot="${slot}" cx="${x}" cy="${y}" r="${sel ? 6.2 : 4.6}" fill="${col}" stroke="#090b0f" stroke-width="1.3"/>`;
   }
   g.innerHTML = html;
   g.querySelectorAll('.joint-node').forEach(node => {
@@ -1002,15 +1013,14 @@ function renderHumanoid(snap) {
       const m = motors[slot];
       if (m) {
         document.getElementById('bodyTip').textContent =
-          `#${m.id} ${m.name} · ${fmt(m.pos_deg,1)}° · ${fmt(m.rpm,2)} RPM · ${fmt(m.current_a,2)} A · MOS ${fmt(m.mos_temp_c,1)}°C`;
+          `#${m.id} ${m.name} · ${fmt(m.pos_deg,1)}° · ${fmt(m.rpm,1)}rpm · ${fmt(m.current_a,2)}A · ${fmt(m.mos_temp_c,0)}°C`;
       }
     };
   });
   const selM = motors[selectedSlot];
   if (selM) {
-    const prefix = (lang === 'zh') ? '选中' : 'Selected';
     document.getElementById('bodyTip').textContent =
-      `${prefix}: #${selM.id} ${selM.name} · ${fmt(selM.pos_deg,1)}° · ${fmt(selM.rpm,2)} RPM · MOS ${fmt(selM.mos_temp_c,1)}°C`;
+      `#${selM.id} ${selM.name} · ${fmt(selM.pos_deg,1)}° · ${fmt(selM.rpm,1)}rpm · MOS ${fmt(selM.mos_temp_c,1)}°C`;
   }
 }
 
@@ -1018,18 +1028,14 @@ function setupCanvas(cv) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
   const w = Math.max(64, Math.round(cv.clientWidth || 120));
   const h = Math.max(28, Number(cv.dataset.h) || Math.round(cv.clientHeight || 168));
-  const bw = Math.round(w * dpr);
-  const bh = Math.round(h * dpr);
-  if (cv.width !== bw || cv.height !== bh) {
-    cv.width = bw;
-    cv.height = bh;
-  }
+  const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+  if (cv.width !== bw || cv.height !== bh) { cv.width = bw; cv.height = bh; }
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return { ctx, w, h };
 }
 
-function drawSparkline(canvasId, vals, color, fill) {
+function drawSparkline(canvasId, vals, color) {
   const cv = document.getElementById(canvasId);
   if (!cv) return;
   const { ctx, w, h } = setupCanvas(cv);
@@ -1038,154 +1044,138 @@ function drawSparkline(canvasId, vals, color, fill) {
   if (clean.length < 2) return;
   let vmin = Math.min(...clean), vmax = Math.max(...clean);
   if (Math.abs(vmax - vmin) < 0.01) { vmin -= 0.5; vmax += 0.5; }
-  const pad = (vmax - vmin) * 0.18;
+  const pad = (vmax - vmin) * 0.16;
   vmin -= pad; vmax += pad;
   const n = clean.length;
   ctx.beginPath();
   let lastX = 0, lastY = h / 2;
   clean.forEach((v, i) => {
-    const x = 2 + (w - 6) * (i / Math.max(n - 1, 1));
+    const x = 1 + (w - 4) * (i / Math.max(n - 1, 1));
     const y = 3 + (h - 6) * (1 - (v - vmin) / (vmax - vmin));
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     lastX = x; lastY = y;
   });
-  ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.stroke();
-  ctx.lineTo(lastX, h); ctx.lineTo(2, h); ctx.closePath();
-  const gr = ctx.createLinearGradient(0, 0, 0, h);
-  gr.addColorStop(0, fill); gr.addColorStop(1, 'rgba(5,8,15,0)');
-  ctx.fillStyle = gr; ctx.fill();
-  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lastX, lastY, 2.3, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = color; ctx.lineWidth = 1.35; ctx.stroke();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lastX, lastY, 2, 0, Math.PI * 2); ctx.fill();
 }
 
 function drawHorizon(im) {
   const cv = document.getElementById('cvHorizon');
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#070b13'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
 
   const roll = im ? (im.euler_deg[0] * Math.PI / 180) : 0;
   const pitch = im ? im.euler_deg[1] : 0;
   const yaw = im ? im.euler_deg[2] : 0;
 
-  // Top compass heading ribbon
-  const compH = 22;
-  ctx.fillStyle = 'rgba(15, 22, 36, 0.9)';
-  ctx.fillRect(0, 0, w, compH);
-  ctx.strokeStyle = 'rgba(148,163,184,0.14)'; ctx.lineWidth = 1;
+  // Minimalist top heading scale
+  const compH = 20;
+  ctx.strokeStyle = '#1d2129'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(0, compH); ctx.lineTo(w, compH); ctx.stroke();
-  const pxPerDeg = 1.6;
-  ctx.font = '9.5px ui-monospace, monospace';
-  ctx.textAlign = 'center';
+  const pxPerDeg = 1.5;
+  ctx.font = '9px ui-monospace, monospace'; ctx.textAlign = 'center';
   for (let d = -180; d <= 180; d += 15) {
-    let diff = ((d - yaw + 540) % 360) - 180;
+    const diff = ((d - yaw + 540) % 360) - 180;
     const tx = w / 2 + diff * pxPerDeg;
     if (tx < 8 || tx > w - 8) continue;
     const major = (d % 45 === 0);
-    ctx.strokeStyle = major ? 'rgba(226,232,240,0.55)' : 'rgba(148,163,184,0.28)';
-    ctx.beginPath(); ctx.moveTo(tx, compH); ctx.lineTo(tx, compH - (major ? 6 : 3)); ctx.stroke();
+    ctx.strokeStyle = major ? '#596270' : '#262b35';
+    ctx.beginPath(); ctx.moveTo(tx, compH); ctx.lineTo(tx, compH - (major ? 5 : 2.5)); ctx.stroke();
     if (major) {
       const lbl = d === 0 ? 'N' : (d === 90 ? 'E' : (d === -90 ? 'W' : ((d === 180 || d === -180) ? 'S' : String(d))));
-      ctx.fillStyle = (lbl === 'N') ? '#38bdf8' : '#9fb1cb';
-      ctx.fillText(lbl, tx, 12);
+      ctx.fillStyle = (lbl === 'N') ? '#e2e8f0' : '#596270';
+      ctx.fillText(lbl, tx, 11);
     }
   }
-  ctx.fillStyle = '#f59e0b';
-  ctx.beginPath(); ctx.moveTo(w/2, compH); ctx.lineTo(w/2 - 4, compH - 5); ctx.lineTo(w/2 + 4, compH - 5); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#e2e8f0';
+  ctx.beginPath(); ctx.moveTo(w/2, compH); ctx.lineTo(w/2 - 3, compH - 4); ctx.lineTo(w/2 + 3, compH - 4); ctx.closePath(); ctx.fill();
   ctx.textAlign = 'left';
 
-  // Artificial horizon dial
-  const cx = w / 2, cy = compH + (h - compH) / 2 + 2;
-  const rad = Math.min(w * 0.42, (h - compH) * 0.43);
+  // Flat minimalist attitude ring
+  const cx = w / 2, cy = compH + (h - compH) / 2 + 1;
+  const rad = Math.min(w * 0.40, (h - compH) * 0.42);
 
   ctx.save();
   ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.clip();
   ctx.translate(cx, cy);
   ctx.rotate(-roll);
-  const pOff = Math.max(-rad, Math.min(rad, pitch * 2.2));
-  const sky = ctx.createLinearGradient(0, -rad, 0, pOff);
-  sky.addColorStop(0, '#0a2540'); sky.addColorStop(1, '#134e6f');
-  ctx.fillStyle = sky; ctx.fillRect(-rad * 1.6, -rad * 1.6, rad * 3.2, rad * 1.6 + pOff);
-  const gnd = ctx.createLinearGradient(0, pOff, 0, rad);
-  gnd.addColorStop(0, '#442617'); gnd.addColorStop(1, '#1a100c');
-  ctx.fillStyle = gnd; ctx.fillRect(-rad * 1.6, pOff, rad * 3.2, rad * 1.6);
+  const pOff = Math.max(-rad, Math.min(rad, pitch * 2.0));
+  ctx.fillStyle = '#0e131b'; ctx.fillRect(-rad * 1.5, -rad * 1.5, rad * 3, rad * 1.5 + pOff);
+  ctx.fillStyle = '#141210'; ctx.fillRect(-rad * 1.5, pOff, rad * 3, rad * 1.5);
 
-  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.8;
+  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 1.2;
   ctx.beginPath(); ctx.moveTo(-rad * 1.4, pOff); ctx.lineTo(rad * 1.4, pOff); ctx.stroke();
-  ctx.strokeStyle = 'rgba(226,232,240,0.52)'; ctx.lineWidth = 1;
-  ctx.fillStyle = 'rgba(226,232,240,0.65)'; ctx.font = '8.5px ui-monospace, monospace';
+  ctx.strokeStyle = 'rgba(144,153,166,0.4)'; ctx.lineWidth = 1;
+  ctx.fillStyle = '#6b7280'; ctx.font = '8px ui-monospace, monospace';
   for (const deg of [-20, -10, 10, 20]) {
-    const y = pOff - deg * 2.2;
-    const lw = (Math.abs(deg) === 10) ? 14 : 22;
+    const y = pOff - deg * 2.0;
+    const lw = (Math.abs(deg) === 10) ? 12 : 18;
     ctx.beginPath(); ctx.moveTo(-lw, y); ctx.lineTo(lw, y); ctx.stroke();
-    ctx.fillText(String(Math.abs(deg)), lw + 3, y + 3);
+    ctx.fillText(String(Math.abs(deg)), lw + 3, y + 2.5);
   }
   ctx.restore();
 
-  // Bank angle ticks around upper bezel
-  ctx.save();
-  ctx.translate(cx, cy);
-  for (const ang of [-45, -30, -15, 0, 15, 30, 45]) {
-    const r = (ang - 90) * Math.PI / 180;
-    const r0 = rad + 1, r1 = rad + (ang === 0 ? 6 : 4);
-    ctx.strokeStyle = ang === 0 ? '#38bdf8' : 'rgba(148,163,184,0.45)';
-    ctx.lineWidth = ang === 0 ? 1.8 : 1;
-    ctx.beginPath(); ctx.moveTo(Math.cos(r)*r0, Math.sin(r)*r0); ctx.lineTo(Math.cos(r)*r1, Math.sin(r)*r1); ctx.stroke();
-  }
-  ctx.restore();
-
-  // Outer bezel + center reticle
-  ctx.strokeStyle = 'rgba(148,163,184,0.34)'; ctx.lineWidth = 1.8;
+  ctx.strokeStyle = '#2d333f'; ctx.lineWidth = 1.2;
   ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
-  ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2.2;
+  ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 1.6;
   ctx.beginPath();
-  ctx.moveTo(cx - 24, cy); ctx.lineTo(cx - 8, cy);
-  ctx.moveTo(cx + 8, cy); ctx.lineTo(cx + 24, cy);
-  ctx.moveTo(cx, cy - 5); ctx.lineTo(cx, cy + 5);
+  ctx.moveTo(cx - 20, cy); ctx.lineTo(cx - 7, cy);
+  ctx.moveTo(cx + 7, cy); ctx.lineTo(cx + 20, cy);
+  ctx.moveTo(cx, cy - 4); ctx.lineTo(cx, cy + 4);
   ctx.stroke();
 
-  ctx.fillStyle = '#9fb1cb'; ctx.font = '10px ui-monospace, monospace';
-  ctx.fillText(`YAW ${fmt(yaw,1)}°`, 8, h - 7);
+  ctx.fillStyle = '#6b7280'; ctx.font = '9.5px ui-monospace, monospace';
+  ctx.fillText(`YAW ${fmt(yaw,1)}°`, 7, h - 6);
   ctx.textAlign = 'right';
-  ctx.fillText(`TILT ${fmt(im ? im.tilt_deg : 0, 2)}°`, w - 8, h - 7);
+  ctx.fillText(`TILT ${fmt(im ? im.tilt_deg : 0, 2)}°`, w - 7, h - 6);
   ctx.textAlign = 'left';
 }
 
 function drawAnkleWidget(cvId, pitchDeg, rollDeg) {
   const cv = document.getElementById(cvId);
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#070b13'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
   const p = (pitchDeg || 0) * Math.PI / 180;
   const r = (rollDeg || 0) * Math.PI / 180;
-  // Ground reference
-  ctx.strokeStyle = 'rgba(148,163,184,0.22)'; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(10, h - 12); ctx.lineTo(w - 10, h - 12); ctx.stroke();
-  // Roll level bar at top
-  ctx.strokeStyle = 'rgba(148,163,184,0.2)'; ctx.lineWidth = 2; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(w/2 - 26, 10); ctx.lineTo(w/2 + 26, 10); ctx.stroke();
-  const rx = w / 2 + Math.max(-24, Math.min(24, r * 45));
-  ctx.fillStyle = '#22c55e'; ctx.beginPath(); ctx.arc(rx, 10, 3.6, 0, Math.PI * 2); ctx.fill();
-  // Shank + ankle pivot + pitched foot
+  ctx.strokeStyle = '#1d2129'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(8, h - 10); ctx.lineTo(w - 8, h - 10); ctx.stroke();
+  ctx.strokeStyle = '#262b35'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(w/2 - 22, 9); ctx.lineTo(w/2 + 22, 9); ctx.stroke();
+  const rx = w / 2 + Math.max(-20, Math.min(20, r * 40));
+  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(rx, 9, 2.8, 0, Math.PI * 2); ctx.fill();
   ctx.save();
-  ctx.translate(w / 2, h - 20);
-  ctx.strokeStyle = '#64748b'; ctx.lineWidth = 3.2;
-  ctx.beginPath(); ctx.moveTo(0, -30); ctx.lineTo(0, 0); ctx.stroke();
+  ctx.translate(w / 2, h - 18);
+  ctx.strokeStyle = '#596270'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(0, 0); ctx.stroke();
   ctx.rotate(p);
-  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 4.2; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(-17, 0); ctx.lineTo(24, 0); ctx.stroke();
-  ctx.fillStyle = '#e0f2fe'; ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(20, 0); ctx.stroke();
+  ctx.fillStyle = '#38bdf8'; ctx.beginPath(); ctx.arc(0, 0, 2.4, 0, Math.PI * 2); ctx.fill();
   ctx.restore();
 }
 
-function drawOscilloscope(canvasId, seriesList, times, showCrosshair, normalize) {
+/**
+ * Swiss-minimalist Cartesian Time-Series Chart:
+ *   - Explicit Left Y-Axis with numeric tick marks + unit
+ *   - Explicit Bottom X-Axis with real timestamps + tick marks
+ *   - Crisp multi-signal overlaid traces + hover crosshair & exact readout
+ */
+function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
+  const { hoverFrac, normalize, unit, hoverTargetId } = opts;
   const cv = document.getElementById(canvasId);
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#070b13'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
 
-  const left = 46, right = w - 12, top = 14, bot = h - 26;
+  const left = 52, right = w - 14, top = 22, bot = h - 30;
+  const plotW = Math.max(40, right - left);
+  const plotH = Math.max(30, bot - top);
+
   const plotSeries = seriesList.map(s => {
     const clean = s.vals.filter(v => v !== null && v !== undefined && Number.isFinite(v));
     let smin = clean.length ? Math.min(...clean) : -1;
     let smax = clean.length ? Math.max(...clean) : 1;
     if (Math.abs(smax - smin) < 0.02) { smin -= 0.5; smax += 0.5; }
+    else { const p = (smax - smin) * 0.1; smin -= p; smax += p; }
     return { ...s, smin, smax };
   });
 
@@ -1198,87 +1188,149 @@ function drawOscilloscope(canvasId, seriesList, times, showCrosshair, normalize)
       if (s.smax > vmax) vmax = s.smax;
     }
     if (!Number.isFinite(vmin)) { vmin = -1; vmax = 1; }
-    const pad = (vmax - vmin) * 0.14;
-    vmin -= pad; vmax += pad;
   }
 
-  // Grid & Y labels
-  ctx.strokeStyle = 'rgba(148,163,184,0.09)'; ctx.lineWidth = 1;
-  ctx.font = '10px ui-monospace, monospace'; ctx.fillStyle = '#64748b';
-  for (let i = 0; i <= 4; i++) {
-    const y = top + (bot - top) * (i / 4);
+  // Subtle hairline horizontal grid + explicit Y-axis numeric ticks
+  ctx.font = '9.5px ui-monospace, monospace';
+  ctx.textAlign = 'right';
+  const yTicks = 4;
+  for (let i = 0; i <= yTicks; i++) {
+    const y = top + plotH * (i / yTicks);
+    ctx.strokeStyle = (i === yTicks) ? '#2e3542' : 'rgba(255,255,255,0.045)';
+    ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
-    const val = vmax - (vmax - vmin) * (i / 4);
-    ctx.fillText(normalize ? `${Math.round(val * 100)}%` : val.toFixed(1), 4, y + 3);
+    // Left axis tick notch
+    ctx.strokeStyle = '#3b4252';
+    ctx.beginPath(); ctx.moveTo(left - 4, y); ctx.lineTo(left, y); ctx.stroke();
+
+    const val = vmax - (vmax - vmin) * (i / yTicks);
+    ctx.fillStyle = '#6b7280';
+    const lbl = normalize ? `${Math.round(val * 100)}%` : (Math.abs(val) >= 100 ? val.toFixed(0) : (Math.abs(val) >= 10 ? val.toFixed(1) : val.toFixed(2)));
+    ctx.fillText(lbl, left - 7, y + 3);
   }
-  // Zero baseline when visible
+  ctx.textAlign = 'left';
+
+  // Y-axis unit caption at top-left
+  ctx.fillStyle = '#596270';
+  ctx.font = '9px ui-monospace, monospace';
+  ctx.fillText(normalize ? 'Y: %NORM' : `Y: ${unit || 'VAL'}`, 6, 12);
+
+  // Subtle vertical grid + explicit Bottom X-axis timestamps
+  const nTimes = times.length;
+  const xTicks = Math.min(5, Math.max(2, Math.floor(plotW / 110)));
+  for (let i = 0; i <= xTicks; i++) {
+    const frac = i / xTicks;
+    const x = left + plotW * frac;
+    if (i > 0 && i < xTicks) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.035)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bot); ctx.stroke();
+    }
+    ctx.strokeStyle = '#3b4252'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, bot); ctx.lineTo(x, bot + 4); ctx.stroke();
+
+    let tLbl = '--';
+    if (nTimes > 0) {
+      const idx = Math.round(frac * (nTimes - 1));
+      tLbl = fmtTimestamp(times[idx], false);
+    }
+    ctx.fillStyle = '#6b7280';
+    ctx.font = '9.5px ui-monospace, monospace';
+    ctx.textAlign = (i === 0) ? 'left' : (i === xTicks ? 'right' : 'center');
+    ctx.fillText(tLbl, x, bot + 15);
+  }
+  ctx.textAlign = 'left';
+
+  // Cartesian L-axis spines (Left Y + Bottom X)
+  ctx.strokeStyle = '#343b48'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(left, top); ctx.lineTo(left, bot); ctx.lineTo(right, bot);
+  ctx.stroke();
+
+  // Zero dashed reference line when raw & crossing zero
   if (!normalize && vmin < 0 && vmax > 0) {
-    const zy = top + (bot - top) * (1 - (0 - vmin) / (vmax - vmin));
-    ctx.strokeStyle = 'rgba(148,163,184,0.22)'; ctx.setLineDash([4, 4]);
+    const zy = top + plotH * (1 - (0 - vmin) / (vmax - vmin));
+    ctx.strokeStyle = 'rgba(144,153,166,0.22)'; ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(left, zy); ctx.lineTo(right, zy); ctx.stroke();
     ctx.setLineDash([]);
   }
 
+  // Inline minimalist live legend along top bar (never overlaps X-axis timestamps!)
+  let lx = left + 4;
+  ctx.font = '10px ui-monospace, monospace';
+  for (const s of plotSeries) {
+    const last = s.vals.length ? s.vals[s.vals.length - 1] : null;
+    const txt = `${s.name} ${fmt(last, 2)}${s.unit || ''}`;
+    if (lx + txt.length * 6.2 + 16 > right) break;
+    ctx.fillStyle = s.color;
+    ctx.fillRect(lx, 7, 7, 2);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText(txt, lx + 10, 12);
+    lx += txt.length * 6.2 + 20;
+  }
+
+  // Draw crisp anti-aliased signal curves (no heavy area fills)
   for (const s of plotSeries) {
     const n = s.vals.length;
     if (n < 2) continue;
     const lo = normalize ? s.smin : vmin;
     const hi = normalize ? s.smax : vmax;
+    const span = Math.max(1e-6, hi - lo);
     ctx.beginPath();
-    let started = false, anyPt = false, firstX = left, lastX = left, lastY = bot;
+    let started = false, anyPt = false, lastX = left, lastY = bot;
     for (let i = 0; i < n; i++) {
       const v = s.vals[i];
       if (v === null || v === undefined || !Number.isFinite(v)) { started = false; continue; }
-      const x = left + (right - left) * (i / Math.max(n - 1, 1));
-      const y = top + (bot - top) * (1 - (v - lo) / Math.max(1e-6, hi - lo));
-      if (!started) { ctx.moveTo(x, y); firstX = x; started = true; } else { ctx.lineTo(x, y); }
+      const x = left + plotW * (i / Math.max(n - 1, 1));
+      const y = top + plotH * (1 - (v - lo) / span);
+      if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
       lastX = x; lastY = y; anyPt = true;
     }
     if (!anyPt) continue;
-    ctx.strokeStyle = s.color; ctx.lineWidth = 1.9; ctx.stroke();
-
-    if (s.fill) {
-      ctx.lineTo(lastX, bot); ctx.lineTo(firstX, bot); ctx.closePath();
-      const gr = ctx.createLinearGradient(0, top, 0, bot);
-      gr.addColorStop(0, s.fill); gr.addColorStop(1, 'rgba(7,11,19,0)');
-      ctx.fillStyle = gr; ctx.fill();
-    }
-    // Glowing live endpoint dot
+    ctx.strokeStyle = s.color; ctx.lineWidth = 1.55; ctx.stroke();
     ctx.fillStyle = s.color;
-    ctx.beginPath(); ctx.arc(lastX, lastY, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(lastX, lastY, 2.3, 0, Math.PI * 2); ctx.fill();
   }
 
-  // Hover crosshair
-  if (showCrosshair && hoverFrac !== null && times.length > 1) {
-    const idx = Math.round(hoverFrac * (times.length - 1));
-    const hx = left + (right - left) * (idx / Math.max(times.length - 1, 1));
-    ctx.strokeStyle = 'rgba(226,232,240,0.45)'; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+  // Hover vertical crosshair + exact point highlight + lossless timestamp readout
+  if (hoverFrac !== null && nTimes > 1) {
+    const idx = Math.round(hoverFrac * (nTimes - 1));
+    const hx = left + plotW * (idx / Math.max(nTimes - 1, 1));
+    ctx.strokeStyle = 'rgba(243,245,248,0.4)'; ctx.setLineDash([2, 3]); ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(hx, top); ctx.lineTo(hx, bot); ctx.stroke();
     ctx.setLineDash([]);
-    const parts = plotSeries.map(s => `${s.name}=${fmt(s.vals[idx], 3)}`);
-    document.getElementById('oscHover').textContent = `t=${fmt(times[idx], 3)}s · ` + parts.join(' · ');
-  }
 
-  // Bottom legend
-  let lx = left;
-  ctx.font = '11px ui-monospace, monospace';
-  for (const s of plotSeries) {
-    const last = s.vals.length ? s.vals[s.vals.length - 1] : null;
-    ctx.fillStyle = s.color;
-    const txt = `● ${s.name}: ${fmt(last, 2)}`;
-    ctx.fillText(txt, lx, h - 7);
-    lx += txt.length * 6.9 + 14;
+    for (const s of plotSeries) {
+      const v = s.vals[idx];
+      if (v === null || v === undefined || !Number.isFinite(v)) continue;
+      const lo = normalize ? s.smin : vmin;
+      const hi = normalize ? s.smax : vmax;
+      const hy = top + plotH * (1 - (v - lo) / Math.max(1e-6, hi - lo));
+      ctx.fillStyle = s.color;
+      ctx.beginPath(); ctx.arc(hx, hy, 3.2, 0, Math.PI * 2); ctx.fill();
+    }
+    const parts = plotSeries.map(s => `${s.name}=${fmt(s.vals[idx], 2)}${s.unit || ''}`);
+    const tStr = `${fmtTimestamp(times[idx], true)} (t=${fmt(times[idx], 2)}s)`;
+    const el = document.getElementById(hoverTargetId);
+    if (el) el.textContent = `${tStr} · ` + parts.join(' · ');
+  } else if (hoverTargetId === 'oscHover') {
+    const el = document.getElementById('oscHover');
+    if (el) {
+      const span = nTimes > 1 ? Math.max(0, (times[nTimes - 1] || 0) - (times[0] || 0)) : 0;
+      el.textContent = lang === 'zh'
+        ? `X轴: 时间戳 (窗口 ${span.toFixed(1)}s) · Y轴: ${normalize ? '多通道归一化 0–100%' : '物理数值'} · 悬停查看精确采样`
+        : `X: Timestamp (${span.toFixed(1)}s window) · Y: ${normalize ? 'Normalized 0–100%' : 'Physical'} · Hover for exact values`;
+    }
   }
 }
 
 function drawOdom(pts) {
   const cv = document.getElementById('cvOdom');
   const { ctx, w, h } = setupCanvas(cv);
-  ctx.fillStyle = '#070b13'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
   const xy = pts.map(p => p.odom).filter(o => o && Number.isFinite(o[0]) && Number.isFinite(o[1]));
   if (!xy.length) {
-    ctx.fillStyle = '#64748b'; ctx.font = '12px sans-serif';
-    ctx.fillText(lang === 'zh' ? '等待 SLAM 定位数据 (/hric/loc/pose)...' : 'Waiting for SLAM (/hric/loc/pose)...', 16, h / 2);
+    ctx.fillStyle = '#596270'; ctx.font = '11px ui-monospace, monospace';
+    ctx.fillText(lang === 'zh' ? '等待 SLAM (/hric/loc/pose)...' : 'Waiting for SLAM (/hric/loc/pose)...', 14, h / 2);
     return;
   }
   let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
@@ -1288,60 +1340,121 @@ function drawOdom(pts) {
   }
   const cx = (xmin + xmax) / 2, cy = (ymin + ymax) / 2;
   const span = Math.max(0.4, xmax - xmin, ymax - ymin) * 1.4;
-  const scale = Math.min(w - 40, h - 38) / span;
+  const left = 44, right = w - 12, top = 12, bot = h - 24;
+  const scale = Math.min(right - left, bot - top) / span;
+  const ox = (left + right) / 2, oy = (top + bot) / 2;
 
-  // Radar rings + crosshair
-  ctx.strokeStyle = 'rgba(148,163,184,0.09)'; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(w / 2, 10); ctx.lineTo(w / 2, h - 22); ctx.moveTo(12, h / 2 - 4); ctx.lineTo(w - 12, h / 2 - 4); ctx.stroke();
-  for (const frac of [0.22, 0.42]) {
-    ctx.beginPath(); ctx.arc(w / 2, h / 2 - 4, Math.min(w, h) * frac, 0, Math.PI * 2); ctx.stroke();
-  }
+  // Minimalist Cartesian grid + axes
+  ctx.strokeStyle = 'rgba(255,255,255,0.045)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(ox, top); ctx.lineTo(ox, bot); ctx.moveTo(left, oy); ctx.lineTo(right, oy); ctx.stroke();
+  ctx.strokeStyle = '#343b48';
+  ctx.beginPath(); ctx.moveTo(left, top); ctx.lineTo(left, bot); ctx.lineTo(right, bot); ctx.stroke();
 
-  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.1;
+  ctx.fillStyle = '#596270'; ctx.font = '9px ui-monospace, monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText(`${(cy + span/2).toFixed(2)}m`, left - 4, top + 7);
+  ctx.fillText(`${(cy - span/2).toFixed(2)}m`, left - 4, bot);
+  ctx.textAlign = 'left';
+
+  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 1.6;
   ctx.beginPath();
   xy.forEach((o, i) => {
-    const px = w / 2 + (o[0] - cx) * scale;
-    const py = (h / 2 - 4) - (o[1] - cy) * scale;
+    const px = ox + (o[0] - cx) * scale;
+    const py = oy - (o[1] - cy) * scale;
     if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
   });
   ctx.stroke();
 
   const last = xy[xy.length - 1];
-  const lx = w / 2 + (last[0] - cx) * scale, ly = (h / 2 - 4) - (last[1] - cy) * scale;
-  ctx.fillStyle = 'rgba(34,197,94,0.22)'; ctx.beginPath(); ctx.arc(lx, ly, 11, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#22c55e'; ctx.beginPath(); ctx.arc(lx, ly, 4.5, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#9fb1cb'; ctx.font = '11px ui-monospace, monospace';
-  ctx.fillText(`X:${fmt(last[0],3)}m  Y:${fmt(last[1],3)}m  Z:${fmt(last[2],3)}m  (span ${span.toFixed(2)}m)`, 10, h - 7);
+  const lx = ox + (last[0] - cx) * scale, ly = oy - (last[1] - cy) * scale;
+  ctx.fillStyle = '#34d399'; ctx.beginPath(); ctx.arc(lx, ly, 3.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#9099a6'; ctx.font = '9.5px ui-monospace, monospace';
+  ctx.fillText(`X:${fmt(last[0],3)}m  Y:${fmt(last[1],3)}m  Z:${fmt(last[2],3)}m  (±${(span/2).toFixed(2)}m)`, left, h - 7);
 }
 
 function drawStick(cvId, x, y) {
   const cv = document.getElementById(cvId);
   const { ctx, w, h } = setupCanvas(cv);
   const r = Math.min(w, h) * 0.4;
-  ctx.fillStyle = '#070b13'; ctx.fillRect(0, 0, w, h);
-  ctx.strokeStyle = 'rgba(148,163,184,0.22)'; ctx.lineWidth = 1.4;
+  ctx.fillStyle = '#090b0f'; ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = '#262b35'; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.arc(w/2, h/2, r, 0, Math.PI*2); ctx.stroke();
   ctx.beginPath(); ctx.moveTo(w/2-r, h/2); ctx.lineTo(w/2+r, h/2); ctx.moveTo(w/2, h/2-r); ctx.lineTo(w/2, h/2+r); ctx.stroke();
   const sx = Math.max(-1, Math.min(1, x || 0)), sy = Math.max(-1, Math.min(1, y || 0));
   const px = w/2 + sx*r*0.85, py = h/2 - sy*r*0.85;
-  ctx.fillStyle = 'rgba(56,189,248,0.25)'; ctx.beginPath(); ctx.arc(px, py, 11, 0, Math.PI*2); ctx.fill();
-  ctx.fillStyle = '#38bdf8'; ctx.beginPath(); ctx.arc(px, py, 5.2, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#e2e8f0'; ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI*2); ctx.fill();
 }
 
 function renderOsc() {
   const motors = (latestSnap && latestSnap.motors) || [];
   const m = motors[selectedSlot];
   if (m) {
-    const titlePrefix = (lang === 'zh') ? '单关节实时示波器' : 'Joint Oscilloscope';
-    document.getElementById('oscTitle').textContent = `${titlePrefix} · #${m.id} ${m.name}`;
-    document.getElementById('oscReadout').textContent = `Pos ${fmt(m.pos_rad,3)} rad (${fmt(m.pos_deg,1)}°) · ${fmt(m.rpm,2)} RPM · ${fmt(m.current_a,2)} A`;
+    document.getElementById('oscTitle').textContent = `TIME-SERIES · #${m.id} ${m.name}`;
+    document.getElementById('oscReadout').textContent = `${fmt(m.pos_rad,3)} rad (${fmt(m.pos_deg,1)}°) · ${fmt(m.rpm,2)} rpm · ${fmt(m.current_a,2)} A · MOS ${fmt(m.mos_temp_c,1)}°C`;
   }
   const times = historyPts.map(p => p.t);
   const activeSeries = [];
-  if (showSeries.pos) activeSeries.push({ name: 'Pos(rad)', color: '#38bdf8', fill: 'rgba(56,189,248,0.16)', vals: historyPts.map(p => p.pos ? p.pos[selectedSlot] : null) });
-  if (showSeries.rpm) activeSeries.push({ name: 'RPM', color: '#a78bfa', fill: null, vals: historyPts.map(p => p.rpm ? p.rpm[selectedSlot] : null) });
-  if (showSeries.curr) activeSeries.push({ name: 'Curr(A)', color: '#f472b6', fill: null, vals: historyPts.map(p => p.curr ? p.curr[selectedSlot] : null) });
-  drawOscilloscope('cvMotor', activeSeries, times, true, normOsc);
+  if (showSeries.pos) activeSeries.push({ name: 'Pos', unit: 'r', color: '#e2e8f0', vals: historyPts.map(p => p.pos ? p.pos[selectedSlot] : null) });
+  if (showSeries.rpm) activeSeries.push({ name: 'RPM', unit: '', color: '#38bdf8', vals: historyPts.map(p => p.rpm ? p.rpm[selectedSlot] : null) });
+  if (showSeries.curr) activeSeries.push({ name: 'Curr', unit: 'A', color: '#fb7185', vals: historyPts.map(p => p.curr ? p.curr[selectedSlot] : null) });
+  if (showSeries.tilt) activeSeries.push({ name: 'Tilt', unit: '°', color: '#34d399', vals: historyPts.map(p => p.tilt) });
+  if (showSeries.gyro) activeSeries.push({ name: '|ω|', unit: 'r/s', color: '#a78bfa', vals: historyPts.map(p => (p.wx != null ? Math.hypot(p.wx, p.wy || 0, p.wz || 0) : null)) });
+  if (showSeries.max_curr) activeSeries.push({ name: 'PeakI', unit: 'A', color: '#fbbf24', vals: historyPts.map(p => p.max_curr) });
+  if (showSeries.max_mos) activeSeries.push({ name: 'MOS', unit: '°C', color: '#fb923c', vals: historyPts.map(p => p.max_mos) });
+  if (showSeries.leg_age) activeSeries.push({ name: 'Age', unit: 'ms', color: '#94a3b8', vals: historyPts.map(p => p.leg_age) });
+
+  const units = [...new Set(activeSeries.map(s => s.unit || 'VAL'))];
+  const singleUnit = units.length === 1 ? units[0] : 'MIX';
+  drawTimeSeriesChart('cvMotor', activeSeries, times, {
+    hoverFrac: hoverMainFrac,
+    normalize: normOsc,
+    unit: singleUnit,
+    hoverTargetId: 'oscHover',
+  });
+  document.getElementById('oscWindowMeta').textContent = `${historyPts.length} pts`;
+}
+
+function renderSecondaryPlot() {
+  const times = historyPts.map(p => p.t);
+  let series = [], unit = '°', norm = false, hint = '';
+  if (secMode === 'att') {
+    series = [
+      { name: 'Roll', unit: '°', color: '#38bdf8', vals: historyPts.map(p => p.roll) },
+      { name: 'Pitch', unit: '°', color: '#34d399', vals: historyPts.map(p => p.pitch) },
+      { name: 'Tilt', unit: '°', color: '#fbbf24', vals: historyPts.map(p => p.tilt) },
+    ];
+    unit = 'deg'; hint = 'Roll · Pitch · Tilt (°)';
+  } else if (secMode === 'gyro') {
+    series = [
+      { name: 'ωx', unit: '', color: '#e2e8f0', vals: historyPts.map(p => p.wx) },
+      { name: 'ωy', unit: '', color: '#38bdf8', vals: historyPts.map(p => p.wy) },
+      { name: 'ωz', unit: '', color: '#a78bfa', vals: historyPts.map(p => p.wz) },
+    ];
+    unit = 'rad/s'; hint = 'ωx · ωy · ωz (rad/s)';
+  } else if (secMode === 'ankle') {
+    series = [
+      { name: 'L-P', unit: '°', color: '#e2e8f0', vals: historyPts.map(p => p.l_ap) },
+      { name: 'L-R', unit: '°', color: '#38bdf8', vals: historyPts.map(p => p.l_ar) },
+      { name: 'R-P', unit: '°', color: '#34d399', vals: historyPts.map(p => p.r_ap) },
+      { name: 'R-R', unit: '°', color: '#fbbf24', vals: historyPts.map(p => p.r_ar) },
+    ];
+    unit = 'deg'; hint = 'Serial L/R Pitch & Roll (°)';
+  } else {
+    series = [
+      { name: 'PeakI', unit: 'A', color: '#fb7185', vals: historyPts.map(p => p.max_curr) },
+      { name: 'MOS', unit: '°', color: '#fbbf24', vals: historyPts.map(p => p.max_mos) },
+      { name: 'LegAge', unit: 'ms', color: '#38bdf8', vals: historyPts.map(p => p.leg_age) },
+      { name: 'ImuAge', unit: 'ms', color: '#a78bfa', vals: historyPts.map(p => p.imu_age) },
+    ];
+    unit = 'MIX'; norm = true; hint = 'Normalized Load & Sync Age';
+  }
+  if (hoverSecFrac === null) document.getElementById('secHover').textContent = hint;
+  drawTimeSeriesChart('cvImu', series, times, {
+    hoverFrac: hoverSecFrac,
+    normalize: norm,
+    unit,
+    hoverTargetId: 'secHover',
+  });
 }
 
 function renderMotorTable(snap) {
@@ -1367,31 +1480,26 @@ function renderMotorTable(snap) {
   for (const m of filtered) {
     const rpmW = Math.min(100, Math.abs(m.rpm || 0) / 60 * 100);
     const curW = Math.min(100, Math.abs(m.current_a || 0) / 25 * 100);
-    const tCol = (t) => t >= 70 ? '#fda4af' : (t >= 52 ? '#fcd34d' : '#86efac');
+    const tCol = (t) => t >= 70 ? '#ef4444' : (t >= 52 ? '#fbbf24' : '#9099a6');
     const stTag = m.error ? `<span class="tag err">ERR ${m.error}</span>` : `<span class="tag ok">OK</span>`;
     html += `<tr class="clickable ${m._slot === selectedSlot ? 'selected' : ''}" data-slot="${m._slot}">
-      <td class="l" style="color:var(--cyan); font-weight:600">#${m.id}</td>
-      <td class="l" style="font-weight:600">${m.name}</td>
+      <td class="l" style="color:var(--text-2); font-weight:600">#${m.id}</td>
+      <td class="l" style="color:var(--text); font-weight:500">${m.name}</td>
       <td class="l" style="color:var(--text-3)">${m.group || ''}</td>
       <td>${fmt(m.pos_rad,4)}</td>
       <td>${fmt(m.pos_deg,2)}°</td>
       <td>${fmt(m.vel_rad_s,4)}</td>
-      <td><div class="meter"><span>${fmt(m.rpm,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${rpmW}%;background:var(--cyan)"></div></div></div></td>
-      <td><div class="meter"><span>${fmt(m.current_a,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${curW}%;background:var(--violet)"></div></div></div></td>
+      <td><div class="meter"><span>${fmt(m.rpm,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${rpmW}%;background:#38bdf8"></div></div></div></td>
+      <td><div class="meter"><span>${fmt(m.current_a,2)}</span><div class="meter-bar"><div class="meter-fill" style="width:${curW}%;background:#fb7185"></div></div></div></td>
       <td style="color:${tCol(m.temp_c)}">${fmt(m.temp_c,1)}°</td>
       <td style="color:${tCol(m.mos_temp_c)}">${fmt(m.mos_temp_c,1)}°</td>
       <td>${stTag}</td>
     </tr>`;
   }
-  if (!html) {
-    html = `<tr><td colspan="11" class="l" style="color:var(--text-3); padding:16px;">${lang === 'zh' ? '无匹配电机' : 'No matching motors'}</td></tr>`;
-  }
+  if (!html) html = `<tr><td colspan="11" class="l" style="color:var(--text-3); padding:16px;">${lang === 'zh' ? '无匹配电机' : 'No matching motors'}</td></tr>`;
   tbody.innerHTML = html;
   tbody.querySelectorAll('tr.clickable').forEach(tr => {
-    tr.onclick = () => {
-      selectSlot(Number(tr.dataset.slot));
-      switchView('overview');
-    };
+    tr.onclick = () => { selectSlot(Number(tr.dataset.slot)); switchView('overview'); };
   });
 }
 
@@ -1399,7 +1507,6 @@ function renderSyncView(snap) {
   const topics = snap.active_topics || {};
   const keys = Object.keys(topics).sort();
   document.getElementById('syncSummary').textContent = `${keys.length} / ${snap.total_discovered_topics} topics`;
-
   const skewed = [];
   let html = '';
   for (const k of keys) {
@@ -1410,16 +1517,15 @@ function renderSyncView(snap) {
     const off = t.clock_offset_ms;
     let offHtml = '<span style="color:var(--text-3)">--</span>';
     if (off !== null && off !== undefined) {
-      const absOff = Math.abs(off);
-      if (absOff > 200) {
+      if (Math.abs(off) > 200) {
         skewed.push(`${k} (${(off / 1000).toFixed(2)}s)`);
         offHtml = `<span class="tag warn">${(off / 1000).toFixed(2)} s</span>`;
       } else {
-        offHtml = `<span style="color:#86efac">${off.toFixed(1)} ms</span>`;
+        offHtml = `<span style="color:var(--emerald)">${off.toFixed(1)} ms</span>`;
       }
     }
     html += `<tr>
-      <td class="l" style="font-weight:500">${k}</td>
+      <td class="l" style="color:var(--text)">${k}</td>
       <td style="color:var(--cyan)">${fmt(t.hz,1)} Hz</td>
       <td style="color:var(--text-3)">${fmt(t.period_ms,1)} ms</td>
       <td>${fmt(t.age_ms,2)} ms</td>
@@ -1436,23 +1542,22 @@ function renderSyncView(snap) {
   if (skewed.length) {
     banner.className = 'notice warn';
     detail.innerHTML = (lang === 'zh')
-      ? `<strong>检测到跨板硬件时钟偏差（Jetson vs x86 未跑 PTP/NTP）：</strong> ${skewed.slice(0, 4).join('、')} —— 同步器已用本机单调到达时间（<code>recv_mono_ns</code>）消除偏差，确保 50 Hz 严格同拍对齐。`
-      : `<strong>Cross-board clock offset detected:</strong> ${skewed.slice(0, 4).join(', ')} — compensated via local monotonic arrival time (<code>recv_mono_ns</code>).`;
+      ? `<strong>跨板时钟偏差：</strong> ${skewed.slice(0, 4).join('、')} —— 同步器已用本机单调到达时间（<code>recv_mono_ns</code>）消除偏差。`
+      : `<strong>Cross-board clock offset:</strong> ${skewed.slice(0, 4).join(', ')} — compensated via local <code>recv_mono_ns</code>.`;
   } else {
     banner.className = 'notice';
-    detail.textContent = (lang === 'zh') ? '全部传感器硬件时钟同步正常（偏差 < 200 ms）。' : 'All sensor hardware clocks aligned (< 200 ms skew).';
+    detail.textContent = (lang === 'zh') ? '全部传感器硬件时钟同步正常（偏差 < 200 ms）。' : 'All hardware clocks aligned (< 200 ms skew).';
   }
 }
 
 function renderPowerView(snap) {
-  const bat = snap.battery;
-  const pb = snap.power_board;
+  const bat = snap.battery, pb = snap.power_board;
   if (bat) {
     document.getElementById('batMasterVal').textContent = `${fmt(bat.master_power_pct,0)}%`;
     document.getElementById('batMasterSub').textContent = `${fmt(bat.master_voltage_v,2)} V · ${fmt(bat.master_current_a,2)} A · PCB ${fmt(bat.master_pcb_temp_c,1)}°C`;
     const mb = document.getElementById('batMasterBar');
     mb.style.width = `${Math.max(0, Math.min(100, bat.master_power_pct || 0))}%`;
-    mb.style.background = bat.master_power_pct < 20 ? '#f43f5e' : (bat.master_power_pct < 35 ? '#f59e0b' : '#22c55e');
+    mb.style.background = bat.master_power_pct < 20 ? '#ef4444' : (bat.master_power_pct < 35 ? '#fbbf24' : '#34d399');
 
     document.getElementById('batAuxVal').textContent = `${fmt(bat.little_power_pct,0)}%`;
     document.getElementById('batAuxSub').textContent = `${fmt(bat.little_voltage_v,2)} V · Bus ${fmt(pb ? pb.bus_volt_v : null, 2)} V`;
@@ -1470,27 +1575,27 @@ function renderPowerView(snap) {
     ];
     document.getElementById('branchGrid').innerHTML = branches.map(([name, v, c, t]) => `
       <div class="branch-card">
-        <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
-          <span style="font-weight:600;font-size:12px">${name}</span>
-          <span class="num" style="font-size:11px;color:var(--cyan)">${fmt(v,2)} V</span>
+        <div style="display:flex;justify-content:space-between;margin-bottom:5px;">
+          <span style="font-weight:500;font-size:11.5px;color:var(--text-2)">${name}</span>
+          <span class="num" style="font-size:11px;color:var(--text-3)">${fmt(v,2)} V</span>
         </div>
-        <div class="num" style="font-size:17px;font-weight:700">${fmt(c,2)} A</div>
-        <div class="num" style="font-size:11px;color:var(--text-3);margin-top:3px">MOS: ${t !== null && t !== undefined ? fmt(t,1) + '°C' : '--'}</div>
+        <div class="num" style="font-size:16px;font-weight:600;color:var(--text)">${fmt(c,2)} A</div>
+        <div class="num" style="font-size:10.5px;color:var(--text-3);margin-top:2px">MOS ${t !== null && t !== undefined ? fmt(t,1) + '°C' : '--'}</div>
       </div>`).join('');
   }
   const pk = snap.power_keys;
   if (pk) {
     const items = [
-      [lang === 'zh' ? '整机供电' : 'Main Power', pk.is_power_on ? 'ON' : 'OFF', pk.is_power_on],
+      [lang === 'zh' ? '主供电' : 'Main PWR', pk.is_power_on ? 'ON' : 'OFF', pk.is_power_on],
       [lang === 'zh' ? '物理急停' : 'HW E-Stop', pk.is_estop ? 'TRIP!' : 'OK', !pk.is_estop],
       [lang === 'zh' ? '遥控急停' : 'RF E-Stop', pk.is_remote_estop ? 'TRIP!' : 'OK', !pk.is_remote_estop],
-      [lang === 'zh' ? '电池锁止' : 'Bat Lock', pk.is_battery_unlock ? 'UNLOCK!' : 'LOCKED', !pk.is_battery_unlock],
-      [lang === 'zh' ? '系统运行' : 'System', pk.is_shutting_down ? 'HALT' : 'RUN', !pk.is_shutting_down],
+      [lang === 'zh' ? '电池锁' : 'Bat Lock', pk.is_battery_unlock ? 'OPEN!' : 'LOCKED', !pk.is_battery_unlock],
+      [lang === 'zh' ? '系统' : 'System', pk.is_shutting_down ? 'HALT' : 'RUN', !pk.is_shutting_down],
     ];
     document.getElementById('interlockGrid').innerHTML = items.map(([k, v, ok]) => `
       <div class="il-item ${ok ? 'safe' : 'danger'}">
-        <div style="font-size:10.5px;color:var(--text-2)">${k}</div>
-        <div style="font-weight:700;margin-top:3px;color:${ok ? '#86efac' : '#fda4af'}">${v}</div>
+        <div style="font-size:10px;color:var(--text-3)">${k}</div>
+        <div class="num" style="font-weight:600;margin-top:3px;color:${ok ? 'var(--emerald)' : '#fca5a5'}">${v}</div>
       </div>`).join('');
   }
   const sb = snap.sbus;
@@ -1503,40 +1608,31 @@ function renderPowerView(snap) {
     document.getElementById('sbusRVal').textContent = `R: ${fmt(sb.sticks[2],2)}, ${fmt(sb.sticks[3],2)}`;
     const b = sb.buttons || {};
     document.getElementById('swGrid').innerHTML = 'abcdefgh'.split('').map(k =>
-      `<div class="sw-pill"><div style="color:var(--text-3);font-size:10px">${k.toUpperCase()}</div><div style="font-weight:700;color:var(--cyan)">${b[k] ?? 0}</div></div>`
+      `<div class="sw-pill"><div style="color:var(--text-3);font-size:9.5px">${k.toUpperCase()}</div><div style="font-weight:600;color:var(--text)">${b[k] ?? 0}</div></div>`
     ).join('');
   }
 }
 
 function updateAlertRibbon(snap, lastPt) {
-  const alerts = [];
-  let crit = false;
+  const alerts = []; let crit = false;
   const pk = snap.power_keys;
-  if (pk && (pk.is_estop || pk.is_remote_estop)) {
-    alerts.push(lang === 'zh' ? '急停已触发 (E-STOP ACTIVE)' : 'E-STOP ACTIVE');
-    crit = true;
-  }
+  if (pk && (pk.is_estop || pk.is_remote_estop)) { alerts.push(lang === 'zh' ? '急停已触发 (E-STOP ACTIVE)' : 'E-STOP ACTIVE'); crit = true; }
   const nErr = (snap.motors_with_errors || []).length;
-  if (nErr > 0) {
-    alerts.push(lang === 'zh' ? `${nErr} 台电机存在故障码` : `${nErr} motor fault(s)`);
-    crit = true;
-  }
+  if (nErr > 0) { alerts.push(lang === 'zh' ? `${nErr} 台电机存在故障码` : `${nErr} motor fault(s)`); crit = true; }
   if (snap.battery && snap.battery.master_power_pct !== null && snap.battery.master_power_pct < 25) {
     const pct = Math.round(snap.battery.master_power_pct);
-    alerts.push(lang === 'zh'
-      ? `主电池低电量预警 (${pct}% · ${fmt(snap.battery.master_voltage_v,2)}V)，请及时充电`
-      : `Low Master Battery (${pct}% · ${fmt(snap.battery.master_voltage_v,2)}V)`);
+    alerts.push(lang === 'zh' ? `主电池低电量 (${pct}% · ${fmt(snap.battery.master_voltage_v,2)}V)` : `Low Battery (${pct}% · ${fmt(snap.battery.master_voltage_v,2)}V)`);
     if (pct < 15) crit = true;
   }
   if (lastPt && lastPt.max_mos >= 65) {
-    alerts.push(lang === 'zh' ? `电机 MOS 高温 (${fmt(lastPt.max_mos,1)}°C)` : `High MOS Temp (${fmt(lastPt.max_mos,1)}°C)`);
+    alerts.push(lang === 'zh' ? `MOS 高温 (${fmt(lastPt.max_mos,1)}°C)` : `High MOS (${fmt(lastPt.max_mos,1)}°C)`);
     if (lastPt.max_mos >= 75) crit = true;
   }
   const rib = document.getElementById('alertRibbon');
   if (alerts.length) {
     rib.className = 'alert-ribbon show' + (crit ? ' crit' : '');
-    document.getElementById('alertText').textContent = '⚠ ' + alerts.join('  ·  ');
-    document.getElementById('alertMeta').textContent = `elapsed ${fmt(snap.elapsed_s,1)}s`;
+    document.getElementById('alertText').textContent = '! ' + alerts.join('  ·  ');
+    document.getElementById('alertMeta').textContent = `t=${fmt(snap.elapsed_s,1)}s`;
   } else {
     rib.className = 'alert-ribbon';
   }
@@ -1547,13 +1643,12 @@ function renderAll() {
   if (!snap) return;
   const lastPt = historyPts.length ? historyPts[historyPts.length - 1] : null;
 
-  // Sidebar & Header
   document.getElementById('liveChip').className = 'live-chip';
-  document.getElementById('liveText').textContent = `LIVE · ${streamHz} Hz`;
+  document.getElementById('liveText').textContent = `LIVE · ${streamHz}Hz`;
   document.getElementById('modeChip').textContent = (snap.mode || 'READ_ONLY').toUpperCase();
   document.getElementById('fsmChip').textContent = `FSM: ${lastPt ? lastPt.fsm : 'READ_ONLY'}`;
   document.getElementById('recMeta').textContent = `${snap.recorded_ticks} frames · ${fmt(snap.elapsed_s,1)}s`;
-  document.getElementById('distroInfo').textContent = `ROS 2 ${snap.ros_distro} · Domain ${snap.ros_domain_id}`;
+  document.getElementById('distroInfo').textContent = `ROS 2 ${snap.ros_distro} · D${snap.ros_domain_id}`;
   document.getElementById('navMotorCnt').textContent = snap.motor_count;
   document.getElementById('navTopicCnt').textContent = Object.keys(snap.active_topics || {}).length;
 
@@ -1562,13 +1657,12 @@ function renderAll() {
     navBat.textContent = `${fmt(snap.battery.master_power_pct,0)}%`;
     navBat.classList.toggle('warn', snap.battery.master_power_pct < 25);
   }
-
   const pk = snap.power_keys;
   const esEl = document.getElementById('estopChip');
   if (pk) {
     const es = pk.is_estop || pk.is_remote_estop;
-    esEl.textContent = es ? (lang === 'zh' ? 'E-STOP: 触发!' : 'E-STOP: TRIP') : (lang === 'zh' ? 'E-STOP: 正常' : 'E-STOP: OK');
-    esEl.className = 'chip ' + (es ? 'err' : 'ok');
+    esEl.textContent = es ? 'E-STOP: TRIP' : 'E-STOP: OK';
+    esEl.className = 'chip num ' + (es ? 'err' : 'ok');
   }
   const nErr = (snap.motors_with_errors || []).length;
   const errEl = document.getElementById('errChip');
@@ -1577,28 +1671,27 @@ function renderAll() {
 
   updateAlertRibbon(snap, lastPt);
 
-  // Overview KPIs + Sparklines
   const im = snap.imu_status;
   if (im) {
     document.getElementById('kpiTilt').textContent = `${fmt(im.tilt_deg, 2)}°`;
-    document.getElementById('kpiImuSub').textContent = `Roll ${fmt(im.euler_deg[0],2)}° · Pitch ${fmt(im.euler_deg[1],2)}° · Yaw ${fmt(im.euler_deg[2],1)}°`;
+    document.getElementById('kpiImuSub').textContent = `R ${fmt(im.euler_deg[0],2)}° · P ${fmt(im.euler_deg[1],2)}° · Y ${fmt(im.euler_deg[2],1)}°`;
   }
   const tImu = snap.active_topics && snap.active_topics['/imu/status'];
   const tLeg = snap.active_topics && snap.active_topics['/leg/status'];
-  document.getElementById('kpiImuHz').textContent = tImu ? `${fmt(tImu.hz,1)} Hz · ${fmt(tImu.age_ms,2)}ms` : '--';
-  document.getElementById('kpiLegHz').textContent = tLeg ? `${fmt(tLeg.hz,1)} Hz` : '--';
+  document.getElementById('kpiImuHz').textContent = tImu ? `${fmt(tImu.hz,0)}Hz · ${fmt(tImu.age_ms,1)}ms` : '--';
+  document.getElementById('kpiLegHz').textContent = tLeg ? `${fmt(tLeg.hz,0)}Hz` : '--';
 
   if (lastPt) {
     document.getElementById('kpiLoad').textContent = `${fmt(lastPt.max_rpm,2)} RPM`;
     document.getElementById('kpiLoadSub').textContent = (lang === 'zh')
-      ? `峰值电流 ${fmt(lastPt.max_curr,2)} A · 腿部延迟 ${fmt(lastPt.leg_age,2)} ms`
-      : `Peak ${fmt(lastPt.max_curr,2)} A · Leg age ${fmt(lastPt.leg_age,2)} ms`;
-    document.getElementById('kpiTemp').textContent = `${fmt(lastPt.max_temp,1)}°C / ${fmt(lastPt.max_mos,1)}°C`;
+      ? `峰值 ${fmt(lastPt.max_curr,2)} A · 延迟 ${fmt(lastPt.leg_age,2)} ms`
+      : `Peak ${fmt(lastPt.max_curr,2)} A · Age ${fmt(lastPt.leg_age,2)} ms`;
+    document.getElementById('kpiTemp').textContent = `${fmt(lastPt.max_temp,1)}° / ${fmt(lastPt.max_mos,1)}°`;
   }
   const motors = snap.motors || [];
   if (motors.length) {
     const hottest = motors.reduce((a, b) => ((b.mos_temp_c || 0) > (a.mos_temp_c || 0) ? b : a), motors[0]);
-    document.getElementById('kpiTempSub').textContent = `${lang === 'zh' ? '热点' : 'Hot'}: #${hottest.id} ${hottest.name} (MOS ${fmt(hottest.mos_temp_c,1)}°C)`;
+    document.getElementById('kpiTempSub').textContent = `#${hottest.id} ${hottest.name} · MOS ${fmt(hottest.mos_temp_c,1)}°C`;
   }
   document.getElementById('kpiCpu').textContent = snap.x86_temp_c !== null ? `x86 ${fmt(snap.x86_temp_c,1)}°C` : 'x86 --°C';
 
@@ -1607,22 +1700,22 @@ function renderAll() {
     const pct = Math.max(0, Math.min(100, b.master_power_pct || 0));
     document.getElementById('kpiBat').textContent = `${fmt(pct,0)}% · ${fmt(b.master_voltage_v,1)}V`;
     document.getElementById('kpiBatSub').textContent = (lang === 'zh')
-      ? `母线 ${fmt(snap.power_board?.bus_volt_v,2)}V · 电流 ${fmt(b.master_current_a,2)}A · 辅电 ${fmt(b.little_power_pct,0)}%`
+      ? `母线 ${fmt(snap.power_board?.bus_volt_v,2)}V · ${fmt(b.master_current_a,2)}A · 辅电 ${fmt(b.little_power_pct,0)}%`
       : `Bus ${fmt(snap.power_board?.bus_volt_v,2)}V · ${fmt(b.master_current_a,2)}A · Aux ${fmt(b.little_power_pct,0)}%`;
     const bar = document.getElementById('kpiBatBar');
     bar.style.width = `${pct}%`;
-    bar.style.background = pct < 20 ? '#f43f5e' : (pct < 35 ? '#f59e0b' : '#22c55e');
+    bar.style.background = pct < 20 ? '#ef4444' : (pct < 35 ? '#fbbf24' : '#34d399');
     const bTag = document.getElementById('kpiBatDelta');
-    bTag.textContent = pct < 20 ? 'LOW' : (pct < 35 ? 'WARN' : 'GOOD');
+    bTag.textContent = pct < 20 ? 'LOW' : (pct < 35 ? 'WARN' : 'OK');
     bTag.className = 'tag num ' + (pct < 20 ? 'err' : (pct < 35 ? 'warn' : 'ok'));
   }
   document.getElementById('kpiPwrState').textContent = pk ? (pk.is_power_on ? 'PWR ON' : 'PWR OFF') : '--';
 
   if (activeView === 'overview') {
     const tail = historyPts.slice(-60);
-    drawSparkline('cvSparkTilt', tail.map(p => p.tilt), '#38bdf8', 'rgba(56,189,248,0.22)');
-    drawSparkline('cvSparkLoad', tail.map(p => p.max_curr), '#a78bfa', 'rgba(167,139,250,0.22)');
-    drawSparkline('cvSparkTemp', tail.map(p => p.max_mos), '#f59e0b', 'rgba(245,158,11,0.22)');
+    drawSparkline('cvSparkTilt', tail.map(p => p.tilt), '#e2e8f0');
+    drawSparkline('cvSparkLoad', tail.map(p => p.max_curr), '#38bdf8');
+    drawSparkline('cvSparkTemp', tail.map(p => p.max_mos), '#fbbf24');
 
     renderHumanoid(snap);
     drawHorizon(im);
@@ -1635,12 +1728,7 @@ function renderAll() {
       document.getElementById('ankRText').textContent = `P:${fmt(pa.serial_pos_deg[2],1)}° R:${fmt(pa.serial_pos_deg[3],2)}°`;
     }
     renderOsc();
-    const times = historyPts.map(p => p.t);
-    drawOscilloscope('cvImu', [
-      { name: 'Roll', color: '#38bdf8', fill: 'rgba(56,189,248,0.12)', vals: historyPts.map(p => p.roll) },
-      { name: 'Pitch', color: '#22c55e', fill: 'rgba(34,197,94,0.10)', vals: historyPts.map(p => p.pitch) },
-      { name: 'Tilt', color: '#f59e0b', fill: null, vals: historyPts.map(p => p.tilt) },
-    ], times, false, false);
+    renderSecondaryPlot();
     const tOdom = snap.active_topics && snap.active_topics['/hric/loc/pose'];
     document.getElementById('odomMeta').textContent = tOdom ? `${fmt(tOdom.hz,1)} Hz` : '--';
     drawOdom(historyPts);
@@ -1653,27 +1741,21 @@ function renderAll() {
   }
 }
 
-let streamHz = 5;
-let eventSource = null;
-let bwBytes = 0;
-let bwSince = performance.now();
+let streamHz = 5, eventSource = null, bwBytes = 0, bwSince = performance.now();
 
 function loadRuns() {
   fetch('/api/runs').then(r => r.json()).then(list => {
     document.getElementById('navRunCnt').textContent = list.length;
     const tb = document.getElementById('runsBody');
     if (!tb) return;
-    if (!list.length) {
-      tb.innerHTML = '<tr><td colspan="6" class="l" style="color:var(--text-3)">暂无本地录包记录</td></tr>';
-      return;
-    }
+    if (!list.length) { tb.innerHTML = '<tr><td colspan="6" class="l" style="color:var(--text-3)">暂无录包</td></tr>'; return; }
     tb.innerHTML = list.map(r => `<tr>
-      <td class="l" style="font-weight:600">${r.name}</td>
-      <td>${r.is_active ? '<span class="tag ok">录制中 LIVE</span>' : '<span class="tag muted">已完成</span>'}</td>
+      <td class="l" style="color:var(--text)">${r.name}</td>
+      <td>${r.is_active ? '<span class="tag ok">LIVE</span>' : '<span class="tag muted">DONE</span>'}</td>
       <td>${r.frames ?? '--'}</td>
       <td>${r.npz_kb !== null ? (r.npz_kb > 1024 ? (r.npz_kb/1024).toFixed(2)+' MB' : r.npz_kb+' KB') : '--'}</td>
       <td>${r.csv_kb !== null ? (r.csv_kb > 1024 ? (r.csv_kb/1024).toFixed(2)+' MB' : r.csv_kb+' KB') : '--'}</td>
-      <td class="l" style="display:flex;gap:6px;">
+      <td class="l" style="display:flex;gap:5px;">
         ${r.has_npz ? `<a class="btn" href="/api/runs/${encodeURIComponent(r.name)}/npz">NPZ</a>` : ''}
         ${r.has_csv ? `<a class="btn" href="/api/runs/${encodeURIComponent(r.name)}/csv">CSV</a>` : ''}
         ${r.has_meta ? `<a class="btn" href="/api/runs/${encodeURIComponent(r.name)}/meta" target="_blank">Meta</a>` : ''}
@@ -1693,9 +1775,8 @@ document.querySelectorAll('#rateSeg button').forEach(b => {
 
 function applyPayload(payload, byteLen) {
   latestSnap = payload.snapshot;
-  if (payload.history) {
-    historyPts = payload.history;
-  } else if (payload.delta && payload.delta.length) {
+  if (payload.history) historyPts = payload.history;
+  else if (payload.delta && payload.delta.length) {
     historyPts.push(...payload.delta);
     if (historyPts.length > 260) historyPts = historyPts.slice(historyPts.length - 260);
   }
@@ -1703,8 +1784,7 @@ function applyPayload(payload, byteLen) {
     bwBytes += byteLen;
     const now = performance.now();
     if (now - bwSince >= 1000) {
-      const kbps = (bwBytes / 1024) / ((now - bwSince) / 1000);
-      document.getElementById('bwChip').textContent = `${kbps.toFixed(1)} KB/s`;
+      document.getElementById('bwChip').textContent = `${((bwBytes / 1024) / ((now - bwSince) / 1000)).toFixed(1)} KB/s`;
       bwBytes = 0; bwSince = now;
     }
   }
@@ -1725,14 +1805,11 @@ function connectSSE() {
       fetch('/api/snapshot').then(r => r.json()).then(p => applyPayload(p, 0)).catch(() => {});
     }
   };
-  es.onmessage = ev => {
-    if (paused) return;
-    try { applyPayload(JSON.parse(ev.data), ev.data.length); } catch (e) {}
-  };
+  es.onmessage = ev => { if (!paused) { try { applyPayload(JSON.parse(ev.data), ev.data.length); } catch (e) {} } };
   es.onerror = () => {
     needsBackfill = true;
     document.getElementById('liveChip').className = 'live-chip off';
-    document.getElementById('liveText').textContent = (lang === 'zh') ? 'Wi-Fi 重连中...' : 'Reconnecting...';
+    document.getElementById('liveText').textContent = (lang === 'zh') ? '重连中...' : 'Reconnecting';
   };
 }
 connectSSE();
