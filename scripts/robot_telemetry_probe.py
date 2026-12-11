@@ -153,7 +153,8 @@ def main() -> int:
     )
     parser.add_argument("--duration", type=float, default=None, help="Capture duration (s) in one-shot mode (default 3.0s; unlimited with --dashboard/--watch unless specified)")
     parser.add_argument("--rate-hz", type=float, default=50.0, help="Synchronized recording grid frequency (Hz)")
-    parser.add_argument("--watch", action="store_true", help="Live refreshing terminal dashboard until Ctrl+C")
+    parser.add_argument("--watch", action="store_true", help="Live refreshing plain-text terminal report until Ctrl+C")
+    parser.add_argument("--tui", action="store_true", help="Launch interactive ANSI TrueColor Terminal TUI cockpit (local ROS 2)")
     parser.add_argument("--interval", type=float, default=0.5, help="Refresh interval (s) in --watch mode")
     parser.add_argument("--dashboard", action="store_true", help="Launch optional read-only web frontend (HTTP + SSE live charts)")
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Web dashboard bind host (default 0.0.0.0)")
@@ -204,33 +205,63 @@ def main() -> int:
             print(f"[Telemetry Web UI] Open in browser: {url}  (READ-ONLY, Ctrl+C to stop)", flush=True)
 
         dt = 1.0 / max(1.0, float(args.rate_hz))
-        next_tick = time.monotonic()
-        last_print = 0.0
-        continuous = bool(args.watch or (args.dashboard and args.duration is None))
-        dur = float(args.duration) if args.duration is not None else 3.0
-        t_end = time.monotonic() + max(0.5, dur)
+        if args.tui:
+            from common.telemetry_tui import run_tui_loop
 
-        while rclpy.ok():
-            now = time.monotonic()
-            if now >= next_tick:
-                recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1)
-                next_tick += dt
-                if next_tick < now - dt:
-                    next_tick = now + dt
+            tick_stop = threading.Event()
 
-            if args.watch and now - last_print >= args.interval:
-                snap = recorder.snapshot_summary()
-                if args.json:
-                    print(json.dumps(snap, ensure_ascii=False), flush=True)
-                else:
-                    sys.stdout.write("\033[2J\033[H" + format_report(snap) + "\n")
-                    sys.stdout.flush()
-                last_print = now
+            def _tick_worker() -> None:
+                nt = time.monotonic()
+                while not tick_stop.is_set() and rclpy.ok():
+                    now_t = time.monotonic()
+                    if now_t >= nt:
+                        recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1)
+                        nt += dt
+                        if nt < now_t - dt:
+                            nt = now_t + dt
+                    time.sleep(min(0.01, max(0.001, nt - time.monotonic())))
 
-            if not continuous and now >= t_end:
-                break
-            sleep_s = min(0.01, max(0.001, next_tick - time.monotonic()))
-            time.sleep(sleep_s)
+            tick_thread = threading.Thread(target=_tick_worker, name="xmimic-tui-tick", daemon=True)
+            tick_thread.start()
+            try:
+                def _local_provider():
+                    return (
+                        recorder.snapshot_summary(),
+                        recorder.get_recent_history(250),
+                        {"connected": True, "source": "local ROS 2", "hz": 5.0, "kbps": 0.0, "err": ""},
+                    )
+                run_tui_loop(_local_provider, refresh_hz=5.0, initial_tab=1, once=False)
+            finally:
+                tick_stop.set()
+                tick_thread.join(timeout=1.0)
+        else:
+            next_tick = time.monotonic()
+            last_print = 0.0
+            continuous = bool(args.watch or (args.dashboard and args.duration is None))
+            dur = float(args.duration) if args.duration is not None else 3.0
+            t_end = time.monotonic() + max(0.5, dur)
+
+            while rclpy.ok():
+                now = time.monotonic()
+                if now >= next_tick:
+                    recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1)
+                    next_tick += dt
+                    if next_tick < now - dt:
+                        next_tick = now + dt
+
+                if args.watch and now - last_print >= args.interval:
+                    snap = recorder.snapshot_summary()
+                    if args.json:
+                        print(json.dumps(snap, ensure_ascii=False), flush=True)
+                    else:
+                        sys.stdout.write("\033[2J\033[H" + format_report(snap) + "\n")
+                        sys.stdout.flush()
+                    last_print = now
+
+                if not continuous and now >= t_end:
+                    break
+                sleep_s = min(0.01, max(0.001, next_tick - time.monotonic()))
+                time.sleep(sleep_s)
     except KeyboardInterrupt:
         pass
     finally:
@@ -238,7 +269,7 @@ def main() -> int:
         if dashboard is not None:
             dashboard.stop()
         saved = recorder.stop() if recorder is not None else None
-        if recorder is not None and not args.watch:
+        if recorder is not None and not args.watch and not args.tui:
             snap = recorder.snapshot_summary()
             if saved is not None:
                 snap["out_dir"] = str(saved)
