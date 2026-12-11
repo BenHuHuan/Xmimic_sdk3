@@ -263,6 +263,10 @@ p=argparse.ArgumentParser(prog='xrobot3',description=__doc__);sub=p.add_subparse
 r=sub.add_parser('run',help='Run local simulation, wired offboard, onboard, or SSH remote control');r.add_argument('--target',choices=['sim','real'],help=argparse.SUPPRESS);r.add_argument('--mode',choices=['onboard','offboard'],default='onboard',help=argparse.SUPPRESS);r.add_argument('--domain',type=int);r.add_argument('--interface',help='Network adapter: lo starts simulation; any other adapter connects to the robot');r.add_argument('--robot-ip');r.add_argument('--headless',action='store_true');r.add_argument('--seconds',type=float,default=5);r.add_argument('--dry-run',action='store_true')
 r.add_argument('--physics',choices=['mujoco','raisim','4.0','3.3.7','dev','stable'],default='mujoco',help='Simulator physics backend: mujoco (default) or raisim; legacy 4.0/3.3.7/dev/stable aliases select MuJoCo version')
 r.add_argument('--profile',choices=['sdk_a','scalebfm','scalebfm_thor','scalebfm_orin'],default='sdk_a',help='Parallel policy profile: sdk_a (default), scalebfm (companion), scalebfm_thor (all-on-Thor), or scalebfm_orin (Orin 32G/64G)')
+r.add_argument('--hil',choices=['auto','hybrid','shadow','off'],default='auto',help='ScaleBFM real-hardware-telemetry HIL simulation: auto (detect wired motherboard or Wi-Fi edge board), hybrid, shadow, or off')
+r.add_argument('--hil-url',default=None,help='Explicit read-only robot telemetry URL for HIL sim (e.g. http://192.168.41.1:8766 or http://172.20.10.14:8766)')
+r.add_argument('--teleop',choices=['auto','pico','file','standing'],default='auto',help='ScaleBFM teleop input source in HIL sim mode')
+r.add_argument('--onnx',default=None,help='Optional ScaleBFM ONNX policy path override for HIL sim')
 r.add_argument('--dashboard',action='store_true',help='Launch optional read-only web telemetry dashboard (HTTP + SSE live charts)')
 r.add_argument('--dashboard-port',type=int,default=8766,help='Port for optional web telemetry dashboard (default: 8766)')
 r.add_argument('--mujoco-version',choices=['4.0','3.3.7','dev','stable'],default='4.0',help='MuJoCo version when --physics mujoco: 4.0/dev (.venv-mj4, default) or 3.3.7/stable (.venv)')
@@ -355,7 +359,10 @@ if a.interface:
  if a.target is not None and a.target!=inferred_target:p.error('--target conflicts with --interface; omit --target')
  a.target=inferred_target
 elif a.target is None:
- p.error('Specify --interface lo for simulation, or --interface with your robot-facing adapter; list adapters with ./xrobot3 interfaces')
+ if a.profile.startswith('scalebfm') and a.hil!='off':
+  a.target='sim';a.interface='lo'
+ else:
+  p.error('Specify --interface lo for simulation, or --interface with your robot-facing adapter; list adapters with ./xrobot3 interfaces')
 if a.target=='sim' and not a.interface:a.interface='lo'
 if a.interface=='lo' and not a.robot_ip:a.robot_ip='127.0.0.1'
 if a.target=='real' and not a.robot_ip:a.robot_ip='192.168.41.1'
@@ -363,6 +370,26 @@ env=os.environ.copy();env['PYTHONUNBUFFERED']='1';env['ROS_DOMAIN_ID']=str(a.dom
 if getattr(a,'dashboard',False):
  env['XMIGCS_DASHBOARD']='1';env['XMIGCS_DASHBOARD_PORT']=str(a.dashboard_port)
 if a.target=='sim':
+ if a.profile.startswith('scalebfm') and a.hil!='off':
+  sys.path.insert(0,str(ROOT/'sdk'))
+  from common.hil_telemetry_bridge import detect_real_hardware_endpoint
+  ep=None if a.dry_run and a.hil=='auto' else detect_real_hardware_endpoint(explicit_url=a.hil_url,timeout=0.65)
+  if ep is not None or a.hil in ('hybrid','shadow') or a.hil_url:
+   mj4_py=ROOT/'.venv-mj4/bin/python'
+   hil_py=str(mj4_py) if os.access(mj4_py,os.X_OK) else (str(Path('/home/huan/Xrobot3/.venv-mj4/bin/python')) if os.access('/home/huan/Xrobot3/.venv-mj4/bin/python',os.X_OK) else sys.executable)
+   out=ROOT/'output'/(datetime.datetime.now().strftime('%Y%m%d_%H%M%S')+'_scalebfm_hil')
+   hil_cmd=[hil_py,str(ROOT/'scripts/scalebfm_hil_sim.py'),'--hil',a.hil,'--teleop',a.teleop,'--out-dir',str(out)]
+   if a.hil_url:hil_cmd+=['--hil-url',a.hil_url]
+   elif ep is not None:hil_cmd+=['--hil-url',ep.url]
+   if a.onnx:hil_cmd+=['--onnx',a.onnx]
+   if a.headless:hil_cmd+=['--seconds',str(a.seconds)]
+   else:hil_cmd+=['--viewer','--seconds','0']
+   if ep is not None:
+    print(f'[xrobot3] Auto-HIL detected {ep.transport} @ {ep.url} (RTT={ep.latency_ms:.1f}ms, motors={ep.motor_count}, bat={ep.battery_pct}%) -> launching real-telemetry ScaleBFM HIL sim (READ-ONLY on real robot)',flush=True)
+   if a.dry_run:
+    print('Command:',shlex.join(hil_cmd),flush=True)
+    sys.exit(0)
+   os.execve(hil_cmd[0],hil_cmd,env)
  env['ROS_LOCALHOST_ONLY']='1';env['MUJOCO_GL']='glfw'
  env['XMIGCS_CONFIG']=str(ROOT/('sdk/config/scalebfm_sim.yaml' if a.profile.startswith('scalebfm') else 'sdk/config/sdk_a_sim.yaml'))
  out=ROOT/'output'/datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
