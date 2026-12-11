@@ -1,305 +1,311 @@
-# Xrobot3 (Xmimic SDK3)
+<div align="center">
 
-[中文文档 (Chinese)](README_zh.md)
+# Xrobot3 (`Xmimic SDK3`)
 
-**Unified control, sim-to-real validation, and hardware-safety runtime for Tiangong 3 (29-DoF).**
+**Production-Grade Humanoid Control, Sim-to-Real Validation, Native Thor Acceleration & Research Telemetry Runtime for Tiangong 3**
 
-One SDK controller, 5-state FSM, PD torque limiter, and ONNX policy pipeline shared across **local 1 kHz simulation** (MuJoCo default / optional RaiSim), **wired offboard control**, and **onboard real-robot deployment** over ROS 2 / FastRTPS DDS.
+[![Platform](https://img.shields.io/badge/Platform-Tiangong%203%20(29%2F31--DoF)-141413?style=flat-square)](#architecture)
+[![ROS 2](https://img.shields.io/badge/ROS%202-Humble%20%7C%20Jazzy-1b5cd6?style=flat-square)](#quick-start)
+[![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20Jetson%20Thor%20aarch64-128258?style=flat-square)](#parallel-ankle-solver-x86_64--jetson-agx-thor-aarch64)
+[![Sim](https://img.shields.io/badge/Sim-MuJoCo%204.0%20%7C%20RaiSim-e5481f?style=flat-square)](#quick-start)
+
+[English](README.md) · [简体中文](README_zh.md)
+
+[Quick Start](#quick-start) · [Telemetry & Visualizers](#research-telemetry--visualizers) · [Parallel Ankle (Thor)](#parallel-ankle-solver-x86_64--jetson-agx-thor-aarch64) · [ScaleBFM & Auto-HIL](#scalebfm-teleop--auto-hil-simulation) · [CLI Reference](#cli--terminal-reference) · [Verification](#verification--hardware-safety)
+
+</div>
 
 ---
 
-## Key Features
+**Xrobot3 (`Xmimic SDK3`)** unifies **1 kHz physics simulation** (MuJoCo 4.0 default / optional RaiSim), **hardware-in-the-loop (HIL) validation**, **multi-platform onboard deployment** (`x86_64` & NVIDIA Jetson AGX Thor `aarch64`), and a **data-first 50 Hz research telemetry blackbox** into one safety-enforced codebase for the Tiangong 3 humanoid robot.
 
-- **Pluggable 1 kHz Simulation Backends (`--physics mujoco` | `--physics raisim`)**:
-  - **MuJoCo Default (`--physics mujoco`)**: Runs MuJoCo `4.0` by default (`--mujoco-version 4.0` via `.venv-mj4`) with instant fallback to `--mujoco-version 3.3.7` (`.venv`). Legacy `--physics 4.0` / `3.3.7` aliases remain supported.
-  - **Optional RaiSim + Rayrai (`--physics raisim`)**: Fully decoupled optional backend with **Rayrai** 3D renderer (`--raisim-renderer rayrai`) or `RaisimServer` (`--raisim-renderer tcp`). Absence of RaiSim never affects default MuJoCo or hardware workflows.
-- **Real-Time Fatal Hardware-Damage Jitter & Shock Monitor (`JitterMonitor v3`)**:
-  - **50 Hz ZOH-immune** signal processing separates normal 1–4 Hz locomotion and 20 ms policy steps from destructive hardware resonance.
-  - Covers **10–25 Hz** sustained $I^2t$ thermal / gearbox alternating fatigue, **30–250 Hz** intra-window PD/contact hunting, **ISO 20816-inspired** $\ge 10\text{ Hz}$ velocity vibration, and **$k_p$-scaled** command/torque shocks.
-  - Highlights offending joints directly in the MuJoCo 3D viewer (`amber` warning $\ge 55\%$, `red` pulsing fatal risk $\ge 75\%$) alongside a fixed `0–105%` real-time oscilloscope and HUD banner.
-- **Unified 5-State FSM (`50 Hz` Control & Policy / `1 kHz` Low-Level PD)**:
-  - Starts in safe `STOP` hold; transitions cleanly across `STOP`, `ZERO`, `FIX` (2 s smooth interpolated standing), `SDK-A` (starts on safe `STAND` `50..240` slice; supports `FILTER` & `REF`), and `WALK` (`DEXAMP` velocity locomotion via `VEL vx vy [wz]`).
-- **Simulation-Aligned PD Torque Limiter**: Enforces `deploy.json` effort bounds across 29 serial joints, parallel ankle motor pairs (`sptlib`), and `float32` wire serialization (`sdk/common/torque_limiter.py`).
-- **One-Command Deploy, Sync & Diagnostics**: Built-in SSH/rsync deployment (`deploy`, `upload`, `remote`), onboard `body_control` start/stop (`body`), GitHub release auto-updater (`sync`), contract verification (`check`), and full environment diagnostics (`diagnose`).
-- **Data-First 50 Hz Research Telemetry Blackbox + Decoupled Visualizers**:
-  - Every run (`rl_control_node.py` sim/hardware, `robot_telemetry_probe.py`, and `scalebfm_hil_sim.py`) records raw monotonic-clock-synchronized numerical data (`synced_telemetry.npz` / `hil_telemetry.npz`, `.csv`, `meta.json`) **by default** for reproducible secondary research processing (`sdk/common/telemetry_dataset.py`).
-  - Two strictly read-only, zero-dependency frontends read directly from this data layer over Ethernet or Wi-Fi (Delta SSE): a **Swiss High-Design Web Cockpit** (`telemetry_dashboard.py`) and a **Claude-Code Dark Braille Terminal TUI** (`telemetry_tui.py`, supporting both live streams and offline `--replay` of saved `.npz` runs).
-- **Parallel ScaleBFM Teleop, Native Jetson AGX Thor (`aarch64`) & Auto-HIL Simulation**:
-  - Fully decoupled parallel module (`--profile scalebfm`) with XRoboToolkit PICO + dual-ankle tracking, L1/L2/L3 safety fallbacks, native `aarch64` C++17 parallel ankle solver (`5.30 µs` on Jetson AGX Thor), TensorRT FP16 inference (`1.003 ms` / `941 Hz` on Thor), and auto-detecting wired/Wi-Fi read-only HIL simulation (`--hil auto`).
-- **Dual ROS 2 Support**: Auto-detects ROS 2 **Humble** (Ubuntu 22.04, Python 3.10) and **Jazzy** (Ubuntu 24.04, Python 3.12).
+<table>
+  <tr>
+    <td width="52%" align="center">
+      <img src="docs/assets/web_cockpit_swiss.png" alt="Swiss High-Design Web Cockpit" />
+      <br /><sub><b>Swiss High-Design Web Cockpit</b> — 14-hub 31-DoF capsule CAD twin, Braun horizon dial &amp; 8-trace X-timestamp/Y-value plots</sub>
+    </td>
+    <td width="48%" align="center">
+      <img src="docs/assets/terminal_tui_claude.png" alt="Claude-Code Dark Terminal TUI" />
+      <br /><sub><b>Claude-Code Dark Terminal TUI</b> — 14-node connected skeleton &amp; 2×4 Braille multi-trace oscilloscope over SSH / Wi-Fi</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Core Capabilities
+
+| Subsystem | Highlights | Key Entry / Module |
+| :--- | :--- | :--- |
+| **Unified 5-State Control FSM** | `STOP` / `ZERO` / `FIX` / `SDK-A` (tracking/recovery) / `WALK` (`DEXAMP`) at `50 Hz` policy + `1 kHz` PD, with simulation-aligned PD torque limiter & `JitterMonitor v3` | `sdk/FSM/`, `sdk/common/torque_limiter.py` |
+| **Native Parallel Ankle Solver** | Cross-arch C++17 closed-loop parallel ankle FK/IK (`5.30 µs` on Jetson AGX Thor `aarch64`, `29.6×` faster than NumPy) with `±50 Nm` pair clamp & automatic NumPy fallback | `sdk/common/parallel_ankle.py`, `sdk/common/sptlib_cpp/` |
+| **Data-First Research Telemetry** | Every run auto-records 50 Hz monotonic-clock-synced `.npz` + `.csv` + `meta.json` by default; zero-dep Python loader (`load_telemetry_run`) + decoupled Web & Terminal viewers | `sdk/common/telemetry_recorder.py`, `telemetry_dataset.py` |
+| **Parallel ScaleBFM & Auto-HIL** | Zero-impact parallel module (`--profile scalebfm`), XRoboToolkit PICO + dual-ankle teleop, L1/L2/L3 safety, TensorRT FP16 (`1.003 ms` / `941 Hz` on Thor), wired/Wi-Fi read-only HIL | `sdk/policy/scalebfm/`, `scripts/scalebfm_hil_sim.py` |
+| **Pluggable 1 kHz Simulators** | Default **MuJoCo 4.0** (`.venv-mj4`, fallback `3.3.7`) + optional decoupled **RaiSim + Rayrai**, virtual elastic torso suspension, and fatal resonance HUD alerts | `xmujoco/`, `sdk/policy/sdk_a_to/raisim_*` |
+| **Fleet Ops & Dual ROS 2** | One-command `deploy`, `upload`, `body`, `sync`, `check`, `diagnose`; auto-detects ROS 2 **Humble** (22.04) and **Jazzy** (24.04) | `cli.py`, `install.sh`, `env.sh` |
 
 ---
 
 ## Architecture
 
 ```text
-          Terminal CLI / WebSocket Console (port 12888)
-                               │
-                               ▼
-    SDK Controller & 5-State FSM (50 Hz) + ONNX Policy (50 Hz)
-                     + PD Torque Limiter
-                               │  ROS 2 / FastRTPS DDS
-                               │  (29-DoF CmdMotorCtrl & MotorStatusMsg)
-                 ┌─────────────┴─────────────┐
-                 ▼                           ▼
-         1 kHz Local Sim              Real Tiangong 3
-   • MuJoCo 4.0 / 3.3.7 (default,    • Onboard or Wired Offboard
-     3D HUD + Jitter Monitor)          body_control (1 kHz PD)
-   • RaiSim + Rayrai (optional)
+  Terminal CLI / WebSocket Console (:12888)        Swiss Web Cockpit (:8766) · Claude-Code TUI
+                     │                                           ▲  (Strictly Read-Only GET / Delta SSE)
+                     ▼                                           │
+   ┌──────────────────────────────────────────┐     ┌────────────┴─────────────────────────────┐
+   │  50 Hz SDK Controller & Safety FSM       │────▶│  Default 50 Hz Research Telemetry Logger │
+   │  • SDK-A / DEXAMP / ScaleBFM (parallel)  │     │  • synced_telemetry.npz / hil_*.npz      │
+   │  • PD Torque Limiter & JitterMonitor v3  │     │  • synced_summary.csv + meta.json        │
+   │  • Native C++17 Parallel Ankle FK/IK     │     │  • Post-processing: telemetry_dataset.py │
+   └────────────────────┬─────────────────────┘     └──────────────────────────────────────────┘
+                        │  ROS 2 / FastRTPS DDS (29-DoF CmdMotorCtrl & MotorStatusMsg)
+          ┌─────────────┴──────────────┐
+          ▼                            ▼
+  1 kHz Local / HIL Sim         Real Tiangong 3 Hardware
+  • MuJoCo 4.0 / 3.3.7          • Onboard x86_64 or Jetson AGX Thor (aarch64)
+  • Optional RaiSim + Rayrai    • Wired Offboard or Wi-Fi Read-Only HIL Bridge
 ```
 
 ---
 
 ## Quick Start
 
-### 1. Install (Ubuntu 22.04 Humble / 24.04 Jazzy, `x86_64`)
-
-Install your matching ROS 2 desktop/base distribution first, then:
+### 1. Install (`x86_64` or Jetson `aarch64`, Ubuntu 22.04 Humble / 24.04 Jazzy)
 
 ```bash
 git clone https://github.com/BenHuHuan/Xmimic_sdk3.git Xrobot3
 cd Xrobot3
-bash install.sh
-bash scripts/setup_mujoco4_dev.sh   # Builds default MuJoCo 4.0 (.venv-mj4); skip if using --mujoco-version 3.3.7
-./xrobot3 check
-./xrobot3 diagnose
+bash install.sh                      # Installs ROS 2 deps + native arch sptlib_python wheel
+bash scripts/setup_mujoco4_dev.sh    # Optional: builds default MuJoCo 4.0 (.venv-mj4)
+./xrobot3 check                      # Verify 29-DoF ONNX, deploy.json, torque limiter & URDF contracts
+./xrobot3 diagnose                   # Inspect ROS 2, GPU power, DDS NICs, MuJoCo & optional RaiSim
 ```
 
-### 2. Run Simulation
+### 2. Launch Local Simulation
 
 ```bash
-# Interactive 3D simulation (default: --physics mujoco --mujoco-version 4.0)
-./xrobot3 run --interface lo
-
-# Headless smoke test (5 seconds)
-./xrobot3 run --interface lo --headless --seconds 5
-
-# Fallback to MuJoCo 3.3.7 (.venv) if .venv-mj4 is not installed
-./xrobot3 run --interface lo --physics mujoco --mujoco-version 3.3.7
-
-# Optional: RaiSim physics + Rayrai 3D renderer (see setup guide below)
-./xrobot3 run --interface lo --physics raisim
-./xrobot3 run --interface lo --physics raisim --raisim-renderer tcp
-./xrobot3 run --interface lo --physics raisim --headless --seconds 5
+./xrobot3 run --interface lo                                 # Interactive 3D MuJoCo 4.0 (default)
+./xrobot3 run --interface lo --headless --seconds 5          # Fast 5s headless smoke test
+./xrobot3 run --interface lo --mujoco-version 3.3.7          # Fallback without .venv-mj4
 ```
 
-### 3. Run on Real Robot
+### 3. Real Robot Deployment & Control
 
 ```bash
-# List available local IPv4 interfaces for DDS
-./xrobot3 interfaces
+./xrobot3 interfaces                         # List IPv4 NICs for DDS
+./xrobot3 run --interface <NIC>              # Option A: wired offboard control (DDS domain 0)
 
-# Option A: Wired offboard control (replace ROBOT_INTERFACE with your NIC name)
-./xrobot3 run --interface ROBOT_INTERFACE
-
-# Option B: Deploy to onboard PC, start body_control driver, and run over SSH
-./xrobot3 deploy --host USER@ROBOT
-./xrobot3 body --host USER@ROBOT
-./xrobot3 run --host USER@ROBOT
-
-# Stop onboard body_control when finished
-./xrobot3 body --host USER@ROBOT --stop
+./xrobot3 deploy --host USER@ROBOT           # Option B: rsync + install.sh on robot
+./xrobot3 body --host USER@ROBOT             # Start onboard body_control (1 kHz PD driver)
+./xrobot3 run --host USER@ROBOT              # Attach interactive SDK control over SSH
+./xrobot3 body --host USER@ROBOT --stop      # Stop body_control cleanly when done
 ```
 
-> Simulation defaults to DDS domain `174` (`lo`); real robot defaults to domain `0` (default peer `192.168.41.1`, override via `--robot-ip` / `--domain`). Append `--dry-run` to preview any local or SSH command without executing it.
+> **Network Defaults**: Local simulation uses DDS domain `174` (`lo`); real robot uses domain `0` (default peer `192.168.41.1`, override with `--robot-ip` / `--domain`). Add `--dry-run` to preview any command before running.
 
 ---
 
-## Interactive Terminal Commands
+## Parallel Ankle Solver (`x86_64` & Jetson AGX Thor `aarch64`)
 
-Case-insensitive commands accepted in both simulation and onboard/offboard terminal:
+Tiangong 3's left and right ankles are **closed-chain 2-DoF parallel mechanisms** (motor pairs `#55/#56` and `#65/#66`). Xmimic SDK3 provides a unified cross-architecture wrapper (`sdk/common/parallel_ankle.py`) that seamlessly resolves the fastest backend without modifying downstream control code:
 
-| Command | Description |
-| :--- | :--- |
-| `STOP` | Hold current posture using SDK `STOP` PD controller (startup default; non-zero torque) |
-| `ZERO` | Move smoothly to configured zero/ready posture |
-| `FIX` / `STAND` | Interpolate to fixed standing posture in 2 s and hold (PD only, no ONNX) |
-| `SDK-A` | Run SDK-A Tracking / Recovery ONNX policy (defaults to safe `STAND` `50..240` slice) |
-| `FILTER [arg]` | Configure SDK-A EMA action smoothing (`ON` / `OFF` / `LIGHT` / `MED` / `STRONG` / `<alpha>`) |
-| `REF [arg]` | Select SDK-A reference slice (`STAND` / `DANCE` / `FULL` / `<start> <end>`) |
-| `WALK` | Run `DEXAMP` velocity locomotion policy (starts at zero velocity) |
-| `VEL vx vy [wz]` | Update target velocity (`m/s`, `rad/s`) while `WALK` is active |
-| `HANG ON\|OFF\|UP\|DOWN\|STRONGER\|WEAKER` | *(Simulation only)* Virtual elastic torso suspension (see [Simulation Suspension Hotkeys](#simulation-suspension-hotkeys)) |
+1. **Native C++17 `sptlib_python`** (`x86_64` vendor wheel on Ubuntu 22.04/24.04, or our open-source **native `aarch64` C++17 wheel** `sdk/lib/24/sptlib_python-0.1.0-cp312-cp312-linux_aarch64.whl` on Jetson AGX Thor / Orin).
+2. **Pure NumPy Fallback** (`sdk/common/func_sp_trans_evt_opt.py`) — guaranteed portability on any platform.
 
-### Simulation Suspension Hotkeys
+### Measured Performance & Numerical Parity (1,000 Random Poses + 5,000 Cycles)
 
-> **Window focus required:** Keyboard shortcuts only take effect when the **active 3D viewer window** (MuJoCo viewer or RaiSim Rayrai window) has keyboard focus — click inside the 3D window first. When the terminal has focus, type `HANG ON|OFF|UP|DOWN|STRONGER|WEAKER`.
+| Backend / Target | Mean Latency | P99 Latency | Speedup vs NumPy | Max `|Δq_S|` vs x86 Vendor |
+| :--- | :---: | :---: | :---: | :---: |
+| **Jetson AGX Thor (`aarch64` C++17 `sptlib_python`)** | **`5.30 µs`** | **`5.29 µs`** | **`29.6×`** | **`8.89e-07 rad`** |
+| x86_64 Vendor `sptlib_python` | `22.85 µs` | `25.10 µs` | `6.9×` | baseline (`0.0`) |
+| Pure Python / NumPy Fallback | `156.76 µs` | `172.40 µs` | `1.0×` | `1.55e-15 rad` (vs C++17) |
 
-| Action | 3D Viewer Hotkeys (MuJoCo & Rayrai) | Notes |
+- **Hardware-Aligned Safety**: Enforces non-finite / out-of-workspace rejection and `±50 Nm` parallel motor pair clamping (`clamp_parallel_ankle_torque` in `sdk/common/torque_limiter.py`).
+- **Rebuild from source on any `aarch64` board** (Jetson Thor / Orin, Python 3.10–3.12):
+  ```bash
+  bash scripts/build_sptlib_aarch64.sh
+  ```
+
+---
+
+## Research Telemetry & Visualizers
+
+Xmimic SDK3 follows a **Data-First Architecture**: every run of `rl_control_node.py` (hardware/sim), `scripts/robot_telemetry_probe.py`, and `scripts/scalebfm_hil_sim.py` **automatically saves 50 Hz monotonic-clock-synchronized numerical logs to `output/<run>/` by default** — independent of whether any UI is open.
+
+### 1. Default Saved Datasets (Ready for Papers & Secondary Analysis)
+
+| Run Type | Default Files Saved (`output/<run>/`) | Key Signals Included |
 | :--- | :--- | :--- |
-| Enable suspension | `F9` / `9` / `Insert` (or `↑` when released) | Engages virtual elastic support (`ENABLED`) |
-| Lift / lower robot | `↑` / `↓` (`PageUp`/`PageDown`, `7`/`8`, `KP7`/`KP9` & `KP1`/`KP3`) | Adjusts target suspension height by `±0.05 m` per press |
-| One-key release | `F10` / `0` / `Delete` | Immediately disables suspension support (`RELEASED (OFF)`) |
-| Toggle enable / release | `H` / `KP0` / `KP5` | Toggles between `ENABLED` and `RELEASED (OFF)` |
-| Increase / decrease stiffness | `.` / `KP+` (`KP8`/`KP6`) and `,` / `KP-` (`KP2`/`KP4`) | Adjusts spring stiffness (`N/m`); dropping below `65 N/m` auto-releases (`-`/`=` remain free for MuJoCo sim speed) |
-
-- **Status feedback:** MuJoCo's top-left HUD overlay displays `Suspension: ENABLED (z=...m, k=...N/m)` or `RELEASED (OFF)` with key hints; Rayrai displays live sling status in the window title, renders a 3D green tether, and provides interactive ImGui sliders (plus `Space` to pause and `R` to reset).
-
----
-
-## CLI Reference
-
-| Command | Purpose |
-| :--- | :--- |
-| `./xrobot3 run` | Launch local simulation (`--interface lo`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`) |
-| `./xrobot3 check` | Verify Python environment, ROS 2 messages, torque limiter, and 29-DoF ONNX / `deploy.json` / URDF contracts |
-| `./xrobot3 diagnose` | Inspect ROS 2, GPU power/thermals, DDS NICs, default MuJoCo, and optional RaiSim readiness (`--json`, `--strict-raisim`) |
-| `./xrobot3 interfaces` | List local IPv4 network interfaces for FastRTPS DDS transport |
-| `./xrobot3 sync` | Update SDK files from `main` with progress bar (git or tarball archive; `--reinstall`, `--tarball`, `--dry-run`) |
-| `./xrobot3 deploy --host USER@ROBOT` | Sync workspace over `rsync` (with progress/ETA) and run `install.sh` on the robot |
-| `./xrobot3 upload --host USER@ROBOT` | Fast code-only `rsync` to the robot without re-running `install.sh` |
-| `./xrobot3 body --host USER@ROBOT [--stop]` | Start or stop the onboard `body_control` real-time ROS 2 driver |
-| `./xrobot3 remote --host USER@ROBOT` | Start onboard SDK control session over SSH |
-
-Key `./xrobot3 run` simulation flags: `--physics {mujoco,raisim}` (default `mujoco`), `--mujoco-version {4.0,3.3.7}` (default `4.0`), `--raisim-renderer {rayrai,tcp}` (default `rayrai`), `--headless`, `--seconds N`, `--domain ID`, `--dry-run`.
-
----
-
-## Optional: Installing RaiSim + Rayrai (`--physics raisim`)
-
-> **Decoupled by design:** RaiSim is strictly **optional**. Without `raisim2Lib` or an activation key, `./xrobot3 run --interface lo` (`--physics mujoco`), `./xrobot3 check`, `./xrobot3 diagnose`, and hardware control all operate normally with zero RaiSim dependencies. Invoking `--physics raisim` when unconfigured exits immediately with setup instructions and a `--physics mujoco` fallback command.
-
-1. **Install build dependencies** (Ubuntu 22.04 / 24.04):
-   ```bash
-   sudo apt-get update && sudo apt-get install -y cmake g++ libeigen3-dev libsdl2-dev python3-venv
-   ```
-2. **Clone `raisim2Lib` and build `raisimPy` + `rayrai`** (in its own `.venv` so Python 3.12 bindings stay isolated from ROS 2 Humble Python 3.10):
-   ```bash
-   git clone https://github.com/BenHuHuan/raisim2Lib.git ../raisim2Lib
-   cd ../raisim2Lib
-   python3 -m venv .venv && source .venv/bin/activate
-   pip install numpy
-   source ./raisim_env.sh
-   cmake -S . -B build-py -DCMAKE_BUILD_TYPE=Release -DRAISIM_EXAMPLE=ON -DRAISIM_PY=ON
-   cmake --build build-py --parallel
-   ```
-   > Auto-discovery checks `$RAISIM2LIB_ROOT`, sibling `../raisim2Lib`, and `~/raisim2Lib` (supporting both `build-py/raisimPy` and `build/raisimPy`, as well as upstream `raisimTech/raisim2Lib`). Set `export RAISIM2LIB_ROOT=/path/to/raisim2Lib` if installed elsewhere.
-3. **Install your RaiSim activation key (`activation.raisim`)**:
-   - Request a free Academic or Trial key from the [RaiSim License Request Form](https://forms.gle/4bcS2GByKYdeKxmn7).
-   - Save the file to `~/.raisim/activation.raisim` (or set `export RAISIM_ACTIVATION_KEY=/path/to/activation.raisim`).
-4. **Verify and launch**:
-   ```bash
-   ./xrobot3 diagnose
-   ./xrobot3 run --interface lo --physics raisim
-   ```
-
----
-
-## Research-Grade Telemetry Logging & Visualizers
-
-Xmimic SDK3 uses a **data-first logging architecture**: every control run (`rl_control_node.py`), read-only hardware probe (`scripts/robot_telemetry_probe.py`), and ScaleBFM HIL simulation (`scripts/scalebfm_hil_sim.py`) **automatically records synchronized 50 Hz numerical data to disk by default** (`output/<run>/`). Both the Web Cockpit and Terminal TUI sit purely on top of this underlying data layer and never alter robot control.
-
-### Recorded Artifacts per Run (Secondary-Processing Ready)
-- **Robot / Control / Probe Runs**:
-  - `synced_telemetry.npz`: 50 Hz monotonic-clock-aligned NumPy arrays for all 31 motors (`pos_rad`, `vel_rad_s`, `rpm`, `current_a`, `temp_c`, `mos_temp_c`, `error`), IMU (`quat_wxyz`, `euler_rad`, `ang_vel_rad_s`, `lin_acc_m_s2`), parallel-ankle serial states, SLAM pose, 6-branch power board, SBUS, per-channel arrival age (`age_ms`) & hardware ROS timestamps (`ros_stamp_ns`), plus SDK targets (`fsm_state_name`, `cmd_q_d_s`, `cmd_q_d_p`, `cmd_tau_d_p`, `policy_infer_ms`).
-  - `synced_summary.csv` & `meta.json`: PlotJuggler/Pandas-ready CSV and full self-describing schema + clock-skew audit.
-- **ScaleBFM HIL Runs**:
-  - `hil_telemetry.npz`, `hil_summary.csv`, `hil_summary.json`: 50 Hz `t_s`, `q_obs_29`, `qd_obs_29`, `q_des_29`, `tau_cmd_29`, `ankle_parallel_cmd_4`, `pelvis_quat_wxyz`, `tilt_deg`, `policy_step_ms`, `ankle_us`.
+| **Control / Hardware / Probe** | `synced_telemetry.npz`<br>`synced_summary.csv`<br>`meta.json` | 31 motors (`pos`, `vel`, `rpm`, `curr`, `temp`, `mos`, `err`), IMU (`quat`, `euler`, `gyro`, `acc`), parallel ankles, SLAM pose, 6-branch power board, SBUS, per-topic `age_ms` & raw `ros_stamp_ns`, SDK commands (`fsm_state_name`, `cmd_q_d_s`, `cmd_tau_d_p`, `policy_infer_ms`) |
+| **ScaleBFM HIL Simulation** | `hil_telemetry.npz`<br>`hil_summary.csv`<br>`hil_summary.json` | `t_s`, `q_obs_29`, `qd_obs_29`, `q_des_29`, `tau_cmd_29`, `ankle_parallel_cmd_4`, `pelvis_quat_wxyz`, `tilt_deg`, `policy_step_ms`, `ankle_us`, `joint_names_29` |
 
 ```python
-# Secondary research post-processing (zero ROS 2 required)
+# Secondary research post-processing — zero ROS 2 required
 import sys; sys.path.insert(0, "sdk")
 from common.telemetry_dataset import load_telemetry_run
 
-run = load_telemetry_run("output/20261211_run")
-print(run.research_metrics())           # duration, Hz, jitter, tilt P95, tracking RMSE, peak current/MOS, energy Wh
-knee = run.motor_series("l_knee")       # synced 1D NumPy arrays: t_s, pos_rad, rpm, current_a, mos_temp_c, cmd_q_d_s
+run = load_telemetry_run("output/20261211_181100_scalebfm_hil")
+print(run.research_metrics())      # effective_hz, dt_jitter_ms, tilt_deg_p95, joint_tracking_rmse_rad, energy_wh, ...
+knee = run.motor_series("l_knee")  # synchronized 1D NumPy arrays: t_s, pos_rad, rpm, current_a, mos_temp_c, cmd_q_d_s
 ```
 
+### 2. Launching the Decoupled Read-Only Visualizers
+
 ```bash
-# Live Swiss High-Design Web Cockpit (strictly read-only, default port 8766)
+# Start read-only onboard telemetry probe + Swiss Web Cockpit (:8766)
 python3 scripts/robot_telemetry_probe.py --web --port 8766
 
-# Live Claude-Code Dark Terminal TUI (wired Ethernet or Wi-Fi hotspot, zero ROS 2 on laptop)
+# Launch Claude-Code Dark Terminal TUI over Ethernet or Wi-Fi (no ROS 2 needed on laptop)
 python3 scripts/telemetry_tui.py --url http://192.168.41.1:8766 --hz 5
 
-# Inspect ANY saved research log offline in TUI or export quantitative JSON metrics
+# Inspect any saved .npz log offline in TUI or dump JSON research metrics
 python3 scripts/telemetry_tui.py --replay output/<run_dir>
 python3 scripts/telemetry_tui.py --metrics output/<run_dir>
 ```
 
-#### Swiss High-Design Web Cockpit (`telemetry_dashboard.py`)
-Sculpted 31-DoF MuJoCo-capsule CAD twin (14 true mechanical joint sockets), Braun watch-dial horizon & parallel-ankle gauges, explicit X-timestamp / Y-value 8-trace oscilloscope, 4-mode multi-channel plot (`Attitude / Gyro ω / Ankles / Load-Sync`), 1-click `SWISS / DARK` toggle, and wireless `.npz/.csv` backhaul:
-
-![Swiss High-Design Web Cockpit](docs/assets/web_cockpit_swiss.png)
-
-#### Claude-Code Dark High-Contrast Terminal TUI (`telemetry_tui.py`)
-Clean 14-node connected skeleton (aggregating all 31 DoFs without visual clutter) paired with a 2×4 Unicode Braille multi-trace coordinate oscilloscope (explicit left Y-axis numeric ticks + bottom X-axis timestamps), 4 switchable presets (`[c]`), and 4 lossless tabs (`1:Cockpit`, `2:Motors`, `3:Sync`, `4:Power`):
-
-![Claude-Code Dark Terminal TUI](docs/assets/terminal_tui_claude.png)
+- **Web Cockpit (`sdk/common/telemetry_dashboard.py`)**: Warm Braun/Swiss studio theme (1-click `SWISS / DARK`), sculpted 31-DoF capsule CAD twin mapped to all 14 mechanical joint sockets, Braun watch-dial attitude & ankles, 8-trace X-timestamp/Y-value oscilloscope with hover crosshair, 4-mode multi-channel plot, wireless `.npz/.csv` backhaul, and 5 lossless views (`1-5`).
+- **Terminal TUI (`sdk/common/telemetry_tui.py`)**: Claude-Code high-contrast dark theme, clean 14-node connected skeleton (aggregates all 31 motors by worst fault/heat/load), 2×4 Unicode Braille coordinate-axis multi-trace plotter (`[c]` trace presets, `[n]` norm/raw, `[b]` dot fallback, `[j/k]` joint cycle), zero external pip dependencies.
 
 ---
 
-## Parallel ScaleBFM, Jetson AGX Thor & Auto-HIL Simulation
+## ScaleBFM Teleop & Auto-HIL Simulation
 
-- **Zero-impact parallel module** (`--profile scalebfm`): Leaves default `SDK-A` / `DEXAMP` completely untouched (`scripts/check_scalebfm_decoupling.py` verifies zero cross-imports).
-- **Native `aarch64` C++17 Parallel Ankle Solver on Jetson AGX Thor** (`sdk/common/sptlib_cpp/`, `scripts/build_sptlib_aarch64.sh`): `5.30 µs` avg per call (29.6× faster than NumPy, `8.89e-7 rad` parity vs x86 vendor binary); ScaleBFM `v7_29000` TensorRT FP16 achieves `1.003 ms` median (`941 Hz`) on Thor.
-- **Auto-Detecting Wired/Wi-Fi Read-Only HIL Simulation**: Automatically probes `192.168.41.1:8766` → `192.168.41.2:8766` → `172.20.10.14:8766`, runs unmodified `FSMStateScaleBFM` + 500 Hz motor-firmware PD + real parallel-ankle FK/IK with hardware E-STOP interlock, and records `hil_telemetry.npz` by default:
+ScaleBFM is integrated as a **fully decoupled parallel profile (`--profile scalebfm`)** — default `SDK-A` / `DEXAMP` runs never import ScaleBFM or teleop packages (`scripts/check_scalebfm_decoupling.py`).
+
+- **Multi-Platform Inference (`sdk/policy/scalebfm/backend.py`)**: Automatic priority `TensorRT .engine` → `ORT TensorRT` → `ORT CUDA` → `ORT CPU` (measured **`1.003 ms` median / `941.1 Hz`** for ScaleBFM `v7_29000` FP16 on Jetson AGX Thor).
+- **XRoboToolkit PICO + Dual-Ankle Tracking**: Supports all 8 sparse-to-dense modes (`Pelvis-1` … `WholeBody-14`) with zero-quaternion/disconnected-controller guards and **L1/L2/L3 safety** (L1 ankle drop `7 → 2 → 7` hot-switch, L2 stale target freeze, L3 disconnect → `FIX` / excess tilt → `STOP`).
+- **Auto-Detecting Wired/Wi-Fi Read-Only HIL**: Probes `192.168.41.1:8766` → `192.168.41.2:8766` → `172.20.10.14:8766` → `127.0.0.1:8766`, seeds the simulator from live hardware telemetry with real hardware E-STOP interlock, runs unmodified `FSMStateScaleBFM` + 500 Hz motor-firmware PD + real parallel-ankle FK/IK, and **never transmits commands to real hardware**.
 
 ```bash
-# Auto-detect connected real robot board (read-only) -> 3D MuJoCo HIL sim
+# Auto-detect connected real robot board -> interactive 3D MuJoCo HIL sim
 ./xrobot3 run --profile scalebfm --hil auto
 
-# Fixed-action HIL verification (no PICO VR needed; bundled demo motions included)
+# Fixed-action HIL verification without PICO VR (using bundled demo motions)
 python3 scripts/scalebfm_hil_sim.py --hil auto --teleop file \
   --motion-npz sdk/policy/scalebfm/fixed_kneel_roundtrip.npz \
   --max-run-tilt 85 --viewer
+
+# Build FP16 TensorRT engine on Jetson AGX Thor / desktop GPU
+python3 scripts/build_scalebfm_engine.py --onnx sdk/policy/scalebfm/policy.onnx --fp16
 ```
 
-![ScaleBFM v7_29000 Real-Telemetry HIL Showcase](docs/assets/scalebfm_hil_showcase.png)
+<div align="center">
+  <img src="docs/assets/scalebfm_hil_showcase.png" alt="ScaleBFM v7_29000 Real-Telemetry HIL Showcase" />
+  <br /><sub><b>ScaleBFM v7_29000 Real-Hardware-Telemetry HIL</b> — Left: Walk &amp; Arm-Spread (<code>max_tilt=14.6°</code>) · Right: Stand → Double-Knee Kneel → Stand-Up (<code>max_tilt=66.8°</code>, 0 fallbacks)</sub>
+</div>
 
 ---
 
-## Project Structure
+## CLI & Terminal Reference
+
+### Unified CLI (`./xrobot3`)
+
+| Command | Purpose |
+| :--- | :--- |
+| `./xrobot3 run` | Launch sim (`--interface lo`), ScaleBFM HIL (`--profile scalebfm --hil auto`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`) |
+| `./xrobot3 check` | Verify Python env, ROS 2 msgs, torque limiter, and 29-DoF ONNX / `deploy.json` / URDF contracts |
+| `./xrobot3 diagnose` | Inspect ROS 2, GPU power/thermals, DDS NICs, MuJoCo, and optional RaiSim (`--json`, `--strict-raisim`) |
+| `./xrobot3 interfaces` | List local IPv4 interfaces for FastRTPS DDS |
+| `./xrobot3 sync` | Update SDK from `main` with progress bar (`--reinstall`, `--tarball`, `--dry-run`) |
+| `./xrobot3 deploy` / `upload` | Sync workspace to robot via `rsync` (`deploy` also runs `install.sh`) |
+| `./xrobot3 body` / `remote` | Start/stop onboard `body_control` (`--stop`) or attach SSH control session |
+
+### Interactive FSM Terminal Commands
+
+| Command | Action |
+| :--- | :--- |
+| `STOP` / `ZERO` / `FIX` | Hold current posture (`STOP`, startup default), move to zero (`ZERO`), or 2 s smooth standing (`FIX`) |
+| `SDK-A` / `FILTER` / `REF` | Run SDK-A policy (starts on safe `STAND` `50..240` slice); configure EMA smoothing or reference slice |
+| `WALK` / `VEL vx vy [wz]` | Run `DEXAMP` velocity locomotion policy and set target velocity (`m/s`, `rad/s`) |
+| `SCALEBFM` | Enter parallel ScaleBFM teleop state (when launched with `--profile scalebfm`) |
+| `HANG ON\|OFF\|UP\|DOWN\|STRONGER\|WEAKER` | *(Sim only)* Virtual elastic torso suspension |
+
+<details>
+<summary><b>Simulation Suspension Hotkeys (MuJoCo &amp; Rayrai)</b></summary>
+
+> Click inside the 3D viewer window first so keyboard focus is active.
+
+| Action | 3D Viewer Hotkeys | Notes |
+| :--- | :--- | :--- |
+| Enable / Release | `F9` / `9` / `Insert` · `F10` / `0` / `Delete` | `H` / `KP0` / `KP5` toggles enabled/released |
+| Lift / Lower (`±0.05 m`) | `↑` / `↓` (`PageUp`/`PageDown`, `7`/`8`) | Adjusts target sling height |
+| Stiffness (`N/m`) | `.` / `KP+` and `,` / `KP-` | Dropping below `65 N/m` auto-releases |
+
+</details>
+
+<details>
+<summary><b>Optional: Installing RaiSim + Rayrai (<code>--physics raisim</code>)</b></summary>
+
+RaiSim is strictly optional; omitting it never affects MuJoCo or real-hardware runs.
+
+```bash
+sudo apt-get update && sudo apt-get install -y cmake g++ libeigen3-dev libsdl2-dev python3-venv
+git clone https://github.com/BenHuHuan/raisim2Lib.git ../raisim2Lib
+cd ../raisim2Lib && python3 -m venv .venv && source .venv/bin/activate && pip install numpy
+source ./raisim_env.sh
+cmake -S . -B build-py -DCMAKE_BUILD_TYPE=Release -DRAISIM_EXAMPLE=ON -DRAISIM_PY=ON
+cmake --build build-py --parallel
+```
+Save your free Academic/Trial `activation.raisim` key ([request form](https://forms.gle/4bcS2GByKYdeKxmn7)) to `~/.raisim/activation.raisim` (or set `RAISIM_ACTIVATION_KEY`), then run `./xrobot3 run --interface lo --physics raisim`.
+
+</details>
+
+<details>
+<summary><b>Repository Structure</b></summary>
 
 ```text
 Xrobot3/
-├── xrobot3                     # Main CLI wrapper (auto-bootstraps .venv & env.sh)
-├── cli.py                      # Unified CLI (run, check, diagnose, sync, deploy, upload, body, remote, interfaces)
-├── network.py                  # IPv4 NIC discovery & FastRTPS DDS XML profile generator
-├── env.sh / install.sh         # Auto-detecting ROS 2 Humble/Jazzy environment installer
+├── xrobot3 / cli.py / network.py            # Unified CLI wrapper, FastRTPS DDS NIC discovery
+├── env.sh / install.sh                      # ROS 2 Humble/Jazzy & x86_64/aarch64 installer
 ├── scripts/
-│   ├── setup_mujoco4_dev.sh    # MuJoCo 4.0 (.venv-mj4) source/wheel builder
-│   ├── check_onboard_terminal.py
-│   ├── check_sim_suspension.py
-│   └── check_raisim_backend.py # Offline & decoupling tests for RaiSim + diagnose
+│   ├── build_sptlib_aarch64.sh              # Native C++17 aarch64 parallel ankle wheel builder
+│   ├── build_scalebfm_engine.py             # TensorRT FP16/FP32 engine builder (Thor / Orin / GPU)
+│   ├── scalebfm_hil_sim.py                  # Auto-detecting wired/Wi-Fi read-only HIL simulator
+│   ├── robot_telemetry_probe.py             # Read-only ROS 2 telemetry blackbox + Web/TUI server
+│   ├── telemetry_tui.py                     # Standalone live + offline (--replay / --metrics) TUI
+│   ├── setup_mujoco4_dev.sh                 # MuJoCo 4.0 (.venv-mj4) builder
+│   └── check_*.py                           # Decoupling, FSM, suspension & RaiSim test suites
 ├── sdk/
-│   ├── rl_control_node*.py     # 50 Hz SDK control nodes (hardware & simulation)
-│   ├── FSM/                    # 5-state FSM (STOP / ZERO / FIX / SDK-A / WALK)
-│   ├── common/                 # Torque limiter, robot interface, terminal & WebSocket console
-│   ├── config/                 # Hardware & simulation YAML configs (50 Hz, STAND default)
-│   ├── local_setup/            # Contract verifier (check_sdk_a_hardware.py) & diagnostics (diagnose.py)
+│   ├── rl_control_node*.py                  # 50 Hz SDK control nodes (auto-records 50 Hz telemetry)
+│   ├── FSM/                                 # 5-state FSM + parallel ScaleBFM state
+│   ├── common/
+│   │   ├── parallel_ankle.py                # Cross-arch ankle wrapper (C++17 -> NumPy fallback)
+│   │   ├── sptlib_cpp/                      # Open-source C++17 parallel ankle solver source
+│   │   ├── torque_limiter.py                # 29-joint + ±50 Nm parallel ankle pair torque limiter
+│   │   ├── telemetry_recorder.py            # 50 Hz monotonic-clock research blackbox recorder
+│   │   ├── telemetry_dataset.py             # Zero-dep secondary post-processing & replay loader
+│   │   ├── telemetry_dashboard.py           # Swiss High-Design Web Cockpit (HTTP + Delta SSE)
+│   │   ├── telemetry_tui.py                 # Claude-Code Dark Braille Terminal TUI
+│   │   └── hil_telemetry_bridge.py          # Auto-detecting wired/Wi-Fi read-only HIL bridge
+│   ├── lib/24/                              # Prebuilt x86_64 & aarch64 wheels (bodyctrl_msgs, sptlib)
+│   ├── config/                              # Hardware, sim, Thor onboard/companion & Orin YAMLs
+│   ├── teleop/                              # XRoboToolkit PICO + dual-ankle + Direct-SE3 / Mink-IK
 │   └── policy/
-│       ├── sdk_a_to/           # SDK-A ONNX, deploy.json, JitterMonitor, RenderBridge & RaiSim bridge/worker/URDF
-│       ├── dex_amp/            # DEXAMP velocity locomotion policy
-│       └── fix/                # Fixed standing posture targets & PD gains
-├── xmujoco/                    # MuJoCo simulator view & async DDS bridge
-├── assets/                     # Tiangong 29-DoF MJCF scenes & STL/OBJ meshes
-└── docs/                       # Engineering & handoff notes
+│       ├── scalebfm/                        # Parallel ScaleBFM FSM, TRT/ORT backend, HIL sim & demo npz
+│       ├── sdk_a_to/                        # SDK-A ONNX, deploy.json, JitterMonitor & RaiSim bridge
+│       ├── dex_amp/                         # DEXAMP velocity locomotion policy
+│       └── fix/                             # Standing posture PD targets
+├── xmujoco/ & assets/                       # Tiangong 3 MuJoCo viewer, DDS bridge & MJCF/STL assets
+└── docs/assets/                             # README visual showcase screenshots
 ```
+
+</details>
 
 ---
 
-## Verification & Safety Notes
+## Verification & Hardware Safety
 
-Recommended pre-release verification suite:
+Run the full pre-merge verification suite before deploying changes:
 
 ```bash
-# 1. Contract verification & full environment diagnostics
 ./xrobot3 check
 ./xrobot3 diagnose
-
-# 2. Offline FSM (25 transitions), suspension hotkeys, and RaiSim decoupling checks
-source env.sh && python scripts/check_onboard_terminal.py
+python3 scripts/check_scalebfm_decoupling.py      # 6/6 decoupling, ankle parity, PICO & FSM L1/L2/L3 tests
+source env.sh && python3 scripts/check_onboard_terminal.py
 .venv-mj4/bin/python scripts/check_sim_suspension.py
 .venv-mj4/bin/python scripts/check_raisim_backend.py
-
-# 3. SDK updater & headless simulation smoke tests
-./xrobot3 sync --dry-run
-./xrobot3 run --interface lo --physics mujoco --headless --seconds 5
-./xrobot3 run --interface lo --physics mujoco --mujoco-version 3.3.7 --headless --seconds 4
+./xrobot3 run --interface lo --headless --seconds 5
 ```
 
-- Per-run logs, `live_status.json`, trajectories (`trace.npz`), and `"jitter"` summaries are saved under `output/`.
-- **Simulation passing does not guarantee hardware safety.** Before running on physical hardware, always verify joint feedback signs/offsets, DDS domain (`0` vs `174`), network interface, emergency stop readiness, and effort limits in [deploy.json](sdk/policy/sdk_a_to/deploy.json).
-- Third-party upstream repositories and pinned commits are recorded in [UPSTREAM.json](UPSTREAM.json).
+> **Safety Notice**: Passing simulation does **not** guarantee physical hardware safety. Before enabling motor torque on Tiangong 3, always verify joint feedback signs/offsets, DDS domain (`0` hardware vs `174` sim), physical/remote E-STOP readiness, battery state, and effort bounds in [deploy.json](sdk/policy/sdk_a_to/deploy.json). Upstream dependencies and pinned commits are documented in [UPSTREAM.json](UPSTREAM.json).
