@@ -38,7 +38,7 @@ if [[ "$ARCH" == "x86_64" ]]; then
         fi
     done
 elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
-    echo "Detected $ARCH (Jetson Thor/Orin): using pure-NumPy parallel ankle solver (sdk/common/parallel_ankle.py) and system/xos ROS 2 bodyctrl_msgs."
+    echo "Detected $ARCH (Jetson Thor/Orin): will install native C++17 aarch64 sptlib_python wheel (with pure-NumPy fallback) and use /opt/humanoid/install bodyctrl_msgs."
 else
     echo "Unsupported CPU architecture: $ARCH" >&2
     exit 1
@@ -98,7 +98,16 @@ if ! venv_ready; then
     fi
     "$UV" pip install --python .venv/bin/python -r requirements.txt
     if [[ "$ARCH" == "x86_64" ]]; then
-      "$UV" pip install --python .venv/bin/python sdk/lib/$ROS_LIB/sptlib_python*.whl
+      "$UV" pip install --python .venv/bin/python sdk/lib/$ROS_LIB/sptlib_python*x86_64.whl
+    elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+      PY_TAG="${PYTHON_TARGET//./}"
+      AARCH_WHL="sdk/lib/$ROS_LIB/sptlib_python-0.1.0-cp${PY_TAG}-cp${PY_TAG}-linux_aarch64.whl"
+      if [[ ! -f "$AARCH_WHL" && -x scripts/build_sptlib_aarch64.sh ]]; then
+        bash scripts/build_sptlib_aarch64.sh "sdk/lib/$ROS_LIB" || true
+      fi
+      if [[ -f "$AARCH_WHL" ]]; then
+        "$UV" pip install --python .venv/bin/python "$AARCH_WHL"
+      fi
     fi
   else
     # Fallback to python3 -m venv if uv is not available
@@ -111,7 +120,16 @@ if ! venv_ready; then
     .venv/bin/pip install --upgrade pip
     .venv/bin/pip install -r requirements.txt
     if [[ "$ARCH" == "x86_64" ]]; then
-      .venv/bin/pip install sdk/lib/$ROS_LIB/sptlib_python*.whl
+      .venv/bin/pip install sdk/lib/$ROS_LIB/sptlib_python*x86_64.whl
+    elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+      PY_TAG="${PYTHON_TARGET//./}"
+      AARCH_WHL="sdk/lib/$ROS_LIB/sptlib_python-0.1.0-cp${PY_TAG}-cp${PY_TAG}-linux_aarch64.whl"
+      if [[ ! -f "$AARCH_WHL" && -x scripts/build_sptlib_aarch64.sh ]]; then
+        bash scripts/build_sptlib_aarch64.sh "sdk/lib/$ROS_LIB" || true
+      fi
+      if [[ -f "$AARCH_WHL" ]]; then
+        .venv/bin/pip install "$AARCH_WHL"
+      fi
     fi
   fi
   relocate_venv
