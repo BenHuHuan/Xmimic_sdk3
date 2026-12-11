@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 
-EVENTS = {'STOP': 'stop', 'ZERO': 'init_pose', 'SDK-A': 'run_policy', 'SDK_A': 'run_policy', 'WALK': 'walk', 'FIX': 'fix', 'FIXSTAND': 'fix', 'STAND': 'fix'}
+EVENTS = {'STOP': 'stop', 'ZERO': 'init_pose', 'SDK-A': 'run_policy', 'SDK_A': 'run_policy', 'SCALEBFM': 'scalebfm', 'BFM': 'scalebfm', 'WALK': 'walk', 'FIX': 'fix', 'FIXSTAND': 'fix', 'STAND': 'fix'}
 REF_PRESETS = {'STAND': (50, 240, 'STAND'), 'DANCE': (250, 430, 'DANCE'), 'FULL': (0, 6573, 'FULL')}
 FILTER_PRESETS = {'LIGHT': 0.50, 'MED': 0.35, 'DEFAULT': 0.35, 'STRONG': 0.25}
 
@@ -48,6 +48,18 @@ def parse_terminal_command(text):
                 raise ValueError('Reference frame range must satisfy 0 <= start <= end <= 6573')
             return 'terminal_ref',(start,end,f'{start}..{end}')
         raise ValueError('Usage: REF STAND | DANCE | FULL | <start_frame> <end_frame>')
+    if parts and parts[0].upper() == 'BFMMODE':
+        if len(parts) != 2:
+            raise ValueError('Usage: BFMMODE <0..7> (0=Pelvis-1, 2=VR-3, 3=UMI-4, 4=VR-5, 7=WholeBody-14)')
+        try:
+            mode_idx = int(parts[1])
+        except ValueError:
+            raise ValueError('BFMMODE expects an integer 0..7')
+        if not (0 <= mode_idx <= 7):
+            raise ValueError('BFMMODE must be in 0..7')
+        return 'terminal_bfm_mode', mode_idx
+    if parts and parts[0].upper() == 'CALIB':
+        return 'terminal_bfm_calib', 1
     if parts and parts[0].upper() == 'VEL':
         if len(parts) not in (3,4): raise ValueError('Usage: VEL vx vy [wz]')
         values=[float(x) for x in parts[1:]]

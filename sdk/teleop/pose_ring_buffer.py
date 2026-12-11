@@ -1,0 +1,207 @@
+"""Thread-safe monotonic ring buffer with vectorized SLERP for causal ScaleBFM teleop.
+
+Implements ScaleBridge's causal lookahead strategy:
+  Given future_idx = [0, 1, 2, 3, 4, 10] and policy_dt = 0.02s (200ms lookahead),
+  queries [t_now - 0.20, t_now - 0.18, ..., t_now - 0.12, t_now] so the policy
+  receives exact, zero-extrapolation future human motion while keeping the 50 Hz
+  control loop O(K) and lock-light (< 0.05 ms).
+"""
+
+from __future__ import annotations
+
+import bisect
+import threading
+import time
+from typing import Optional, Sequence, Tuple
+
+import numpy as np
+
+from .protocol import ReferencePoseFrame
+
+
+def batch_slerp_wxyz(q0: np.ndarray, q1: np.ndarray, u: float) -> np.ndarray:
+    """Vectorized shortest-arc SLERP for wxyz quaternions of shape (B, 4)."""
+    dot = np.sum(q0 * q1, axis=-1, keepdims=True)
+    q1_adj = np.where(dot < 0.0, -q1, q1)
+    dot_abs = np.clip(np.abs(dot), 0.0, 1.0)
+
+    close = dot_abs > 0.9995
+    theta = np.arccos(dot_abs)
+    sin_theta = np.sin(theta)
+    sin_safe = np.where(sin_theta < 1e-12, 1.0, sin_theta)
+    a = np.sin((1.0 - u) * theta) / sin_safe
+    b = np.sin(u * theta) / sin_safe
+    q_slerp = a * q0 + b * q1_adj
+
+    q_lerp = (1.0 - u) * q0 + u * q1_adj
+    q_lerp = q_lerp / np.linalg.norm(q_lerp, axis=-1, keepdims=True).clip(min=1e-12)
+
+    out = np.where(close, q_lerp, q_slerp)
+    out = out / np.linalg.norm(out, axis=-1, keepdims=True).clip(min=1e-12)
+    return out.astype(np.float32)
+
+
+class PoseRingBuffer:
+    """Fixed-capacity thread-safe ring buffer for 14-body reference poses."""
+
+    def __init__(self, max_frames: int = 2000, num_bodies: int = 14):
+        self.max_frames = int(max_frames)
+        self.num_bodies = int(num_bodies)
+        self._lock = threading.Lock()
+        self._ts = np.zeros(self.max_frames, dtype=np.float64)
+        self._pos = np.zeros((self.max_frames, self.num_bodies, 3), dtype=np.float32)
+        self._quat = np.zeros((self.max_frames, self.num_bodies, 4), dtype=np.float32)
+        self._quat[..., 0] = 1.0
+        self._valid = np.zeros((self.max_frames, self.num_bodies), dtype=bool)
+        self._size = 0
+        self._head = 0
+        self._total_written = 0
+        self._source_name = "unknown"
+
+    def clear(self) -> None:
+        with self._lock:
+            self._size = 0
+            self._head = 0
+
+    def append(
+        self,
+        t_mono: float,
+        pos: np.ndarray,
+        quat_wxyz: np.ndarray,
+        valid_mask: np.ndarray,
+        source_name: str = "unknown",
+    ) -> None:
+        pos_f = np.asarray(pos, dtype=np.float32)
+        quat_f = np.asarray(quat_wxyz, dtype=np.float32)
+        valid_b = np.asarray(valid_mask, dtype=bool)
+        if pos_f.shape != (self.num_bodies, 3) or quat_f.shape != (self.num_bodies, 4):
+            raise ValueError(f"Expected ({self.num_bodies},3)/(4), got {pos_f.shape}/{quat_f.shape}")
+        if not (np.isfinite(pos_f).all() and np.isfinite(quat_f).all()):
+            return
+        qn = np.linalg.norm(quat_f, axis=-1, keepdims=True).clip(min=1e-8)
+        quat_f = quat_f / qn
+
+        with self._lock:
+            # Enforce strictly non-decreasing monotonic timestamps
+            if self._size > 0:
+                last_idx = (self._head - 1) % self.max_frames
+                if t_mono <= self._ts[last_idx]:
+                    t_mono = self._ts[last_idx] + 1e-6
+            idx = self._head
+            self._ts[idx] = float(t_mono)
+            self._pos[idx] = pos_f
+            self._quat[idx] = quat_f
+            self._valid[idx] = valid_b
+            self._head = (idx + 1) % self.max_frames
+            if self._size < self.max_frames:
+                self._size += 1
+            self._total_written += 1
+            self._source_name = source_name
+
+    def latest(self) -> Optional[ReferencePoseFrame]:
+        with self._lock:
+            if self._size == 0:
+                return None
+            idx = (self._head - 1) % self.max_frames
+            return ReferencePoseFrame(
+                t_mono=float(self._ts[idx]),
+                body_pos_w=self._pos[idx].copy(),
+                body_quat_wxyz=self._quat[idx].copy(),
+                valid_mask=self._valid[idx].copy(),
+                source_name=self._source_name,
+            )
+
+    def stats(self, now_mono: Optional[float] = None) -> Tuple[int, float, float, int]:
+        """Return (size, frame_age_s, buffer_span_s, total_written)."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            if self._size == 0:
+                return 0, float("inf"), 0.0, self._total_written
+            newest = (self._head - 1) % self.max_frames
+            oldest = (self._head - self._size) % self.max_frames
+            age = max(0.0, now - float(self._ts[newest]))
+            span = max(0.0, float(self._ts[newest] - self._ts[oldest]))
+            return self._size, age, span, self._total_written
+
+    def _ordered_indices_and_ts_unlocked(self) -> Tuple[np.ndarray, np.ndarray]:
+        if self._size < self.max_frames:
+            order = np.arange(self._size, dtype=np.int64)
+            return order, self._ts[: self._size]
+        order = np.concatenate(
+            (np.arange(self._head, self.max_frames, dtype=np.int64), np.arange(0, self._head, dtype=np.int64))
+        )
+        return order, self._ts[order]
+
+    def interpolate_batch(self, query_times: Sequence[float]) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Interpolate (pos, quat_wxyz) at each timestamp in query_times."""
+        qt = np.asarray(query_times, dtype=np.float64)
+        k = int(qt.shape[0])
+        with self._lock:
+            if self._size == 0:
+                return None
+            order, ts = self._ordered_indices_and_ts_unlocked()
+            newest_valid = self._valid[order[-1]].copy()
+            pos_out = np.empty((k, self.num_bodies, 3), dtype=np.float32)
+            quat_out = np.empty((k, self.num_bodies, 4), dtype=np.float32)
+            n = len(ts)
+            ts_list = ts.tolist()
+
+            for i, t in enumerate(qt):
+                if n == 1 or t <= ts[0]:
+                    idx0 = order[0]
+                    pos_out[i] = self._pos[idx0]
+                    quat_out[i] = self._quat[idx0]
+                elif t >= ts[-1]:
+                    idx1 = order[-1]
+                    pos_out[i] = self._pos[idx1]
+                    quat_out[i] = self._quat[idx1]
+                else:
+                    hi = bisect.bisect_right(ts_list, float(t))
+                    lo = hi - 1
+                    i0, i1 = order[lo], order[hi]
+                    denom = max(float(ts[hi] - ts[lo]), 1e-9)
+                    u = float(np.clip((t - ts[lo]) / denom, 0.0, 1.0))
+                    pos_out[i] = (1.0 - u) * self._pos[i0] + u * self._pos[i1]
+                    quat_out[i] = batch_slerp_wxyz(self._quat[i0], self._quat[i1], u)
+
+            return pos_out, quat_out, newest_valid
+
+    def query_causal_future(
+        self,
+        future_idx: Sequence[int],
+        policy_dt: float,
+        now_mono: Optional[float] = None,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
+        """Exact ScaleBridge causal lookahead query returning (pos, quat, time_offsets_sec, valid_mask, age_s)."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        fidx = [int(x) for x in future_idx]
+        max_offset = fidx[-1]
+        with self._lock:
+            if self._size == 0:
+                return None
+            newest_idx = (self._head - 1) % self.max_frames
+            latest_t = float(self._ts[newest_idx])
+            age_s = max(0.0, now - latest_t)
+
+        # Anchor window to min(now, latest_t) so slight network jitter doesn't stall the last frame
+        anchor_t = min(now, latest_t)
+        query_times = np.array(
+            [anchor_t - (max_offset - off) * policy_dt for off in fidx],
+            dtype=np.float64,
+        )
+        # Dynamic last-frame clamp matching ScaleBridge motion_tracking_xsens.py L74-78
+        if len(fidx) >= 2:
+            last_q = min(float(query_times[-1]), latest_t)
+            last_off = int((last_q - query_times[0]) // policy_dt)
+            last_off = int(np.clip(last_off, fidx[-2] + 1, max_offset))
+            query_times[-1] = query_times[0] + last_off * policy_dt
+            eff_offsets = fidx[:-1] + [last_off]
+        else:
+            eff_offsets = list(fidx)
+
+        res = self.interpolate_batch(query_times)
+        if res is None:
+            return None
+        pos_k, quat_k, valid_mask = res
+        time_offsets_sec = (np.asarray(eff_offsets, dtype=np.float32) * float(policy_dt))[:, None]
+        return pos_k, quat_k, time_offsets_sec, valid_mask, age_s

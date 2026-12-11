@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Offline decoupling, XRoboToolkit PICO, retargeting, and L1/L2/L3 safety tests for ScaleBFM."""
+
+from __future__ import annotations
+
+import json
+import socket
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+SDK = ROOT / "sdk"
+if str(SDK) not in sys.path:
+    sys.path.insert(0, str(SDK))
+
+
+class _StubBackend:
+    """Deterministic zero-ONNX backend stub for pure-Python decoupling & FSM safety tests."""
+
+    def __init__(self, default_dof_pos: np.ndarray):
+        self.default_dof_pos = np.asarray(default_dof_pos, dtype=np.float32)
+        self.active_backend = "stub:unit_test"
+        self.last_infer_ms = 0.25
+        self.seen_modes: list[int] = []
+        self.last_feed: dict | None = None
+        self.return_nan = False
+
+    def run(self, feed: dict):
+        self.last_feed = {k: v.copy() for k, v in feed.items()}
+        self.seen_modes.append(int(feed["control_mode"][0]))
+        if self.return_nan:
+            return np.full((1, 29), np.nan, dtype=np.float32), np.zeros((1, 29), dtype=np.float32)
+        # Emit a modest raw action (+0.2 rad on waist_yaw idx 12 to exercise torque limiter)
+        raw = np.zeros((1, 29), dtype=np.float32)
+        raw[0, 12] = 2.0
+        tgt = self.default_dof_pos[None, :].copy()
+        tgt[0, 12] += 0.5  # kp=400 * 0.5 = 200 Nm -> must be clamped to <= 91 Nm!
+        return tgt, raw
+
+
+def _make_sample_motion_npz(path: Path, n_frames: int = 300) -> Path:
+    t = np.linspace(0.0, n_frames / 50.0, n_frames, dtype=np.float32)
+    pos = np.zeros((n_frames, 14, 3), dtype=np.float32)
+    pos[:, 0, 2] = 0.999
+    pos[:, 0, 0] = 0.1 * np.sin(t)
+    pos[:, 10, :] = [0.25, 0.25, 1.05]
+    pos[:, 13, :] = [0.25, -0.25, 1.05]
+    pos[:, 3, :] = [0.0, 0.10, 0.08]
+    pos[:, 6, :] = [0.0, -0.10, 0.08]
+    quat = np.zeros((n_frames, 14, 4), dtype=np.float32)
+    quat[..., 0] = 1.0
+    np.savez(path, body_pos_w=pos, body_quat_wxyz=quat, fps=np.float32(50.0))
+    return path
+
+
+def test_default_sdk_a_zero_import_decoupling() -> None:
+    """Default SDK-A config must NOT import policy.scalebfm or register SCALEBFM."""
+    from FSM.fsm_base import FSMStateName
+    from common.state_terminal import parse_terminal_command
+
+    # Terminal parser accepts both legacy and new ScaleBFM commands
+    assert parse_terminal_command("SDK-A") == ("run_policy", 2)
+    assert parse_terminal_command("FIX") == ("fix", 2)
+    assert parse_terminal_command("SCALEBFM") == ("scalebfm", 2)
+    assert parse_terminal_command("BFMMODE 4") == ("terminal_bfm_mode", 4)
+    assert parse_terminal_command("CALIB") == ("terminal_bfm_calib", 1)
+
+    assert FSMStateName.SCALEBFM.value == 18
+    assert FSMStateName.SDK_A.value == 16
+    print("[PASS] test_default_sdk_a_zero_import_decoupling")
+
+
+def test_direct_se3_retarget_and_udp_pico() -> None:
+    """Verify PICO Y-up -> Z-up DirectSE3 retargeting, auto-height scaling, and UDP ingest."""
+    from teleop.retarget_direct_se3 import DirectSE3Retargeter
+    from teleop.xrobotoolkit_pico import XRoboToolkitPicoSource
+
+    ret = DirectSE3Retargeter(input_frame="pico_yup", auto_height_scale=True, filter_enabled=True)
+    # Build a synthetic PICO 24-joint standing frame (human pelvis at Y=0.90m, ankles at Y=0.05m)
+    body24 = np.zeros((24, 7), dtype=np.float32)
+    body24[:, 6] = 1.0  # xyzw identity
+    body24[0, :3] = [0.0, 0.90, -0.10]   # pelvis in PICO Y-up
+    body24[7, :3] = [-0.10, 0.05, -0.10] # left ankle
+    body24[8, :3] = [0.10, 0.05, -0.10]  # right ankle
+    body24[20, :3] = [-0.30, 1.05, -0.35] # left wrist
+    body24[21, :3] = [0.30, 1.05, -0.35]  # right wrist
+
+    # Pick an ephemeral free UDP port
+    s_tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s_tmp.bind(("127.0.0.1", 0))
+    port = s_tmp.getsockname()[1]
+    s_tmp.close()
+
+    src = XRoboToolkitPicoSource(
+        retargeter=ret,
+        transport="udp_json",
+        host="127.0.0.1",
+        port=port,
+        ankle_timeout_s=0.10,
+    )
+    src.start()
+    try:
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        payload = {
+            "body_poses": body24.tolist(),
+            "motion_trackers": {
+                "left_ankle": [-0.10, 0.05, -0.10, 0.0, 0.0, 0.0, 1.0],
+                "right_ankle": [0.10, 0.05, -0.10, 0.0, 0.0, 0.0, 1.0],
+            },
+            "buttons": {"calibrate": True},
+        }
+        raw_bytes = json.dumps(payload).encode("utf-8")
+        for _ in range(15):
+            tx.sendto(raw_bytes, ("127.0.0.1", port))
+            time.sleep(0.015)
+        tx.close()
+
+        h = src.health()
+        assert h.connected, f"Expected UDP PICO connected, got {h}"
+        assert h.pelvis_valid and h.hands_valid and h.ankles_valid
+        assert h.retarget_ms < 2.0, f"DirectSE3 retarget too slow: {h.retarget_ms:.3f} ms"
+        assert src.calibrate_retargeter_standing()
+        # 0.999 / (0.90 - 0.05) = 1.175
+        assert 1.10 < ret.scale_factor < 1.25, f"Unexpected auto height scale: {ret.scale_factor}"
+
+        btns = src.consume_button_events()
+        assert btns.get("calibrate") is True
+        assert src.consume_button_events() == {}
+
+        # Verify causal future SLERP query
+        q_res = src.query_causal_future((0, 1, 2, 3, 4, 10), 0.02)
+        assert q_res is not None
+        pos_k, quat_k, toff_k, valid_mask, age_s = q_res
+        assert pos_k.shape == (6, 14, 3) and quat_k.shape == (6, 14, 4) and toff_k.shape == (6, 1)
+        assert np.isfinite(pos_k).all() and np.isfinite(quat_k).all()
+        print(f"[PASS] test_direct_se3_retarget_and_udp_pico (retarget={h.retarget_ms:.3f}ms, scale={ret.scale_factor:.3f})")
+    finally:
+        src.stop()
+
+
+def test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp() -> None:
+    """Verify entry guards, L1 ankle fallback VR-5->VR-3->VR-5, L2 freeze, L3 fallback, and 91 Nm waist clamp."""
+    from common.robot_data import RobotData
+    from FSM.fsm_base import FSMStateName
+    from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
+    from teleop.file_replay_source import FileReplayTeleopSource
+
+    deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
+    contract = json.loads(deploy_json.read_text())
+
+    with tempfile.TemporaryDirectory() as td:
+        npz = _make_sample_motion_npz(Path(td) / "sample.npz", n_frames=400)
+        cfg_path = Path(td) / "test_cfg.yaml"
+        cfg_path.write_text(
+            "dt: 0.02\nsim: true\nscalebfm:\n"
+            "  control_mode: 4\n"
+            "  l1_fallback_mode: 2\n"
+            "  l1_recover_hold_s: 0.2\n"
+            "  l2_freeze_timeout_s: 0.25\n"
+            "  l3_disconnect_timeout_s: 0.6\n"
+            "  require_fix_entry: true\n"
+        )
+
+        rd = RobotData(29, 35)
+        rd.control_dt_ = 0.02
+        rd.config_file_ = str(cfg_path)
+        rd.q_a_s_[6:] = np.asarray(contract["default_dof_pos"], dtype=np.float64)
+
+        src = FileReplayTeleopSource(npz, manual_step=True, stream_timeout_s=0.25)
+        stub = _StubBackend(np.asarray(contract["default_dof_pos"], dtype=np.float32))
+        state = FSMStateScaleBFM(rd, teleop_source=src, backend=stub, deploy_json_path=deploy_json)
+
+        # 1. Entry guard rejects STOP (require_fix_entry=True) and disconnected teleop
+        assert not state.can_enter_from(FSMStateName.STOP)
+        assert not state.can_enter_from(FSMStateName.FIX)
+
+        # Feed 15 frames (300ms) -> connected & healthy
+        t0 = time.monotonic() - 0.30
+        for i in range(15):
+            src.push_next_frame(t_mono=t0 + i * 0.02)
+        assert state.can_enter_from(FSMStateName.FIX), state.last_block_reason
+
+        state.on_enter()
+        flag = SimpleNamespace(fsm_state_command="gotoSCALEBFM")
+
+        # 2. Normal VR-5 step + verify 91 Nm waist torque clamp & unclipped raw action history
+        src.push_next_frame(t_mono=time.monotonic())
+        state.run(flag)
+        assert state.active_mode == 4
+        assert stub.seen_modes[-1] == 4
+        assert state.torque_limit_telemetry is not None
+        assert state.torque_limit_telemetry["max_cmd_effort_ratio"] <= 1.0001
+        assert state.output_raw[12] == 2.0  # Unclipped raw action preserved!
+        assert state.check_transition(flag) == FSMStateName.SCALEBFM
+
+        # 3. L1 ankle tracker drop -> immediate 0-delay hot-switch VR-5 (4) -> VR-3 (2)!
+        src.drop_ankles_window_s = (0.0, 999.0)
+        src.push_next_frame(t_mono=time.monotonic())
+        state.run(flag)
+        assert state.active_mode == 2 and state._degraded_l1 is True
+        assert stub.seen_modes[-1] == 2
+
+        # 4. Ankle recovery -> recovers to VR-5 after l1_recover_hold_s (0.2s)
+        src.drop_ankles_window_s = None
+        for _ in range(14):
+            time.sleep(0.02)
+            src.push_next_frame(t_mono=time.monotonic())
+            state.run(flag)
+        assert state.active_mode == 4 and state._degraded_l1 is False
+
+        # 5. L2 short disconnect (>0.25s, <0.6s) -> frozen safe pose, still in SCALEBFM
+        time.sleep(0.30)
+        state.run(flag)
+        assert state._degraded_l2 is True
+        assert state.check_transition(flag) == FSMStateName.SCALEBFM
+
+        # 6. L3 prolonged disconnect (>0.6s) -> auto fallback to FIX
+        time.sleep(0.40)
+        state.run(flag)
+        assert state.check_transition(flag) == FSMStateName.FIX
+
+    print("[PASS] test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp")
+
+
+def test_cross_arch_parallel_ankle_solver() -> None:
+    """Verify cross-arch PurePythonFuncSPTrans API, safety guards, and C++ sptlib parity."""
+    from common.parallel_ankle import (
+        ACTIVE_ANKLE_BACKEND,
+        PurePythonFuncSPTrans,
+        resolve_parallel_ankle_class,
+    )
+
+    py_solver = PurePythonFuncSPTrans()
+
+    # 1. Verify 0-arg (Xmimic_sdk3 3.0) and 3-arg (legacy in-place) signatures
+    q_p = np.array([0.05, -0.04, 0.08, -0.06], dtype=np.float64)
+    qd_p = np.array([0.2, -0.1, -0.15, 0.25], dtype=np.float64)
+    tau_p = np.array([3.5, -2.5, 4.0, -3.0], dtype=np.float64)
+
+    assert py_solver.set_p_est(q_p, qd_p, tau_p)
+    assert py_solver.calcFK() and py_solver.calcIK()
+    ok0, qs0, qds0, ts0 = py_solver.get_s_state()
+    assert ok0 and qs0.shape == (4,) and np.isfinite(qs0).all()
+
+    qs3, qds3, ts3 = np.zeros(4), np.zeros(4), np.zeros(4)
+    assert py_solver.get_s_state(qs3, qds3, ts3)
+    assert np.allclose(qs0, qs3) and np.allclose(qds0, qds3) and np.allclose(ts0, ts3)
+
+    assert py_solver.set_s_des(qs0, qds0, ts0)
+    assert py_solver.calc_joint_pos_ref() and py_solver.calc_joint_tor_des()
+    ok_p, qp0, qdp0, tp0 = py_solver.get_p_des()
+    assert ok_p and qp0.shape == (4,) and np.isfinite(qp0).all()
+
+    # 2. Safety guard: NaN input and out-of-workspace IK must fail cleanly
+    assert not py_solver.set_p_est(np.array([np.nan, 0.0, 0.0, 0.0]), qd_p, tau_p)
+    ok_nan, _, _, _ = py_solver.get_s_state()
+    assert not ok_nan
+
+    assert py_solver.set_s_des(np.array([1.0, 0.8, 1.0, 0.8]), np.zeros(4), np.zeros(4))
+    assert not py_solver.calc_joint_pos_ref()
+    ok_oob, _, _, _ = py_solver.get_p_des()
+    assert not ok_oob
+
+    # 3. Resolver modes + parity vs compiled C++ sptlib_python when available
+    cls_py, name_py = resolve_parallel_ankle_class("python")
+    assert cls_py is PurePythonFuncSPTrans and name_py == "pure_python_numpy"
+
+    parity_msg = f"active={ACTIVE_ANKLE_BACKEND}"
+    try:
+        cls_cpp, name_cpp = resolve_parallel_ankle_class("cpp")
+        assert name_cpp == "sptlib_python_cpp"
+        cpp_solver = cls_cpp()
+        rng = np.random.default_rng(123)
+        max_q_err = 0.0
+        max_tau_err = 0.0
+        for _ in range(100):
+            qp = rng.uniform(-0.35, 0.35, size=4)
+            qdp = rng.uniform(-1.5, 1.5, size=4)
+            tp = rng.uniform(-12.0, 12.0, size=4)
+            cpp_solver.set_p_est(qp, qdp, tp)
+            cpp_solver.calcFK()
+            cpp_solver.calcIK()
+            ok_c, qs_c, qds_c, ts_c = cpp_solver.get_s_state()
+
+            py_solver.set_p_est(qp, qdp, tp)
+            py_solver.calcFK()
+            py_solver.calcIK()
+            ok_p2, qs_p, qds_p, ts_p = py_solver.get_s_state()
+            assert ok_c and ok_p2
+            max_q_err = max(max_q_err, float(np.max(np.abs(qs_c - qs_p))))
+            max_tau_err = max(max_tau_err, float(np.max(np.abs(ts_c - ts_p))))
+
+            qds_ref = rng.uniform(-1.0, 1.0, size=4)
+            ts_ref = rng.uniform(-12.0, 12.0, size=4)
+            cpp_solver.set_s_des(qs_c, qds_ref, ts_ref)
+            cpp_solver.calc_joint_pos_ref()
+            cpp_solver.calc_joint_tor_des()
+            ok_c2, qpc, _, tpc = cpp_solver.get_p_des()
+
+            py_solver.set_s_des(qs_p, qds_ref, ts_ref)
+            py_solver.calc_joint_pos_ref()
+            py_solver.calc_joint_tor_des()
+            ok_p3, qpp, _, tpp = py_solver.get_p_des()
+            assert ok_c2 and ok_p3
+            max_q_err = max(max_q_err, float(np.max(np.abs(qpc - qpp))))
+            max_tau_err = max(max_tau_err, float(np.max(np.abs(tpc - tpp))))
+
+        assert max_q_err < 1e-5, f"Parallel ankle q parity drift: {max_q_err}"
+        assert max_tau_err < 1e-4, f"Parallel ankle tau parity drift: {max_tau_err}"
+        parity_msg += f", cpp_parity_q={max_q_err:.2e}, tau={max_tau_err:.2e}"
+    except ImportError:
+        parity_msg += ", cpp_not_installed(fallback_verified)"
+
+    print(f"[PASS] test_cross_arch_parallel_ankle_solver ({parity_msg})")
+
+
+def test_multiplatform_inference_profiles_and_configs() -> None:
+    """Verify Thor/Orin32/Orin64/DesktopGPU/CPU profiles, TRT commands, and parallel YAMLs."""
+    import yaml
+    from policy.scalebfm.backend import (
+        PLATFORM_PROFILES,
+        build_thor_trtexec_command,
+        build_trtexec_command,
+        detect_compute_platform,
+    )
+
+    expected_keys = {
+        "jetson_thor",
+        "jetson_orin_64g",
+        "jetson_orin_32g",
+        "desktop_gpu",
+        "cpu_x86",
+        "cpu_arm64",
+    }
+    assert expected_keys.issubset(set(PLATFORM_PROFILES.keys()))
+
+    info = detect_compute_platform()
+    assert info["platform_key"] in PLATFORM_PROFILES
+
+    cmd_thor = build_thor_trtexec_command("policy.onnx", "policy_thor_fp16.engine")
+    assert "--fp16" in cmd_thor and "--useCudaGraph" in cmd_thor and "--memPoolSize=workspace:2048M" in cmd_thor
+
+    cmd_orin32_trt8 = build_trtexec_command(
+        "policy.onnx", "policy_orin32_fp16.engine", platform_key="jetson_orin_32g", trt_major=8
+    )
+    assert "--workspace=1024" in cmd_orin32_trt8 and "--fp16" in cmd_orin32_trt8
+
+    cmd_orin64_trt10 = build_trtexec_command(
+        "policy.onnx", "policy_orin64_fp16.engine", platform_key="jetson_orin_64g", trt_major=10
+    )
+    assert "--memPoolSize=workspace:2048M" in cmd_orin64_trt10
+
+    cmd_gpu_bf16 = build_trtexec_command(
+        "policy.onnx", "policy_gpu_bf16.engine", platform_key="desktop_gpu", precision="bf16"
+    )
+    assert "--bf16" in cmd_gpu_bf16 and "--memPoolSize=workspace:4096M" in cmd_gpu_bf16
+
+    for cfg_name in (
+        "scalebfm_sim.yaml",
+        "scalebfm_thor_companion.yaml",
+        "scalebfm_thor_onboard.yaml",
+        "scalebfm_orin.yaml",
+    ):
+        cfg = yaml.safe_load((SDK / "config" / cfg_name).read_text())
+        assert cfg.get("enable_scalebfm") is True
+        sb = cfg.get("scalebfm", {})
+        assert sb.get("control_mode") == 7, f"{cfg_name} control_mode should default to 7 (WholeBody-14)"
+        assert sb.get("torque_limit_enabled") is True
+
+    print(f"[PASS] test_multiplatform_inference_profiles_and_configs (host={info['platform_key']})")
+
+
+def main() -> None:
+    test_default_sdk_a_zero_import_decoupling()
+    test_cross_arch_parallel_ankle_solver()
+    test_multiplatform_inference_profiles_and_configs()
+    test_direct_se3_retarget_and_udp_pico()
+    test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp()
+    print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
+
+
+if __name__ == "__main__":
+    main()

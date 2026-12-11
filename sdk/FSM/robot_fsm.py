@@ -84,6 +84,9 @@ class RobotFSMImpl(RobotFSM):
         self.state_objects[FSMStateName.STOP] = FSMStateStop(self.robot_data_)
         self.state_objects[FSMStateName.ZERO] = FSMStateZero(self.robot_data_)
         self.state_objects[FSMStateName.FIX] = FSMStateFix(self.robot_data_)
+        if self.config.get("enable_scalebfm", False):
+            from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
+            self.state_objects[FSMStateName.SCALEBFM] = FSMStateScaleBFM(self.robot_data_)
         if self.config.get("sdk_a_only", False):
             self.state_objects[FSMStateName.SDK_A] = FSMStateSDKA(self.robot_data_)
             return

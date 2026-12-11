@@ -1,0 +1,59 @@
+# Parallel ScaleBFM MuJoCo 4.0 Sim2Sim config (zero modification to sdk_a_sim.yaml).
+motor_num: 29
+dt: 0.02
+sim: true
+debug: false
+control_tool: websocket
+
+sdk_a_only: true
+sdk_a_autostart: false
+sdk_a_hardware: false
+enable_scalebfm: true
+scalebfm_hardware: false
+
+robot_interface:
+  clip_actions: false
+  torque_limit_enabled: true
+  torque_limit_scale: 1.0
+  torque_limit_states:
+    - SCALEBFM
+    - SDK_A
+    - FIX
+    - ZERO
+  waist_control_status:
+    - STOP
+    - ZERO
+    - FIX
+    - SDK_A
+    - SCALEBFM
+  arms_control_status:
+    - STOP
+    - ZERO
+    - FIX
+    - SDK_A
+    - SCALEBFM
+
+scalebfm:
+  deploy_json: deploy.json
+  onnx_path: policy.onnx
+  engine_path: policy_fp16.engine
+  backend: auto
+  ort_intra_threads: 4
+  control_mode: 7                   # WholeBody-14 (full 14-link skeleton from PICO + 2 ankle trackers)
+  l1_fallback_mode: 2               # VR-3 fallback if ankle trackers disconnect
+  l1_recover_hold_s: 0.5
+  l2_freeze_timeout_s: 0.30
+  l3_disconnect_timeout_s: 2.0
+  future_idx: [0, 1, 2, 3, 4, 10]
+  reference_forcing: true
+  require_fix_entry: false
+  max_entry_tilt_deg: 20.0
+  max_run_tilt_deg: 45.0
+  torque_limit_enabled: true
+  torque_limit_scale: 1.0
+  action_filter_enabled: false
+  action_filter_alpha: 0.35
+  teleop:
+    source: file
+    motion_npz: sample_motion.npz
+    loop: true
