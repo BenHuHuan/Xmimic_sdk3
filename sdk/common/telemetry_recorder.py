@@ -249,7 +249,9 @@ class RobotTelemetryRecorder:
         self.topic_counts: Dict[str, int] = defaultdict(int)
         self.topic_first_ns: Dict[str, int] = {}
         self.topic_last_ns: Dict[str, int] = {}
+        self.topic_last_wall_ns: Dict[str, int] = {}
         self.topic_last_ros_ns: Dict[str, int] = {}
+        self.topic_clock_offset_ms: Dict[str, float] = {}
 
         # Latest-value atomic state arrays (updated in O(1) inside ROS callbacks)
         self._motor_seen = np.zeros(NUM_MOTORS, dtype=bool)
@@ -336,14 +338,17 @@ class RobotTelemetryRecorder:
     def _make_cb(self, topic: str, kind: str) -> Any:
         def _cb(msg: Any) -> None:
             now_ns = time.monotonic_ns()
+            wall_ns = time.time_ns()
             ros_ns = _header_stamp_ns(msg)
             with self._lock:
                 self.topic_counts[topic] += 1
                 if topic not in self.topic_first_ns:
                     self.topic_first_ns[topic] = now_ns
                 self.topic_last_ns[topic] = now_ns
+                self.topic_last_wall_ns[topic] = wall_ns
                 if ros_ns > 0:
                     self.topic_last_ros_ns[topic] = ros_ns
+                    self.topic_clock_offset_ms[topic] = (ros_ns - wall_ns) * 1e-6
 
                 if kind == "motor":
                     for st in getattr(msg, "status", []):
@@ -561,11 +566,13 @@ class RobotTelemetryRecorder:
             x86_t = float(self._x86_temp_c)
 
             ch_ros_ns = np.zeros(len(SYNC_CHANNELS), dtype=np.int64)
+            ch_recv_mono_ns = np.zeros(len(SYNC_CHANNELS), dtype=np.int64)
             ch_age_ms = np.full(len(SYNC_CHANNELS), np.nan, dtype=np.float64)
             for idx, ch in enumerate(SYNC_CHANNELS):
                 ch_ros_ns[idx] = int(self.topic_last_ros_ns.get(ch, 0))
                 last_ns = self.topic_last_ns.get(ch)
                 if last_ns is not None:
+                    ch_recv_mono_ns[idx] = int(last_ns)
                     ch_age_ms[idx] = (t_mono_ns - last_ns) * 1e-6
 
         m_rpm = m_vel * RAD_S_TO_RPM
@@ -616,6 +623,7 @@ class RobotTelemetryRecorder:
             "sbus_buttons": sbus_bt,
             "x86_temp_c": x86_t,
             "channel_ros_stamp_ns": ch_ros_ns,
+            "channel_recv_mono_ns": ch_recv_mono_ns,
             "channel_age_ms": ch_age_ms,
             "cmd_q_d_s": cmd_q_d_s,
             "cmd_q_d_p": cmd_q_d_p,
@@ -825,11 +833,26 @@ class RobotTelemetryRecorder:
                     continue
                 dt_s = max((self.topic_last_ns[topic] - self.topic_first_ns[topic]) * 1e-9, 1e-6)
                 hz = (cnt - 1) / dt_s if cnt > 1 else 0.0
+                age_ms = (now_ns - self.topic_last_ns[topic]) * 1e-6
+                # Rate-aware health: a 1 Hz topic naturally has age_ms up to ~1000 ms between ticks!
+                expected_period_ms = (1000.0 / hz) if hz >= 0.2 else 2000.0
+                ok_thresh = max(2.5 * expected_period_ms, 60.0)
+                warn_thresh = max(6.0 * expected_period_ms, 250.0)
+                if age_ms <= ok_thresh:
+                    health = "ok"
+                elif age_ms <= warn_thresh:
+                    health = "warn"
+                else:
+                    health = "stale"
+                clk_off = self.topic_clock_offset_ms.get(topic)
                 topic_stats[topic] = {
                     "count": cnt,
                     "hz": round(hz, 1),
-                    "age_ms": round((now_ns - self.topic_last_ns[topic]) * 1e-6, 1),
+                    "period_ms": round(expected_period_ms, 1),
+                    "age_ms": round(age_ms, 2),
+                    "health": health,
                     "ros_stamp_ns": int(self.topic_last_ros_ns.get(topic, 0)),
+                    "clock_offset_ms": round(float(clk_off), 2) if clk_off is not None else None,
                     "qos": self.topic_qos.get(topic, "?"),
                 }
 
@@ -971,7 +994,10 @@ class RobotTelemetryRecorder:
             node_states = dict(self._node_states)
             x86_temp = None if not math.isfinite(self._x86_temp_c) else round(self._x86_temp_c, 2)
 
-        all_discovered = len(self.node.get_topic_names_and_types())
+        try:
+            all_discovered = len(self.node.get_topic_names_and_types())
+        except Exception:
+            all_discovered = len(topic_stats)
         return {
             "mode": self.mode,
             "start_iso": self.start_iso,
@@ -1051,6 +1077,7 @@ class RobotTelemetryRecorder:
                 "sbus_sticks",
                 "sbus_buttons",
                 "channel_ros_stamp_ns",
+                "channel_recv_mono_ns",
                 "channel_age_ms",
                 "cmd_q_d_s",
                 "cmd_q_d_p",

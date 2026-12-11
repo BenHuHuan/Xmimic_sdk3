@@ -163,18 +163,32 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Print JSON summary instead of formatted table")
     args = parser.parse_args()
 
+    import threading
     import rclpy
+    from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
 
     rclpy.init()
     node = Node("xmimic_readonly_telemetry_probe")
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    spin_stop = threading.Event()
+
+    def _spin_worker() -> None:
+        while not spin_stop.is_set() and rclpy.ok():
+            try:
+                executor.spin_once(timeout_sec=0.01)
+            except Exception:
+                break
+
+    spin_thread = threading.Thread(target=_spin_worker, name="xmimic-ros-spin", daemon=True)
+    spin_thread.start()
+
     recorder = None
     dashboard = None
     try:
-        # Wait 0.6s for DDS endpoint discovery so publisher QoS is matched accurately
-        t_disc = time.monotonic()
-        while time.monotonic() - t_disc < 0.6:
-            rclpy.spin_once(node, timeout_sec=0.05)
+        # Wait 0.8s for full DDS endpoint discovery before attaching QoS-matched subscribers
+        time.sleep(0.8)
 
         recorder = RobotTelemetryRecorder(
             node,
@@ -185,7 +199,7 @@ def main() -> int:
         if args.dashboard:
             from common.telemetry_dashboard import TelemetryDashboardServer
 
-            dashboard = TelemetryDashboardServer(recorder, host=args.host, port=args.port, stream_hz=10.0)
+            dashboard = TelemetryDashboardServer(recorder, host=args.host, port=args.port, stream_hz=12.0)
             url = dashboard.start()
             print(f"[Telemetry Web UI] Open in browser: {url}  (READ-ONLY, Ctrl+C to stop)", flush=True)
 
@@ -197,7 +211,6 @@ def main() -> int:
         t_end = time.monotonic() + max(0.5, dur)
 
         while rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.005)
             now = time.monotonic()
             if now >= next_tick:
                 recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1)
@@ -205,20 +218,23 @@ def main() -> int:
                 if next_tick < now - dt:
                     next_tick = now + dt
 
-            if args.watch:
-                if now - last_print >= args.interval:
-                    snap = recorder.snapshot_summary()
-                    if args.json:
-                        print(json.dumps(snap, ensure_ascii=False), flush=True)
-                    else:
-                        sys.stdout.write("\033[2J\033[H" + format_report(snap) + "\n")
-                        sys.stdout.flush()
-                    last_print = now
-            elif not continuous and now >= t_end:
+            if args.watch and now - last_print >= args.interval:
+                snap = recorder.snapshot_summary()
+                if args.json:
+                    print(json.dumps(snap, ensure_ascii=False), flush=True)
+                else:
+                    sys.stdout.write("\033[2J\033[H" + format_report(snap) + "\n")
+                    sys.stdout.flush()
+                last_print = now
+
+            if not continuous and now >= t_end:
                 break
+            sleep_s = min(0.01, max(0.001, next_tick - time.monotonic()))
+            time.sleep(sleep_s)
     except KeyboardInterrupt:
         pass
     finally:
+        spin_stop.set()
         if dashboard is not None:
             dashboard.stop()
         saved = recorder.stop() if recorder is not None else None
@@ -230,6 +246,11 @@ def main() -> int:
                 print(json.dumps(snap, indent=2, ensure_ascii=False))
             else:
                 print(format_report(snap))
+        spin_thread.join(timeout=1.0)
+        try:
+            executor.shutdown(timeout_sec=0.5)
+        except Exception:
+            pass
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
