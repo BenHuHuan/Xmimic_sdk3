@@ -9,6 +9,7 @@ SAFETY GUARANTEE:
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import socket
@@ -17,7 +18,8 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
 
 
 def _json_clean(obj: Any) -> Any:
@@ -312,6 +314,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <span class="nav-label" data-zh="电源与遥控" data-en="Power &amp; SBUS">电源与遥控</span>
         <span class="nav-badge num" id="navBatPct">--%</span>
       </div>
+      <div class="nav-item" data-view="runs">
+        <span class="nav-label" data-zh="离线回传录包" data-en="Flight Logs">离线回传录包</span>
+        <span class="nav-badge num" id="navRunCnt">--</span>
+      </div>
     </nav>
     <div class="sidebar-footer">
       <div class="rec-box">
@@ -335,10 +341,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <span id="errChip" class="chip ok num">故障: 0</span>
       </div>
       <div class="header-right">
+        <div class="seg" id="rateSeg" title="无线回传刷新率 (省带宽选 2/5 Hz)">
+          <button data-hz="2">2Hz</button>
+          <button class="active" data-hz="5">5Hz</button>
+          <button data-hz="10">10Hz</button>
+        </div>
+        <span id="bwChip" class="chip num" title="实时无线下行带宽">-- KB/s</span>
         <button id="langBtn" class="btn">EN</button>
         <button id="pauseBtn" class="btn">暂停</button>
-        <a class="btn" href="/api/download/csv" target="_blank">导出 CSV</a>
-        <a class="btn" href="/api/download/meta" target="_blank">Meta JSON</a>
+        <a class="btn" href="/api/download/csv" target="_blank">CSV</a>
+        <a class="btn" href="/api/download/meta" target="_blank">Meta</a>
       </div>
     </header>
 
@@ -564,6 +576,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <span class="card-meta num">/power/board/status</span>
           </div>
           <div class="branch-grid" id="branchGrid"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: WIRELESS FLIGHT LOG BACKHAUL -->
+      <section class="view" id="view-runs">
+        <div class="notice">
+          <div>
+            <strong>无线端侧部署 · 断网不丢数：</strong>
+            所有 50 Hz 时间戳对齐数据均优先写入机载 NVMe 固态盘（压缩后约 <code>1.2 MB/min</code>，120 GB 可连续录 >1000 小时）。
+            无线 Wi-Fi 实时流采用<strong>增量 Delta 推送</strong>（仅 ~25 KB/s，不抢占 PICO 90 Hz 带宽）；Wi-Fi 临时断线自动重连补帧，任务结束后可在本页直接一键无线拉取 <code>.npz</code> / <code>.csv</code>。
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-hd">
+            <span class="card-title">机载已录制任务列表（点击无线下载）</span>
+            <button id="refreshRunsBtn" class="btn">刷新列表</button>
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="l">录包目录</th><th>状态</th><th>同步帧数</th><th>NPZ 大小</th><th>CSV 大小</th><th class="l">一键无线下载</th>
+                </tr>
+              </thead>
+              <tbody id="runsBody" class="num"></tbody>
+            </table>
+          </div>
         </div>
       </section>
     </div>
@@ -1193,23 +1232,88 @@ function renderAll() {
   }
 }
 
-function applyPayload(payload) {
+let streamHz = 5;
+let eventSource = null;
+let bwBytes = 0;
+let bwSince = performance.now();
+
+function loadRuns() {
+  fetch('/api/runs').then(r => r.json()).then(list => {
+    document.getElementById('navRunCnt').textContent = list.length;
+    const tb = document.getElementById('runsBody');
+    if (!tb) return;
+    if (!list.length) {
+      tb.innerHTML = '<tr><td colspan="6" class="l" style="color:var(--text-3)">暂无本地录包记录</td></tr>';
+      return;
+    }
+    tb.innerHTML = list.map(r => `<tr>
+      <td class="l" style="font-weight:600">${r.name}</td>
+      <td>${r.is_active ? '<span class="tag ok">录制中 LIVE</span>' : '<span class="tag muted">已完成</span>'}</td>
+      <td>${r.frames ?? '--'}</td>
+      <td>${r.npz_kb !== null ? (r.npz_kb > 1024 ? (r.npz_kb/1024).toFixed(2)+' MB' : r.npz_kb+' KB') : '--'}</td>
+      <td>${r.csv_kb !== null ? (r.csv_kb > 1024 ? (r.csv_kb/1024).toFixed(2)+' MB' : r.csv_kb+' KB') : '--'}</td>
+      <td class="l" style="display:flex;gap:6px;">
+        ${r.has_npz ? `<a class="btn" href="/api/runs/${encodeURIComponent(r.name)}/npz">NPZ</a>` : ''}
+        ${r.has_csv ? `<a class="btn" href="/api/runs/${encodeURIComponent(r.name)}/csv">CSV</a>` : ''}
+        ${r.has_meta ? `<a class="btn" href="/api/runs/${encodeURIComponent(r.name)}/meta" target="_blank">Meta</a>` : ''}
+      </td>
+    </tr>`).join('');
+  }).catch(() => {});
+}
+document.getElementById('refreshRunsBtn').onclick = loadRuns;
+document.querySelectorAll('#rateSeg button').forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll('#rateSeg button').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    streamHz = Number(b.dataset.hz) || 5;
+    connectSSE();
+  };
+});
+document.querySelector('#navMenu .nav-item[data-view="runs"]').addEventListener('click', loadRuns);
+
+function applyPayload(payload, byteLen) {
   latestSnap = payload.snapshot;
-  if (payload.history) historyPts = payload.history;
+  if (payload.history) {
+    historyPts = payload.history;
+  } else if (payload.delta && payload.delta.length) {
+    historyPts.push(...payload.delta);
+    if (historyPts.length > 260) historyPts = historyPts.slice(historyPts.length - 260);
+  }
+  if (byteLen) {
+    bwBytes += byteLen;
+    const now = performance.now();
+    if (now - bwSince >= 1000) {
+      const kbps = (bwBytes / 1024) / ((now - bwSince) / 1000);
+      document.getElementById('bwChip').textContent = `${kbps.toFixed(1)} KB/s`;
+      bwBytes = 0; bwSince = now;
+    }
+  }
   renderAll();
+  document.getElementById('liveText').textContent = `LIVE · ${streamHz} Hz`;
 }
 
 function connectSSE() {
-  fetch('/api/snapshot').then(r => r.json()).then(applyPayload).catch(() => {});
+  if (eventSource) { try { eventSource.close(); } catch (e) {} eventSource = null; }
+  fetch('/api/snapshot').then(r => r.json()).then(p => applyPayload(p, 0)).catch(() => {});
+  loadRuns();
   if (location.search.includes('static=1')) return;
-  const es = new EventSource('/api/stream');
+  const es = new EventSource(`/api/stream?hz=${streamHz}`);
+  eventSource = es;
+  let needsBackfill = false;
+  es.onopen = () => {
+    if (needsBackfill) {
+      needsBackfill = false;
+      fetch('/api/snapshot').then(r => r.json()).then(p => applyPayload(p, 0)).catch(() => {});
+    }
+  };
   es.onmessage = ev => {
     if (paused) return;
-    try { applyPayload(JSON.parse(ev.data)); } catch (e) {}
+    try { applyPayload(JSON.parse(ev.data), ev.data.length); } catch (e) {}
   };
   es.onerror = () => {
+    needsBackfill = true;
     document.getElementById('liveChip').className = 'live-chip off';
-    document.getElementById('liveText').textContent = 'Reconnecting...';
+    document.getElementById('liveText').textContent = 'Wi-Fi 重连中...';
   };
 }
 connectSSE();
@@ -1256,6 +1360,55 @@ class TelemetryDashboardServer:
         }
         return json.dumps(_json_clean(data), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
+    def _build_delta_payload(self, since_seq: int) -> tuple[bytes, int]:
+        """Ultra-light wireless SSE frame: snapshot + ONLY new plot points since `since_seq`."""
+        delta = self.recorder.get_recent_history(limit=60, since_seq=since_seq)
+        new_seq = int(delta[-1]["seq"]) if delta else since_seq
+        data = {
+            "snapshot": self.recorder.snapshot_summary(),
+            "delta": delta,
+        }
+        return json.dumps(_json_clean(data), separators=(",", ":"), ensure_ascii=False).encode("utf-8"), new_seq
+
+    def _list_runs(self) -> List[Dict[str, Any]]:
+        out_dir = getattr(self.recorder, "out_dir", None)
+        if not out_dir:
+            return []
+        cur_dir = Path(out_dir).resolve()
+        base_dir = cur_dir.parent
+        if not base_dir.is_dir():
+            return []
+        runs: List[Dict[str, Any]] = []
+        for entry in sorted(base_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            if not entry.is_dir():
+                continue
+            npz_p = entry / "synced_telemetry.npz"
+            csv_p = entry / "synced_summary.csv"
+            meta_p = entry / "meta.json"
+            if not (npz_p.is_file() or csv_p.is_file() or meta_p.is_file()):
+                continue
+            frames = None
+            if entry.resolve() == cur_dir:
+                frames = int(getattr(self.recorder, "_recorded_ticks", 0))
+            elif meta_p.is_file():
+                try:
+                    frames = json.loads(meta_p.read_text(encoding="utf-8")).get("recorded_ticks")
+                except Exception:
+                    pass
+            runs.append(
+                {
+                    "name": entry.name,
+                    "is_active": entry.resolve() == cur_dir,
+                    "frames": frames,
+                    "has_npz": npz_p.is_file(),
+                    "has_csv": csv_p.is_file(),
+                    "has_meta": meta_p.is_file(),
+                    "npz_kb": round(npz_p.stat().st_size / 1024.0, 1) if npz_p.is_file() else None,
+                    "csv_kb": round(csv_p.stat().st_size / 1024.0, 1) if csv_p.is_file() else None,
+                }
+            )
+        return runs[:50]
+
     def start(self) -> str:
         dashboard = self
 
@@ -1271,18 +1424,29 @@ class TelemetryDashboardServer:
                 content_type: str,
                 status: int = HTTPStatus.OK,
                 filename: Optional[str] = None,
+                allow_gzip: bool = True,
             ) -> None:
+                use_gz = (
+                    allow_gzip
+                    and len(body) >= 1024
+                    and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                )
+                payload = gzip.compress(body, compresslevel=5) if use_gz else body
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
+                if use_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", "no-store")
                 if filename:
                     self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(payload)
 
             def do_GET(self) -> None:
-                path = self.path.split("?", 1)[0]
+                parsed = urlparse(self.path)
+                path = parsed.path
+                qs = parse_qs(parsed.query)
                 if path in ("/", "/index.html"):
                     self._send_bytes(DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
                     return
@@ -1292,6 +1456,31 @@ class TelemetryDashboardServer:
                 if path == "/api/history":
                     body = json.dumps(_json_clean(dashboard.recorder.get_recent_history(300))).encode("utf-8")
                     self._send_bytes(body, "application/json; charset=utf-8")
+                    return
+                if path == "/api/runs":
+                    body = json.dumps(dashboard._list_runs(), ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(body, "application/json; charset=utf-8")
+                    return
+                if path.startswith("/api/runs/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 4:
+                        _, _, run_name, kind = parts
+                        out_dir = getattr(dashboard.recorder, "out_dir", None)
+                        if out_dir and "/" not in run_name and ".." not in run_name:
+                            run_dir = (Path(out_dir).resolve().parent / run_name).resolve()
+                            if run_dir.parent == Path(out_dir).resolve().parent and run_dir.is_dir():
+                                fmap = {
+                                    "npz": ("synced_telemetry.npz", "application/octet-stream", False),
+                                    "csv": ("synced_summary.csv", "text/csv; charset=utf-8", True),
+                                    "meta": ("meta.json", "application/json; charset=utf-8", True),
+                                }
+                                if kind in fmap:
+                                    fname, ctype, gz = fmap[kind]
+                                    fp = run_dir / fname
+                                    if fp.is_file():
+                                        self._send_bytes(fp.read_bytes(), ctype, filename=f"{run_name}_{fname}", allow_gzip=gz)
+                                        return
+                    self._send_bytes(b"Run file not found.\n", "text/plain", status=HTTPStatus.NOT_FOUND)
                     return
                 if path == "/api/download/csv":
                     out_dir = getattr(dashboard.recorder, "out_dir", None)
@@ -1306,17 +1495,26 @@ class TelemetryDashboardServer:
                     self._send_bytes(body, "application/json; charset=utf-8", filename="meta_live.json")
                     return
                 if path == "/api/stream":
+                    try:
+                        req_hz = float(qs.get("hz", [5.0])[0])
+                    except Exception:
+                        req_hz = 5.0
+                    dt = 1.0 / max(1.0, min(15.0, req_hz))
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "keep-alive")
                     self.end_headers()
+                    last_seq = 0
+                    recent = dashboard.recorder.get_recent_history(limit=1)
+                    if recent:
+                        last_seq = int(recent[-1].get("seq", 0))
                     try:
                         while not dashboard._stop_ev.is_set():
-                            chunk = b"data: " + dashboard._build_payload(250) + b"\n\n"
-                            self.wfile.write(chunk)
+                            payload, last_seq = dashboard._build_delta_payload(last_seq)
+                            self.wfile.write(b"data: " + payload + b"\n\n")
                             self.wfile.flush()
-                            time.sleep(dashboard.stream_dt)
+                            time.sleep(dt)
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
                     return
