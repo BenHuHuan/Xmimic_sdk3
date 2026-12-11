@@ -201,9 +201,8 @@ class RobotTelemetryRecorder:
         ("/arm/motor_status", "bodyctrl_msgs/msg/MotorStatusMsg1", "motor_temp"),
         ("/waist/motor_status", "bodyctrl_msgs/msg/MotorStatusMsg1", "motor_temp"),
         ("/head/motor_status", "bodyctrl_msgs/msg/MotorStatusMsg1", "motor_temp"),
-        # Multi-IMU
+        # Multi-IMU (/imu/status already carries full quat+euler+gyro+acc at 500 Hz; skip duplicate /imu to save CPU)
         ("/imu/status", "bodyctrl_msgs/msg/Imu", "body_imu"),
-        ("/imu", "sensor_msgs/msg/Imu", "std_imu"),
         ("/livox/imu", "sensor_msgs/msg/Imu", "livox_imu"),
         # SLAM / Odometry
         ("/hric/loc/pose", "nav_msgs/msg/Odometry", "odom"),
@@ -316,6 +315,7 @@ class RobotTelemetryRecorder:
         self._records: List[Dict[str, Any]] = []
         self._recent_lock = threading.Lock()
         self._recent_frames: List[Dict[str, Any]] = []
+        self._recent_seq: int = 0
         self._recent_max = 300  # 6 seconds @ 50 Hz for live dashboard plots
         self._csv_file: Any = None
         self._csv_writer: Any = None
@@ -678,14 +678,19 @@ class RobotTelemetryRecorder:
             "curr": [round(float(x), 2) if math.isfinite(x) else None for x in curr],
         }
         with self._recent_lock:
+            self._recent_seq += 1
+            pt["seq"] = self._recent_seq
             self._recent_frames.append(pt)
             if len(self._recent_frames) > self._recent_max:
                 del self._recent_frames[: len(self._recent_frames) - self._recent_max]
         return frame
 
-    def get_recent_history(self, limit: int = 250) -> List[Dict[str, Any]]:
-        """Return the latest `limit` synchronized 50 Hz frames for real-time plotting."""
+    def get_recent_history(self, limit: int = 250, since_seq: int = 0) -> List[Dict[str, Any]]:
+        """Return synchronized 50 Hz plot frames; pass `since_seq` for ultra-light delta SSE."""
         with self._recent_lock:
+            if since_seq > 0:
+                delta = [p for p in self._recent_frames if int(p.get("seq", 0)) > since_seq]
+                return delta[-limit:] if (limit > 0 and len(delta) > limit) else delta
             if limit <= 0 or limit >= len(self._recent_frames):
                 return list(self._recent_frames)
             return list(self._recent_frames[-limit:])

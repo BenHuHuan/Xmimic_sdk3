@@ -26,17 +26,23 @@ fi
 
 echo "Detected ROS environment: $ROS_NAME ($ROS_SETUP), target Python $PYTHON_TARGET"
 
-[[ $(uname -m) == x86_64 ]] || { echo "Bundled motor conversion libraries require x86_64"; exit 1; }
-command -v dpkg-deb >/dev/null || { echo "dpkg-deb is required to unpack vendor ROS messages."; exit 1; }
-
-# Unpack matching vendor bodyctrl deb package
-mkdir -p vendor
-for deb in sdk/lib/$ROS_LIB/*.deb; do
-    if [[ -f "$deb" ]]; then
-        echo "Unpacking $deb into vendor/..."
-        dpkg-deb -x "$deb" vendor
-    fi
-done
+ARCH=$(uname -m)
+if [[ "$ARCH" == "x86_64" ]]; then
+    command -v dpkg-deb >/dev/null || { echo "dpkg-deb is required to unpack vendor ROS messages."; exit 1; }
+    # Unpack matching vendor bodyctrl deb package
+    mkdir -p vendor
+    for deb in sdk/lib/$ROS_LIB/*.deb; do
+        if [[ -f "$deb" ]]; then
+            echo "Unpacking $deb into vendor/..."
+            dpkg-deb -x "$deb" vendor
+        fi
+    done
+elif [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+    echo "Detected $ARCH (Jetson Thor/Orin): using pure-NumPy parallel ankle solver (sdk/common/parallel_ankle.py) and system/xos ROS 2 bodyctrl_msgs."
+else
+    echo "Unsupported CPU architecture: $ARCH" >&2
+    exit 1
+fi
 
 relocate_venv() {
   local venv_dir="$ROOT_DIR/.venv"
@@ -59,7 +65,7 @@ venv_ready() {
   (
     set +u
     source ./env.sh
-    python -c "import rclpy, sptlib_python, mujoco, onnxruntime" >/dev/null 2>&1
+    python -c "import rclpy, onnxruntime; from common.parallel_ankle import FuncSPTrans" >/dev/null 2>&1
   )
 }
 
@@ -91,7 +97,9 @@ if ! venv_ready; then
       "$UV" venv --python "$PYTHON_TARGET" .venv
     fi
     "$UV" pip install --python .venv/bin/python -r requirements.txt
-    "$UV" pip install --python .venv/bin/python sdk/lib/$ROS_LIB/sptlib_python*.whl
+    if [[ "$ARCH" == "x86_64" ]]; then
+      "$UV" pip install --python .venv/bin/python sdk/lib/$ROS_LIB/sptlib_python*.whl
+    fi
   else
     # Fallback to python3 -m venv if uv is not available
     echo "uv not found; attempting system python3 venv..."
@@ -102,14 +110,16 @@ if ! venv_ready; then
     fi
     .venv/bin/pip install --upgrade pip
     .venv/bin/pip install -r requirements.txt
-    .venv/bin/pip install sdk/lib/$ROS_LIB/sptlib_python*.whl
+    if [[ "$ARCH" == "x86_64" ]]; then
+      .venv/bin/pip install sdk/lib/$ROS_LIB/sptlib_python*.whl
+    fi
   fi
   relocate_venv
 fi
 
 set +u
 source ./env.sh
-python -c "import rclpy, sptlib_python, mujoco, onnxruntime; print('Runtime imports OK')"
+python -c "import rclpy, onnxruntime; from common.parallel_ankle import ACTIVE_ANKLE_BACKEND; print('Runtime imports OK, ankle_backend=' + ACTIVE_ANKLE_BACKEND)"
 python sdk/local_setup/check_sdk_a_hardware.py
 printf "Installed successfully for ROS2 $ROS_NAME. Run: ./xrobot3 run --interface lo (simulation) or ./xrobot3 run --target real --mode onboard
 "
