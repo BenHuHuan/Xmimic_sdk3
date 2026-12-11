@@ -1142,20 +1142,25 @@ def _read_key_nonblocking(fd: int) -> Optional[str]:
     return b.decode("utf-8", errors="ignore")
 
 
-def run_terminal_tui(
+def run_tui_loop(
     get_state: Callable[[], Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]],
     *,
     refresh_hz: float = 8.0,
+    initial_tab: int = 1,
+    once: bool = False,
     duration_s: float = 0.0,
-    one_shot: bool = False,
-) -> None:
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+) -> int:
+    """Run the interactive full-screen ANSI Terminal TUI (or one-shot snapshot print)."""
     renderer = TelemetryTUIRenderer()
+    renderer.tab = max(1, min(4, int(initial_tab)))
 
-    if one_shot or not sys.stdin.isatty() or not sys.stdout.isatty():
+    if once or not sys.stdin.isatty() or not sys.stdout.isatty():
         snap, hist, meta = get_state()
-        sys.stdout.write(renderer.render(snap, hist, meta) + "\n")
+        sys.stdout.write(renderer.render(snap, hist, meta, width=width, height=height) + "\n")
         sys.stdout.flush()
-        return
+        return 0
 
     import termios
     import tty
@@ -1189,7 +1194,7 @@ def run_terminal_tui(
                     break
             if not renderer.paused or cached[0] is None:
                 cached = get_state()
-            frame = renderer.render(cached[0], cached[1], cached[2])
+            frame = renderer.render(cached[0], cached[1], cached[2], width=width, height=height)
             sys.stdout.write("\x1b[H" + frame)
             sys.stdout.flush()
             time.sleep(dt)
@@ -1199,6 +1204,18 @@ def run_terminal_tui(
         signal.signal(signal.SIGTERM, old_term_sig)
         sys.stdout.write("\x1b[?25h\x1b[?1049l\x1b[0m")
         sys.stdout.flush()
+    return 0
+
+
+def run_terminal_tui(
+    get_state: Callable[[], Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]],
+    *,
+    refresh_hz: float = 8.0,
+    duration_s: float = 0.0,
+    one_shot: bool = False,
+) -> int:
+    """Alias for `run_tui_loop`."""
+    return run_tui_loop(get_state, refresh_hz=refresh_hz, duration_s=duration_s, once=one_shot)
 
 
 def run_remote_tui(
