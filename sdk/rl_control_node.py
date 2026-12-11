@@ -95,6 +95,47 @@ class XMIGCSControlNode(Node):
         # 初始化控制系统
         self._init_control_system()
 
+        # 自动时间戳同步遥测黑匣子（纯只读订阅，零控制指令；可通过 XMIGCS_TELEMETRY_RECORD=0 关闭）
+        self.telemetry_recorder = None
+        self.telemetry_dashboard = None
+        trec_cfg = self.config.get('telemetry_record') or {}
+        trec_enabled = (
+            os.environ.get('XMIGCS_TELEMETRY_RECORD', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+            and bool(trec_cfg.get('enabled', True))
+        )
+        dash_enabled = (
+            os.environ.get('XMIGCS_DASHBOARD', '0').strip().lower() in ('1', 'true', 'on', 'yes')
+            or bool(trec_cfg.get('dashboard', False))
+        )
+        if trec_enabled or dash_enabled:
+            try:
+                from common.telemetry_recorder import RobotTelemetryRecorder
+
+                self.telemetry_recorder = RobotTelemetryRecorder(
+                    self,
+                    out_dir=trec_cfg.get('out_dir') or os.environ.get('XMIGCS_TELEMETRY_DIR') or None,
+                    enable_recording=trec_enabled,
+                    mode='sim' if self.sim else 'hardware',
+                )
+                if trec_enabled:
+                    self.get_logger().info(
+                        f"[Telemetry] Auto timestamp-synced recording -> {self.telemetry_recorder.out_dir}"
+                    )
+                if dash_enabled:
+                    from common.telemetry_dashboard import TelemetryDashboardServer
+
+                    dash_port = int(os.environ.get('XMIGCS_DASHBOARD_PORT', trec_cfg.get('dashboard_port', 8766)))
+                    self.telemetry_dashboard = TelemetryDashboardServer(
+                        self.telemetry_recorder,
+                        host='0.0.0.0',
+                        port=dash_port,
+                        stream_hz=10.0,
+                    )
+                    dash_url = self.telemetry_dashboard.start()
+                    self.get_logger().info(f"[Telemetry Web UI] Open in browser: {dash_url}")
+            except Exception as exc:
+                self.get_logger().warn(f"[Telemetry] Auto-recorder/dashboard disabled ({exc})")
+
         # 启动控制线程
         self._start_control_thread()
 
@@ -235,6 +276,22 @@ class XMIGCSControlNode(Node):
             # 发布控制命令
             self.robot_interface.update_param(current_state=self.robot_fsm.get_current_state())
             self._send_control_commands(self.robot_data.control_flag)
+            if self.telemetry_recorder is not None:
+                try:
+                    cur_st = self.robot_fsm.get_current_state()
+                    st_obj = self.robot_fsm.state_objects.get(cur_st)
+                    pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
+                    cmode = int(getattr(st_obj, 'active_mode', -1))
+                    self.telemetry_recorder.record_sync_tick(
+                        robot_data=self.robot_data,
+                        fsm_state_name=cur_st.name,
+                        fsm_state_id=int(cur_st.value),
+                        fsm_ms=fsm_ms,
+                        policy_infer_ms=pol_ms,
+                        control_mode=cmode,
+                    )
+                except Exception:
+                    pass
             if self.control_tool == 'websocket':
                 self.websocket_controller.complete_terminal_requests()
 
@@ -406,6 +463,22 @@ class XMIGCSControlNode(Node):
 
         if self.control_thread and self.control_thread.is_alive():
             self.control_thread.join(timeout=1.0)
+
+        if getattr(self, 'telemetry_dashboard', None) is not None:
+            try:
+                self.telemetry_dashboard.stop()
+            except Exception:
+                pass
+            self.telemetry_dashboard = None
+
+        if getattr(self, 'telemetry_recorder', None) is not None:
+            try:
+                saved_dir = self.telemetry_recorder.stop()
+                if saved_dir is not None:
+                    self.get_logger().info(f"[Telemetry] Saved synchronized flight log -> {saved_dir}")
+            except Exception:
+                pass
+            self.telemetry_recorder = None
 
         # 控制线程已停止, 再关闭相机子进程/共享内存(阻塞最长 3s)
         self.robot_interface.shutdown()
