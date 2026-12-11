@@ -487,9 +487,11 @@ class ScaleBfmHilSimulator:
         n_steps = max(1, int(round(float(seconds) / 0.02)))
         log_t: List[float] = []
         log_q_obs: List[np.ndarray] = []
+        log_qd_obs: List[np.ndarray] = []
         log_q_des: List[np.ndarray] = []
         log_tau: List[np.ndarray] = []
         log_ank_p: List[np.ndarray] = []
+        log_quat: List[np.ndarray] = []
         log_tilt: List[float] = []
         step_ms_list: List[float] = []
         ankle_us_list: List[float] = []
@@ -594,9 +596,11 @@ class ScaleBfmHilSimulator:
 
                 log_t.append(step * 0.02)
                 log_q_obs.append(self.robot_data.q_a_s_[6:35].copy())
+                log_qd_obs.append(self.robot_data.q_dot_a_s_[6:35].copy())
                 log_q_des.append(self.robot_data.q_d_s_[6:35].copy())
                 log_tau.append(tau_s.copy())
                 log_ank_p.append(q_p_cmd.copy())
+                log_quat.append(np.asarray(q_wxyz, dtype=np.float32).copy())
                 log_tilt.append(tilt)
 
                 if realtime or viewer:
@@ -641,16 +645,42 @@ class ScaleBfmHilSimulator:
 
         saved_dir: Optional[str] = None
         if self.out_dir is not None and log_t:
+            import csv
+
             self.out_dir.mkdir(parents=True, exist_ok=True)
+            jnames = np.asarray(self.fsm.contract.get("joint_names", [f"j{i}" for i in range(29)]), dtype=object)
+            q_obs_arr = np.asarray(log_q_obs, dtype=np.float32)
+            qd_obs_arr = np.asarray(log_qd_obs, dtype=np.float32)
+            q_des_arr = np.asarray(log_q_des, dtype=np.float32)
+            tau_arr = np.asarray(log_tau, dtype=np.float32)
             np.savez_compressed(
                 self.out_dir / "hil_telemetry.npz",
+                schema_version=np.asarray("xmimic_hil_v1", dtype=object),
+                joint_names_29=jnames,
                 t_s=np.asarray(log_t, dtype=np.float64),
-                q_obs_29=np.asarray(log_q_obs, dtype=np.float32),
-                q_des_29=np.asarray(log_q_des, dtype=np.float32),
-                tau_cmd_29=np.asarray(log_tau, dtype=np.float32),
+                q_obs_29=q_obs_arr,
+                qd_obs_29=qd_obs_arr,
+                q_des_29=q_des_arr,
+                tau_cmd_29=tau_arr,
                 ankle_parallel_cmd_4=np.asarray(log_ank_p, dtype=np.float32),
+                pelvis_quat_wxyz=np.asarray(log_quat, dtype=np.float32),
                 tilt_deg=np.asarray(log_tilt, dtype=np.float32),
+                policy_step_ms=np.asarray(step_ms_list, dtype=np.float32),
+                ankle_us=np.asarray(ankle_us_list, dtype=np.float32),
             )
+            with (self.out_dir / "hil_summary.csv").open("w", newline="", encoding="utf-8") as cf:
+                cw = csv.writer(cf)
+                cw.writerow(["t_s", "tilt_deg", "max_abs_tau_nm", "rms_track_err_rad", "policy_step_ms", "ankle_us"])
+                for idx_r in range(len(log_t)):
+                    trk = float(np.sqrt(np.mean((q_des_arr[idx_r] - q_obs_arr[idx_r]) ** 2)))
+                    cw.writerow([
+                        f"{log_t[idx_r]:.4f}",
+                        f"{log_tilt[idx_r]:.3f}",
+                        f"{float(np.max(np.abs(tau_arr[idx_r]))):.3f}",
+                        f"{trk:.5f}",
+                        f"{step_ms_list[idx_r]:.3f}" if idx_r < len(step_ms_list) else "",
+                        f"{ankle_us_list[idx_r]:.2f}" if idx_r < len(ankle_us_list) else "",
+                    ])
             saved_dir = str(self.out_dir)
 
         summary = HilRunSummary(

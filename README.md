@@ -21,6 +21,11 @@ One SDK controller, 5-state FSM, PD torque limiter, and ONNX policy pipeline sha
   - Starts in safe `STOP` hold; transitions cleanly across `STOP`, `ZERO`, `FIX` (2 s smooth interpolated standing), `SDK-A` (starts on safe `STAND` `50..240` slice; supports `FILTER` & `REF`), and `WALK` (`DEXAMP` velocity locomotion via `VEL vx vy [wz]`).
 - **Simulation-Aligned PD Torque Limiter**: Enforces `deploy.json` effort bounds across 29 serial joints, parallel ankle motor pairs (`sptlib`), and `float32` wire serialization (`sdk/common/torque_limiter.py`).
 - **One-Command Deploy, Sync & Diagnostics**: Built-in SSH/rsync deployment (`deploy`, `upload`, `remote`), onboard `body_control` start/stop (`body`), GitHub release auto-updater (`sync`), contract verification (`check`), and full environment diagnostics (`diagnose`).
+- **Data-First 50 Hz Research Telemetry Blackbox + Decoupled Visualizers**:
+  - Every run (`rl_control_node.py` sim/hardware, `robot_telemetry_probe.py`, and `scalebfm_hil_sim.py`) records raw monotonic-clock-synchronized numerical data (`synced_telemetry.npz` / `hil_telemetry.npz`, `.csv`, `meta.json`) **by default** for reproducible secondary research processing (`sdk/common/telemetry_dataset.py`).
+  - Two strictly read-only, zero-dependency frontends read directly from this data layer over Ethernet or Wi-Fi (Delta SSE): a **Swiss High-Design Web Cockpit** (`telemetry_dashboard.py`) and a **Claude-Code Dark Braille Terminal TUI** (`telemetry_tui.py`, supporting both live streams and offline `--replay` of saved `.npz` runs).
+- **Parallel ScaleBFM Teleop, Native Jetson AGX Thor (`aarch64`) & Auto-HIL Simulation**:
+  - Fully decoupled parallel module (`--profile scalebfm`) with XRoboToolkit PICO + dual-ankle tracking, L1/L2/L3 safety fallbacks, native `aarch64` C++17 parallel ankle solver (`5.30 µs` on Jetson AGX Thor), TensorRT FP16 inference (`1.003 ms` / `941 Hz` on Thor), and auto-detecting wired/Wi-Fi read-only HIL simulation (`--hil auto`).
 - **Dual ROS 2 Support**: Auto-detects ROS 2 **Humble** (Ubuntu 22.04, Python 3.10) and **Jazzy** (Ubuntu 24.04, Python 3.12).
 
 ---
@@ -177,6 +182,71 @@ Key `./xrobot3 run` simulation flags: `--physics {mujoco,raisim}` (default `mujo
    ./xrobot3 diagnose
    ./xrobot3 run --interface lo --physics raisim
    ```
+
+---
+
+## Research-Grade Telemetry Logging & Visualizers
+
+Xmimic SDK3 uses a **data-first logging architecture**: every control run (`rl_control_node.py`), read-only hardware probe (`scripts/robot_telemetry_probe.py`), and ScaleBFM HIL simulation (`scripts/scalebfm_hil_sim.py`) **automatically records synchronized 50 Hz numerical data to disk by default** (`output/<run>/`). Both the Web Cockpit and Terminal TUI sit purely on top of this underlying data layer and never alter robot control.
+
+### Recorded Artifacts per Run (Secondary-Processing Ready)
+- **Robot / Control / Probe Runs**:
+  - `synced_telemetry.npz`: 50 Hz monotonic-clock-aligned NumPy arrays for all 31 motors (`pos_rad`, `vel_rad_s`, `rpm`, `current_a`, `temp_c`, `mos_temp_c`, `error`), IMU (`quat_wxyz`, `euler_rad`, `ang_vel_rad_s`, `lin_acc_m_s2`), parallel-ankle serial states, SLAM pose, 6-branch power board, SBUS, per-channel arrival age (`age_ms`) & hardware ROS timestamps (`ros_stamp_ns`), plus SDK targets (`fsm_state_name`, `cmd_q_d_s`, `cmd_q_d_p`, `cmd_tau_d_p`, `policy_infer_ms`).
+  - `synced_summary.csv` & `meta.json`: PlotJuggler/Pandas-ready CSV and full self-describing schema + clock-skew audit.
+- **ScaleBFM HIL Runs**:
+  - `hil_telemetry.npz`, `hil_summary.csv`, `hil_summary.json`: 50 Hz `t_s`, `q_obs_29`, `qd_obs_29`, `q_des_29`, `tau_cmd_29`, `ankle_parallel_cmd_4`, `pelvis_quat_wxyz`, `tilt_deg`, `policy_step_ms`, `ankle_us`.
+
+```python
+# Secondary research post-processing (zero ROS 2 required)
+import sys; sys.path.insert(0, "sdk")
+from common.telemetry_dataset import load_telemetry_run
+
+run = load_telemetry_run("output/20261211_run")
+print(run.research_metrics())           # duration, Hz, jitter, tilt P95, tracking RMSE, peak current/MOS, energy Wh
+knee = run.motor_series("l_knee")       # synced 1D NumPy arrays: t_s, pos_rad, rpm, current_a, mos_temp_c, cmd_q_d_s
+```
+
+```bash
+# Live Swiss High-Design Web Cockpit (strictly read-only, default port 8766)
+python3 scripts/robot_telemetry_probe.py --web --port 8766
+
+# Live Claude-Code Dark Terminal TUI (wired Ethernet or Wi-Fi hotspot, zero ROS 2 on laptop)
+python3 scripts/telemetry_tui.py --url http://192.168.41.1:8766 --hz 5
+
+# Inspect ANY saved research log offline in TUI or export quantitative JSON metrics
+python3 scripts/telemetry_tui.py --replay output/<run_dir>
+python3 scripts/telemetry_tui.py --metrics output/<run_dir>
+```
+
+#### Swiss High-Design Web Cockpit (`telemetry_dashboard.py`)
+Sculpted 31-DoF MuJoCo-capsule CAD twin (14 true mechanical joint sockets), Braun watch-dial horizon & parallel-ankle gauges, explicit X-timestamp / Y-value 8-trace oscilloscope, 4-mode multi-channel plot (`Attitude / Gyro ω / Ankles / Load-Sync`), 1-click `SWISS / DARK` toggle, and wireless `.npz/.csv` backhaul:
+
+![Swiss High-Design Web Cockpit](docs/assets/web_cockpit_swiss.png)
+
+#### Claude-Code Dark High-Contrast Terminal TUI (`telemetry_tui.py`)
+Clean 14-node connected skeleton (aggregating all 31 DoFs without visual clutter) paired with a 2×4 Unicode Braille multi-trace coordinate oscilloscope (explicit left Y-axis numeric ticks + bottom X-axis timestamps), 4 switchable presets (`[c]`), and 4 lossless tabs (`1:Cockpit`, `2:Motors`, `3:Sync`, `4:Power`):
+
+![Claude-Code Dark Terminal TUI](docs/assets/terminal_tui_claude.png)
+
+---
+
+## Parallel ScaleBFM, Jetson AGX Thor & Auto-HIL Simulation
+
+- **Zero-impact parallel module** (`--profile scalebfm`): Leaves default `SDK-A` / `DEXAMP` completely untouched (`scripts/check_scalebfm_decoupling.py` verifies zero cross-imports).
+- **Native `aarch64` C++17 Parallel Ankle Solver on Jetson AGX Thor** (`sdk/common/sptlib_cpp/`, `scripts/build_sptlib_aarch64.sh`): `5.30 µs` avg per call (29.6× faster than NumPy, `8.89e-7 rad` parity vs x86 vendor binary); ScaleBFM `v7_29000` TensorRT FP16 achieves `1.003 ms` median (`941 Hz`) on Thor.
+- **Auto-Detecting Wired/Wi-Fi Read-Only HIL Simulation**: Automatically probes `192.168.41.1:8766` → `192.168.41.2:8766` → `172.20.10.14:8766`, runs unmodified `FSMStateScaleBFM` + 500 Hz motor-firmware PD + real parallel-ankle FK/IK with hardware E-STOP interlock, and records `hil_telemetry.npz` by default:
+
+```bash
+# Auto-detect connected real robot board (read-only) -> 3D MuJoCo HIL sim
+./xrobot3 run --profile scalebfm --hil auto
+
+# Fixed-action HIL verification (no PICO VR needed; bundled demo motions included)
+python3 scripts/scalebfm_hil_sim.py --hil auto --teleop file \
+  --motion-npz sdk/policy/scalebfm/fixed_kneel_roundtrip.npz \
+  --max-run-tilt 85 --viewer
+```
+
+![ScaleBFM v7_29000 Real-Telemetry HIL Showcase](docs/assets/scalebfm_hil_showcase.png)
 
 ---
 

@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import sys
 from dataclasses import asdict
@@ -55,11 +56,13 @@ def main() -> int:
     parser.add_argument("--viewer", action="store_true", help="Open interactive 3D MuJoCo viewer")
     parser.add_argument("--render-mp4", type=Path, default=None, help="Record 50 Hz offscreen MuJoCo MP4 video")
     parser.add_argument("--realtime", action="store_true", help="Pace simulation at 1x real time")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Directory to save 50 Hz HIL telemetry (.npz + .json)")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Directory to save 50 Hz HIL telemetry (.npz + .csv + .json); defaults to output/<timestamp>_scalebfm_hil")
+    parser.add_argument("--no-record", action="store_true", help="Disable default 50 Hz telemetry recording to output/")
     parser.add_argument("--json", action="store_true", help="Print JSON summary on exit")
     args = parser.parse_args()
 
     seconds = 3600.0 if (args.viewer and args.seconds <= 0) else max(0.2, float(args.seconds))
+    out_dir = None if args.no_record else (args.out_dir or (ROOT / "output" / (datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + "_scalebfm_hil")))
 
     sim = ScaleBfmHilSimulator(
         sdk_root=SDK,
@@ -72,7 +75,7 @@ def main() -> int:
         control_mode=args.mode,
         max_run_tilt_deg=args.max_run_tilt,
         ankle_backend=args.ankle_backend,
-        out_dir=args.out_dir,
+        out_dir=out_dir,
     )
     summary = sim.run(
         seconds=seconds,

@@ -21,6 +21,11 @@
   - 启动默认进入安全 `STOP` 保持态；支持 `STOP`、`ZERO`、`FIX`（2 秒平滑插值站立保持）、`SDK-A`（默认安全启动在 `STAND` `50..240` 站立切片，支持 `FILTER` 滤波与 `REF` 切片切换）及 `WALK`（`DEXAMP` 速度行走，`VEL vx vy [wz]`）。
 - **仿真与真机严格对齐的 PD 力矩限幅器**：在 `sdk/common/torque_limiter.py` 中按 `deploy.json` 严格约束 29 个串联关节、并联踝关节电机对（`sptlib`）及 `float32` 报文传输精度。
 - **一键远程部署、同步与系统诊断**：内置带进度条的 SSH/rsync 部署（`deploy`、`upload`、`remote`）、远程启停机载 `body_control`（`body`）、SDK 在线更新（`sync`）、契约校验（`check`）与全链路环境诊断（`diagnose`）。
+- **数据优先的 50 Hz 科研级遥测黑匣子 + 解耦双端可视化**：
+  - 每次运行（`rl_control_node.py` 真机/仿真、`robot_telemetry_probe.py` 只读抓包、`scalebfm_hil_sim.py` HIL 仿真）均**默认自动记录**单调时钟严格对齐的底层数值日志（`synced_telemetry.npz` / `hil_telemetry.npz`、`.csv`、`meta.json`），通过 `sdk/common/telemetry_dataset.py` 直接支持 Python/NumPy 二次科研加工与指标分析。
+  - 提供两套完全解耦、零依赖、严格只读的前端（支持有线网口与无线热点 Delta SSE 回传）：**瑞士高设计风格 Web 驾驶舱**（`telemetry_dashboard.py`）与 **Claude Code 暗黑高对比终端 TUI**（`telemetry_tui.py`，同时支持在线流与 `--replay` 离线回放任意 `.npz` 录包）。
+- **并行 ScaleBFM 遥操作、Jetson AGX Thor 原生适配与自动 HIL 真机回传仿真**：
+  - 完全解耦的并行模块（`--profile scalebfm`），内置 XRoboToolkit PICO + 双脚环接入、L1/L2/L3 安全降级、Jetson AGX Thor 原生 `aarch64` C++17 并联踝解算（实测 `5.30 µs`）、TensorRT FP16 推理（Thor 实测 `1.003 ms` / `941 Hz`）及自动探测有线/Wi-Fi 真机回传的只读 HIL 仿真（`--hil auto`）。
 - **双版本 ROS 2 自动适配**：自动识别 ROS 2 **Humble**（Ubuntu 22.04，Python 3.10）与 **Jazzy**（Ubuntu 24.04，Python 3.12）。
 
 ---
@@ -177,6 +182,71 @@ bash scripts/setup_mujoco4_dev.sh   # 编译安装默认 MuJoCo 4.0 (.venv-mj4)�
    ./xrobot3 diagnose
    ./xrobot3 run --interface lo --physics raisim
    ```
+
+---
+
+## 科研级默认数据日志与双端可视化
+
+Xmimic SDK3 采用**数据优先（Data-First）架构**：无论运行主控节点（`rl_control_node.py`）、真机只读探针（`scripts/robot_telemetry_probe.py`）还是 ScaleBFM HIL 仿真（`scripts/scalebfm_hil_sim.py`），系统都会**默认自动将 50 Hz 同步底层数值落盘**至 `output/<run>/`。Web 与 Terminal 均仅作为该底层数据层的只读可视化视图，绝不干扰控制闭环。
+
+### 每次运行的默认落盘数据（可直接二次加工）
+- **真机 / 控制 / 只读探针任务**：
+  - `synced_telemetry.npz`：50 Hz 单调时钟严格对齐的全量 NumPy 数组，包含全部 31 台电机（`pos_rad`、`vel_rad_s`、`rpm`、`current_a`、`temp_c`、`mos_temp_c`、`error`）、IMU（四元数/欧拉角/角速度/加速度）、并联踝串联状态、SLAM 位姿、6 支路电源板、SBUS 遥控、每路到达延迟（`age_ms`）与原始硬件时间戳（`ros_stamp_ns`），以及 SDK 控制目标（`fsm_state_name`、`cmd_q_d_s`、`cmd_q_d_p`、`cmd_tau_d_p`、`policy_infer_ms`）。
+  - `synced_summary.csv` 与 `meta.json`：可直接导入 Pandas / PlotJuggler / Excel，并附带完整 CAN ID 字典、各话题实测频率与跨板时钟偏差审计。
+- **ScaleBFM HIL 仿真任务**：
+  - `hil_telemetry.npz`、`hil_summary.csv`、`hil_summary.json`：完整记录 50 Hz `t_s`、`q_obs_29`、`qd_obs_29`、`q_des_29`、`tau_cmd_29`、`ankle_parallel_cmd_4`、`pelvis_quat_wxyz`、`tilt_deg`、`policy_step_ms`、`ankle_us`。
+
+```python
+# 二次科研加工与论文量化分析示例（无需 ROS 2 环境）
+import sys; sys.path.insert(0, "sdk")
+from common.telemetry_dataset import load_telemetry_run
+
+run = load_telemetry_run("output/20261211_run")
+print(run.research_metrics())           # 时长、有效频率、同步抖动、倾角 P95、跟踪 RMSE、峰值电流/MOS、耗电 Wh
+knee = run.motor_series("l_knee")       # 对齐好的 1D NumPy 序列：t_s, pos_rad, rpm, current_a, mos_temp_c, cmd_q_d_s
+```
+
+```bash
+# 启动瑞士高设计风格 Web 驾驶舱（严格只读，默认端口 8766）
+python3 scripts/robot_telemetry_probe.py --web --port 8766
+
+# 启动 Claude Code 风格暗黑终端 TUI（有线网口或 Wi-Fi 热点直连，本机无需 ROS 2）
+python3 scripts/telemetry_tui.py --url http://192.168.41.1:8766 --hz 5
+
+# 离线回放任意已保存的科研录包 / 导出量化指标 JSON
+python3 scripts/telemetry_tui.py --replay output/<run_dir>
+python3 scripts/telemetry_tui.py --metrics output/<run_dir>
+```
+
+#### 瑞士高设计风格 Web 驾驶舱（`telemetry_dashboard.py`）
+采用 Braun / 瑞士国际主义暖白纸基 + 朱红/钴蓝/森林绿配色（支持顶栏一键切换 `DARK / SWISS`），内置 14 机械关节座 **31-DoF MuJoCo 胶囊体 CAD 人形**、Braun 表盘式姿态仪与并联踝示教器、带底部 X 轴时间戳与左侧 Y 轴数值的 **8 通道同轴示波器**、4 模式多通道对比图（姿态 / 角速度 / 并联踝 / 负载延迟）以及无线 `.npz / .csv` 录包回传：
+
+![瑞士高设计风格 Web 驾驶舱](docs/assets/web_cockpit_swiss.png)
+
+#### Claude Code 暗黑高对比终端 TUI（`telemetry_tui.py`）
+采用深暖炭灰高对比暗黑基调 + 暖陶土色提示符，左侧为清爽无干扰的 **14 节点连线骨架**（按 31 路电机最高温/负载/故障自动聚合），右侧为 **2×4 亚像素 Braille 多线坐标示波器**（左侧显式 Y 轴刻度、底部显式 X 轴真实时间戳），支持 `[c]` 切 4 组图线、`[n]` 切归一/原始刻度与 4 个无损视图：
+
+![Claude Code 暗黑高对比终端 TUI](docs/assets/terminal_tui_claude.png)
+
+---
+
+## 并行 ScaleBFM、Jetson AGX Thor 原生适配与自动 HIL 仿真
+
+- **零侵入并行模块（`--profile scalebfm`）**：默认 `SDK-A` / `DEXAMP` 链路零改动（`scripts/check_scalebfm_decoupling.py` 自动化校验零交叉导入）。
+- **Jetson AGX Thor 原生 `aarch64` C++17 并联踝与 TensorRT FP16**：`sdk/common/sptlib_cpp/` 原生编译实测平均 **`5.30 µs`**（较 NumPy 快 29.6×，与 x86 厂商库偏差 `8.89e-7 rad`）；ScaleBFM `v7_29000` 在 Thor 上 TensorRT FP16 推理中位耗时 **`1.003 ms`（`941 Hz`）**。
+- **自动探测有线/Wi-Fi 真机回传 HIL 仿真**：自动探测 `192.168.41.1:8766` → `192.168.41.2:8766` → `172.20.10.14:8766`，以真机实时底层遥测驱动真实 `FSMStateScaleBFM` + 500 Hz 电机级 PD + 并联踝解算与物理急停联锁（对真机 100% 只读），并默认落盘 `hil_telemetry.npz`：
+
+```bash
+# 自动探测已连接真机主板 / Wi-Fi 端侧板 -> 3D MuJoCo HIL 仿真（对真机零写入）
+./xrobot3 run --profile scalebfm --hil auto
+
+# 无 PICO 固定动作 HIL 验证（仓内已内置行走展臂与双膝跪地起身演示轨迹）
+python3 scripts/scalebfm_hil_sim.py --hil auto --teleop file \
+  --motion-npz sdk/policy/scalebfm/fixed_kneel_roundtrip.npz \
+  --max-run-tilt 85 --viewer
+```
+
+![ScaleBFM v7_29000 真机底层回传 HIL 仿真演示](docs/assets/scalebfm_hil_showcase.png)
 
 ---
 
