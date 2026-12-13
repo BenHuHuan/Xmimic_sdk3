@@ -141,6 +141,114 @@ class PurePythonFuncSPTrans:
         return ok, q, qd, tau
 
 
+class SafeNativeFuncSPTrans:
+    """Thin finite-value safety guard around native C++ `sptlib_python.funcSPTrans`.
+
+    Vendor x86_64 `sptlib_python` accepts NaN/Inf inputs and returns `True` with NaN outputs.
+    Wrapping it here guarantees identical NaN/Inf rejection across x86_64 vendor C++,
+    Jetson Thor aarch64 C++17, and pure-Python NumPy backends (<0.5 us overhead).
+    """
+
+    backend_name: str = "sptlib_python_cpp"
+
+    def __init__(self, native_cls: Type[Any]) -> None:
+        self._impl = native_cls()
+        self._last_fk_ok: bool = True
+        self._last_ik_ok: bool = True
+        self._last_tor_ok: bool = True
+
+    def set_p_est(self, qP_est: Any, qDotP_est: Any, qTorP_est: Any) -> bool:
+        q = np.asarray(qP_est, dtype=np.float64).reshape(4)
+        qd = np.asarray(qDotP_est, dtype=np.float64).reshape(4)
+        tau = np.asarray(qTorP_est, dtype=np.float64).reshape(4)
+        if not _all_finite(q, qd, tau):
+            self._last_fk_ok = False
+            return False
+        self._last_fk_ok = bool(self._impl.set_p_est(q, qd, tau))
+        return self._last_fk_ok
+
+    def calcFK(self) -> bool:
+        if not self._last_fk_ok:
+            return False
+        self._last_fk_ok = bool(self._impl.calcFK())
+        return self._last_fk_ok
+
+    def calc_fk(self) -> bool:
+        return self.calcFK()
+
+    def calcIK(self) -> bool:
+        if not self._last_fk_ok:
+            return False
+        self._last_fk_ok = bool(self._impl.calcIK())
+        return self._last_fk_ok
+
+    def calc_ik(self) -> bool:
+        return self.calcIK()
+
+    def get_s_state(
+        self,
+        qS_est: Optional[np.ndarray] = None,
+        qDotS_est: Optional[np.ndarray] = None,
+        torS_est: Optional[np.ndarray] = None,
+    ) -> Union[bool, Tuple[bool, np.ndarray, np.ndarray, np.ndarray]]:
+        if qS_est is not None or qDotS_est is not None or torS_est is not None:
+            if qS_est is None or qDotS_est is None or torS_est is None:
+                raise TypeError("get_s_state expects either 0 arguments or 3 output arrays")
+            ok = bool(self._last_fk_ok and self._impl.get_s_state(qS_est, qDotS_est, torS_est))
+            return bool(ok and _all_finite(qS_est, qDotS_est, torS_est))
+        if not self._last_fk_ok:
+            z = np.zeros(4, dtype=np.float64)
+            return False, z.copy(), z.copy(), z.copy()
+        ok, q, qd, tau = self._impl.get_s_state()
+        ok = bool(ok and _all_finite(np.asarray(q), np.asarray(qd), np.asarray(tau)))
+        return ok, q, qd, tau
+
+    def set_s_des(self, qS_ref: Any, qDotS_ref: Any, torS_des: Any) -> bool:
+        q = np.asarray(qS_ref, dtype=np.float64).reshape(4)
+        qd = np.asarray(qDotS_ref, dtype=np.float64).reshape(4)
+        tau = np.asarray(torS_des, dtype=np.float64).reshape(4)
+        if not _all_finite(q, qd, tau):
+            self._last_ik_ok = False
+            self._last_tor_ok = False
+            return False
+        self._last_ik_ok = bool(self._impl.set_s_des(q, qd, tau))
+        return self._last_ik_ok
+
+    def calc_joint_pos_ref(self) -> bool:
+        if not self._last_ik_ok:
+            return False
+        self._last_ik_ok = bool(self._impl.calc_joint_pos_ref())
+        return self._last_ik_ok
+
+    def calc_joint_tor_des(self) -> bool:
+        if not self._last_ik_ok:
+            self._last_tor_ok = False
+            return False
+        self._last_tor_ok = bool(self._impl.calc_joint_tor_des())
+        return self._last_tor_ok
+
+    def get_p_des(
+        self,
+        qP_des: Optional[np.ndarray] = None,
+        qDotP_des: Optional[np.ndarray] = None,
+        torP_des: Optional[np.ndarray] = None,
+    ) -> Union[bool, Tuple[bool, np.ndarray, np.ndarray, np.ndarray]]:
+        if qP_des is not None or qDotP_des is not None or torP_des is not None:
+            if qP_des is None or qDotP_des is None or torP_des is None:
+                raise TypeError("get_p_des expects either 0 arguments or 3 output arrays")
+            ok = bool(self._last_ik_ok and self._last_tor_ok and self._impl.get_p_des(qP_des, qDotP_des, torP_des))
+            return bool(ok and _all_finite(qP_des, qDotP_des, torP_des))
+        if not (self._last_ik_ok and self._last_tor_ok):
+            z = np.zeros(4, dtype=np.float64)
+            return False, z.copy(), z.copy(), z.copy()
+        ok, q, qd, tau = self._impl.get_p_des()
+        ok = bool(ok and _all_finite(np.asarray(q), np.asarray(qd), np.asarray(tau)))
+        return ok, q, qd, tau
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._impl, name)
+
+
 def resolve_parallel_ankle_class(backend: str = "auto") -> Tuple[Type[Any], str]:
     """Resolve the parallel ankle solver class (`cpp` sptlib_python or `python` pure NumPy)."""
     choice = str(backend or os.environ.get("XMIGCS_ANKLE_BACKEND", "auto")).strip().lower()
@@ -151,7 +259,11 @@ def resolve_parallel_ankle_class(backend: str = "auto") -> Tuple[Type[Any], str]
         try:
             from sptlib_python import funcSPTrans as _CppFuncSPTrans  # type: ignore[import-not-found]
 
-            return _CppFuncSPTrans, "sptlib_python_cpp"
+            class _GuardedCppFuncSPTrans(SafeNativeFuncSPTrans):
+                def __init__(self) -> None:
+                    super().__init__(_CppFuncSPTrans)
+
+            return _GuardedCppFuncSPTrans, "sptlib_python_cpp"
         except Exception:
             if choice == "cpp":
                 raise

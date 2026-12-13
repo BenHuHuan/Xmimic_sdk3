@@ -28,7 +28,19 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 
-def _quat_wxyz_to_euler_deg(q: np.ndarray) -> Tuple[float, float, float]:
+def _finite_round(val: Any, digits: int = 2) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        fv = float(val)
+        return round(fv, digits) if math.isfinite(fv) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _quat_wxyz_to_euler_deg(q: np.ndarray) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    if not np.isfinite(q).all():
+        return None, None, None
     w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
     sinr_cosp = 2.0 * (w * x + y * z)
     cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
@@ -186,17 +198,19 @@ class TelemetryRunDataset:
             if "battery_master_v" in self.arrays and "battery_master_i" in self.arrays and n >= 2:
                 v = self.arrays["battery_master_v"]
                 cur = np.abs(self.arrays["battery_master_i"])
-                ok = np.isfinite(v) & np.isfinite(cur)
+                ok = np.isfinite(v) & np.isfinite(cur) & np.isfinite(t)
                 if ok.sum() >= 2:
                     p_w = v[ok] * cur[ok]
+                    _trapz = getattr(np, "trapezoid", np.trapz)
                     metrics["mean_bus_power_w"] = round(float(np.mean(p_w)), 2)
-                    metrics["energy_wh"] = round(float(np.trapz(p_w, t[ok]) / 3600.0), 4)
+                    metrics["energy_wh"] = round(float(_trapz(p_w, t[ok]) / 3600.0), 4)
             if "cmd_q_d_s" in self.arrays and "motor_pos_rad" in self.arrays:
                 q_des = self.arrays["cmd_q_d_s"]
                 q_obs = self.arrays["motor_pos_rad"][:, : q_des.shape[1]]
                 err = q_des - q_obs
-                if np.isfinite(err).any():
-                    metrics["joint_tracking_rmse_rad"] = round(float(np.sqrt(np.nanmean(err ** 2))), 5)
+                finite_err = err[np.isfinite(err)]
+                if len(finite_err):
+                    metrics["joint_tracking_rmse_rad"] = round(float(np.sqrt(np.mean(finite_err ** 2))), 5)
             if "policy_infer_ms" in self.arrays:
                 ms = self.arrays["policy_infer_ms"]
                 ms = ms[np.isfinite(ms) & (ms > 0)]
@@ -205,26 +219,36 @@ class TelemetryRunDataset:
                     metrics["policy_infer_ms_p99"] = round(float(np.percentile(ms, 99)), 3)
         else:
             if "tilt_deg" in self.arrays and len(self.arrays["tilt_deg"]):
-                tilts = self.arrays["tilt_deg"]
-                metrics["tilt_deg_mean"] = round(float(np.nanmean(tilts)), 3)
-                metrics["tilt_deg_p95"] = round(float(np.nanpercentile(tilts, 95)), 3)
-                metrics["tilt_deg_max"] = round(float(np.nanmax(tilts)), 3)
+                tilts = np.asarray(self.arrays["tilt_deg"], dtype=np.float64)
+                finite = tilts[np.isfinite(tilts)]
+                if len(finite):
+                    metrics["tilt_deg_mean"] = round(float(np.mean(finite)), 3)
+                    metrics["tilt_deg_p95"] = round(float(np.percentile(finite, 95)), 3)
+                    metrics["tilt_deg_max"] = round(float(np.max(finite)), 3)
             if "q_obs_29" in self.arrays and "q_des_29" in self.arrays:
-                err = self.arrays["q_des_29"] - self.arrays["q_obs_29"]
-                metrics["joint_tracking_rmse_rad"] = round(float(np.sqrt(np.nanmean(err ** 2))), 5)
-                metrics["joint_tracking_max_err_rad"] = round(float(np.nanmax(np.abs(err))), 5)
+                err = np.asarray(self.arrays["q_des_29"], dtype=np.float64) - np.asarray(self.arrays["q_obs_29"], dtype=np.float64)
+                finite_err = err[np.isfinite(err)]
+                if len(finite_err):
+                    metrics["joint_tracking_rmse_rad"] = round(float(np.sqrt(np.mean(finite_err ** 2))), 5)
+                    metrics["joint_tracking_max_err_rad"] = round(float(np.max(np.abs(finite_err))), 5)
             if "tau_cmd_29" in self.arrays:
-                tau = np.abs(self.arrays["tau_cmd_29"])
-                metrics["peak_torque_nm"] = round(float(np.nanmax(tau)), 2)
-                metrics["rms_torque_nm"] = round(float(np.sqrt(np.nanmean(tau ** 2))), 2)
+                tau = np.abs(np.asarray(self.arrays["tau_cmd_29"], dtype=np.float64))
+                finite_tau = tau[np.isfinite(tau)]
+                if len(finite_tau):
+                    metrics["peak_torque_nm"] = round(float(np.max(finite_tau)), 2)
+                    metrics["rms_torque_nm"] = round(float(np.sqrt(np.mean(finite_tau ** 2))), 2)
             if "policy_step_ms" in self.arrays and len(self.arrays["policy_step_ms"]):
-                ms = self.arrays["policy_step_ms"]
-                metrics["policy_step_ms_p50"] = round(float(np.percentile(ms, 50)), 3)
-                metrics["policy_step_ms_p99"] = round(float(np.percentile(ms, 99)), 3)
+                ms = np.asarray(self.arrays["policy_step_ms"], dtype=np.float64)
+                finite_ms = ms[np.isfinite(ms)]
+                if len(finite_ms):
+                    metrics["policy_step_ms_p50"] = round(float(np.percentile(finite_ms, 50)), 3)
+                    metrics["policy_step_ms_p99"] = round(float(np.percentile(finite_ms, 99)), 3)
             if "ankle_us" in self.arrays and len(self.arrays["ankle_us"]):
-                us = self.arrays["ankle_us"]
-                metrics["ankle_us_p50"] = round(float(np.percentile(us, 50)), 2)
-                metrics["ankle_us_p99"] = round(float(np.percentile(us, 99)), 2)
+                us = np.asarray(self.arrays["ankle_us"], dtype=np.float64)
+                finite_us = us[np.isfinite(us)]
+                if len(finite_us):
+                    metrics["ankle_us_p50"] = round(float(np.percentile(finite_us, 50)), 2)
+                    metrics["ankle_us_p99"] = round(float(np.percentile(finite_us, 99)), 2)
 
         return metrics
 
@@ -256,37 +280,39 @@ class TelemetryRunDataset:
             fsm_a = self.arrays.get("fsm_state_name")
 
             for seq_i, idx in enumerate(idxs, start=1):
-                roll = math.degrees(float(eul_a[idx, 0])) if eul_a is not None else 0.0
-                pitch = math.degrees(float(eul_a[idx, 1])) if eul_a is not None else 0.0
-                yaw = math.degrees(float(eul_a[idx, 2])) if eul_a is not None else 0.0
+                roll = _finite_round(math.degrees(float(eul_a[idx, 0])), 2) if (eul_a is not None and math.isfinite(float(eul_a[idx, 0]))) else None
+                pitch = _finite_round(math.degrees(float(eul_a[idx, 1])), 2) if (eul_a is not None and math.isfinite(float(eul_a[idx, 1]))) else None
+                yaw = _finite_round(math.degrees(float(eul_a[idx, 2])), 2) if (eul_a is not None and math.isfinite(float(eul_a[idx, 2]))) else None
                 if q_a is not None and np.isfinite(q_a[idx]).all():
                     gz = max(-1.0, min(1.0, float(1.0 - 2.0 * (q_a[idx, 1] ** 2 + q_a[idx, 2] ** 2))))
-                    tilt = math.degrees(math.acos(gz))
+                    tilt = _finite_round(math.degrees(math.acos(gz)), 2)
+                elif roll is not None and pitch is not None:
+                    tilt = _finite_round(math.hypot(roll, pitch), 2)
                 else:
-                    tilt = math.hypot(roll, pitch)
+                    tilt = None
                 history.append({
                     "seq": seq_i,
-                    "t": round(float(t[idx]), 3),
+                    "t": _finite_round(t[idx], 3),
                     "fsm": str(fsm_a[idx]) if fsm_a is not None else "LOG",
-                    "roll": round(roll, 2),
-                    "pitch": round(pitch, 2),
-                    "yaw": round(yaw, 2),
-                    "tilt": round(tilt, 2),
-                    "wx": round(float(gyr_a[idx, 0]), 3) if gyr_a is not None else None,
-                    "wy": round(float(gyr_a[idx, 1]), 3) if gyr_a is not None else None,
-                    "wz": round(float(gyr_a[idx, 2]), 3) if gyr_a is not None else None,
-                    "l_ap": round(math.degrees(float(ank_a[idx, 0])), 2) if ank_a is not None else None,
-                    "l_ar": round(math.degrees(float(ank_a[idx, 1])), 2) if ank_a is not None else None,
-                    "r_ap": round(math.degrees(float(ank_a[idx, 2])), 2) if ank_a is not None else None,
-                    "r_ar": round(math.degrees(float(ank_a[idx, 3])), 2) if ank_a is not None else None,
+                    "roll": roll,
+                    "pitch": pitch,
+                    "yaw": yaw,
+                    "tilt": tilt,
+                    "wx": _finite_round(gyr_a[idx, 0], 3) if gyr_a is not None else None,
+                    "wy": _finite_round(gyr_a[idx, 1], 3) if gyr_a is not None else None,
+                    "wz": _finite_round(gyr_a[idx, 2], 3) if gyr_a is not None else None,
+                    "l_ap": _finite_round(math.degrees(float(ank_a[idx, 0])), 2) if (ank_a is not None and math.isfinite(float(ank_a[idx, 0]))) else None,
+                    "l_ar": _finite_round(math.degrees(float(ank_a[idx, 1])), 2) if (ank_a is not None and math.isfinite(float(ank_a[idx, 1]))) else None,
+                    "r_ap": _finite_round(math.degrees(float(ank_a[idx, 2])), 2) if (ank_a is not None and math.isfinite(float(ank_a[idx, 2]))) else None,
+                    "r_ar": _finite_round(math.degrees(float(ank_a[idx, 3])), 2) if (ank_a is not None and math.isfinite(float(ank_a[idx, 3]))) else None,
                     "max_rpm": round(float(np.nanmax(np.abs(rpm_a[idx]))), 2) if rpm_a is not None and np.isfinite(rpm_a[idx]).any() else 0.0,
                     "max_curr": round(float(np.nanmax(np.abs(cur_a[idx]))), 2) if cur_a is not None and np.isfinite(cur_a[idx]).any() else 0.0,
                     "max_temp": round(float(np.nanmax(tmp_a[idx])), 1) if tmp_a is not None and np.isfinite(tmp_a[idx]).any() else 0.0,
                     "max_mos": round(float(np.nanmax(mos_a[idx])), 1) if mos_a is not None and np.isfinite(mos_a[idx]).any() else 0.0,
-                    "odom": [round(float(x), 4) for x in odo_a[idx]] if odo_a is not None else None,
-                    "pos": [round(float(x), 4) if math.isfinite(x) else None for x in pos_a[idx]] if pos_a is not None else None,
-                    "rpm": [round(float(x), 2) if math.isfinite(x) else None for x in rpm_a[idx]] if rpm_a is not None else None,
-                    "curr": [round(float(x), 2) if math.isfinite(x) else None for x in cur_a[idx]] if cur_a is not None else None,
+                    "odom": [_finite_round(x, 4) for x in odo_a[idx]] if (odo_a is not None and np.isfinite(odo_a[idx]).all()) else None,
+                    "pos": [_finite_round(x, 4) for x in pos_a[idx]] if pos_a is not None else None,
+                    "rpm": [_finite_round(x, 2) for x in rpm_a[idx]] if rpm_a is not None else None,
+                    "curr": [_finite_round(x, 2) for x in cur_a[idx]] if cur_a is not None else None,
                 })
             snap = dict(self.meta) if isinstance(self.meta, dict) else {}
             if not snap.get("motors") and pos_a is not None:

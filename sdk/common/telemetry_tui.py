@@ -882,8 +882,10 @@ class TelemetryTUIRenderer:
 
         out.append("")
         rem = max(4, avail_h - len(out))
-        l_w = max(34, int(width * 0.54))
-        r_w = max(24, width - l_w - 3)
+        l_w = max(24, int(width * 0.54))
+        r_w = max(18, width - l_w - 3)
+        if l_w + r_w + 3 > width:
+            l_w = max(16, width - r_w - 3)
 
         if motors:
             by_mos = sorted(enumerate(motors), key=lambda kv: float(kv[1].get("mos_temp_c") or 0.0), reverse=True)
@@ -998,8 +1000,10 @@ class TelemetryTUIRenderer:
         return make_claude_section("TIMESTAMP SYNC & ROS 2", lines, width, right_meta=f"{len(keys)}/{snap.get('total_discovered_topics', 0)}")
 
     def _render_power_tab(self, snap: Dict[str, Any], width: int, max_rows: int) -> List[str]:
-        l_w = max(44, int(width * 0.58))
-        r_w = max(28, width - l_w - 3)
+        l_w = max(36, int(width * 0.58))
+        r_w = max(22, width - l_w - 3)
+        if l_w + r_w + 3 > width:
+            l_w = max(24, width - r_w - 3)
         bat = snap.get("battery") or {}
         pb = snap.get("power_board") or {}
         pk = snap.get("power_keys") or {}
@@ -1074,8 +1078,8 @@ class TelemetryTUIRenderer:
         height: Optional[int] = None,
     ) -> str:
         ts = shutil.get_terminal_size((132, 36))
-        w = max(84, int(width or ts.columns))
-        h = max(24, int(height or ts.lines))
+        w = max(72, int(width or ts.columns))
+        h = max(22, int(height or ts.lines))
 
         out: List[str] = []
         out.extend(self._render_header(snap, history, meta, w))
@@ -1094,10 +1098,10 @@ class TelemetryTUIRenderer:
                 )
             )
         else:
-            avail_h = max(14, h - len(out) - 1)
+            avail_h = max(12, h - len(out) - 1)
             if self.tab == 1:
-                left_w = 26 if w >= 112 else 24
-                right_w = max(50, w - left_w - 3)
+                left_w = 26 if w >= 112 else (24 if w >= 92 else 22)
+                right_w = max(36, w - left_w - 3)
                 l_col = self._render_left_column(snap, left_w)
                 r_col = self._render_right_column(snap, history, right_w, avail_h)
                 out.extend(hstack_open([l_col, r_col], [left_w, right_w], gap=3))

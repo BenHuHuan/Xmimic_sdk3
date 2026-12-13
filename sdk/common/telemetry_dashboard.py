@@ -17,7 +17,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 
 def _json_clean(obj: Any) -> Any:
@@ -2007,9 +2007,10 @@ class TelemetryDashboardServer:
                 if path.startswith("/api/runs/"):
                     parts = path.strip("/").split("/")
                     if len(parts) == 4:
-                        _, _, run_name, kind = parts
+                        _, _, raw_run_name, kind = parts
+                        run_name = unquote(raw_run_name)
                         out_dir = getattr(dashboard.recorder, "out_dir", None)
-                        if out_dir and "/" not in run_name and ".." not in run_name:
+                        if out_dir and run_name and "/" not in run_name and "\\" not in run_name and ".." not in run_name:
                             run_dir = (Path(out_dir).resolve().parent / run_name).resolve()
                             if run_dir.parent == Path(out_dir).resolve().parent and run_dir.is_dir():
                                 fmap = {
@@ -2040,6 +2041,8 @@ class TelemetryDashboardServer:
                 if path == "/api/stream":
                     try:
                         req_hz = float(qs.get("hz", [5.0])[0])
+                        if not math.isfinite(req_hz):
+                            req_hz = 5.0
                     except Exception:
                         req_hz = 5.0
                     dt = 1.0 / max(1.0, min(15.0, req_hz))
