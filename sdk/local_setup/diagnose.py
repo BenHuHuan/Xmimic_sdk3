@@ -118,9 +118,14 @@ def run_diagnostics(root_dir, strict_raisim=False):
         'joint_count': joint_count,
     }
 
-    # 4. MuJoCo default backend (4.0 + 3.3.7)
+    # 4. MuJoCo default backend (4.0 + 3.3.7) — match cli.py worktree/env discovery order
     scene_xml = sdk_a_dir / 'scene_unitree_visual.xml'
-    mj4 = _probe_mujoco(root / '.venv-mj4' / 'bin' / 'python', scene_xml)
+    mj4_candidates = [root / '.venv-mj4' / 'bin' / 'python']
+    if os.environ.get('XMIGCS_MJ4_PYTHON'):
+        mj4_candidates.insert(0, Path(os.environ['XMIGCS_MJ4_PYTHON']))
+    mj4_candidates.append(Path.home() / 'Xrobot3' / '.venv-mj4' / 'bin' / 'python')
+    mj4_py = next((c for c in mj4_candidates if os.access(c, os.X_OK)), mj4_candidates[0])
+    mj4 = _probe_mujoco(mj4_py, scene_xml)
     mj3 = _probe_mujoco(root / '.venv' / 'bin' / 'python' if os.access(root / '.venv' / 'bin' / 'python', os.X_OK) else sys.executable, scene_xml)
     mujoco_info = {
         'ok': mj4['ok'] or mj3['ok'],
