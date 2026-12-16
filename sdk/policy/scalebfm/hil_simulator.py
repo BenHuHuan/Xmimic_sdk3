@@ -35,7 +35,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from common.control_timing import LinearTargetInterpolator
 from common.hil_telemetry_bridge import (
     HilEndpoint,
     HilHardwareStatus,
@@ -181,7 +180,6 @@ class HilRunSummary:
     max_tilt_deg: float
     max_torque_nm: float
     out_dir: Optional[str]
-    interp_500hz: bool = False
     ankle_50nm_clamp_steps: int = 0
     max_ankle_motor_nm: float = 0.0
 
@@ -206,7 +204,6 @@ class ScaleBfmHilSimulator:
         max_run_tilt_deg: Optional[float] = None,
         ankle_backend: str = "auto",
         allow_mock_policy: bool = True,
-        interp_500hz: bool = False,
         out_dir: Optional[Path] = None,
     ) -> None:
         self.sdk_root = Path(sdk_root) if sdk_root else Path(__file__).resolve().parents[2]
@@ -222,7 +219,6 @@ class ScaleBfmHilSimulator:
         self.engine_path = Path(engine_path) if engine_path else None
         self.control_mode_override = control_mode
         self.allow_mock_policy = bool(allow_mock_policy)
-        self.interp_500hz = bool(interp_500hz)
         self.out_dir = Path(out_dir) if out_dir else None
 
         self.ankle_solver = create_parallel_ankle_solver(ankle_backend)
@@ -511,8 +507,6 @@ class ScaleBfmHilSimulator:
         max_tau = 0.0
         ankle_50nm_clamp_steps = 0
         max_ankle_motor_nm = 0.0
-        target_interp = LinearTargetInterpolator(n_substeps=10, enabled=self.interp_500hz)
-        target_interp.reset(self.mj_data.qpos[7:36])
 
         mj_viewer_ctx = None
         mj_viewer = None
@@ -572,16 +566,13 @@ class ScaleBfmHilSimulator:
                         self.mj_data.qpos[3:7] = self.robot_data.sdk_a_pelvis_quat.astype(np.float64)
                     self._mujoco.mj_forward(self.mj_model, self.mj_data)
                 else:
-                    # Closed-loop 500 Hz MuJoCo physics:
-                    #   - Linear target ramp across 10 substeps (when interp_500hz=True) eliminates 50 Hz ZOH torque kicks
-                    #   - Direction-preserving Jacobian-projected ±50 Nm parallel-ankle clamp on EVERY 500 Hz substep
-                    target_interp.set_target(q_des)
+                    # Closed-loop 500 Hz MuJoCo physics matching 50 Hz hardware ZOH target updates +
+                    # direction-preserving Jacobian-projected ±50 Nm parallel-ankle clamp on EVERY 500 Hz substep
                     step_ank_clipped = False
                     for sub in range(10):
                         q_sub = self.mj_data.qpos[7:36]
                         qd_sub = self.mj_data.qvel[6:35]
-                        q_des_sub = target_interp.at(sub)
-                        tau_sub = np.clip(kp * (q_des_sub - q_sub) + kd * (qd_des - qd_sub), -self.effort_limits, self.effort_limits)
+                        tau_sub = np.clip(kp * (q_des - q_sub) + kd * (qd_des - qd_sub), -self.effort_limits, self.effort_limits)
                         ank_q_sub = np.array([q_sub[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
                         ank_tau_sub = np.array([tau_sub[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
                         ank_tau_safe, tau_p_uncl, _tau_p_safe, ank_clipped = project_parallel_ankle_torque(
@@ -732,7 +723,6 @@ class ScaleBfmHilSimulator:
             max_tilt_deg=round(max_tilt, 2),
             max_torque_nm=round(max_tau, 2),
             out_dir=saved_dir,
-            interp_500hz=self.interp_500hz,
             ankle_50nm_clamp_steps=int(ankle_50nm_clamp_steps),
             max_ankle_motor_nm=round(max_ankle_motor_nm, 2),
         )

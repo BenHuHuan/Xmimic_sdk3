@@ -6,8 +6,8 @@ Verifies:
      workspace and PurePythonFuncSPTrans rejects unguarded singular poses without stale roots.
   2. Closed-form 2x2 parallel-ankle Jacobian matches OptimizedFuncSPTrans to <1e-12 and
      project_parallel_ankle_torque enforces <= 50.0 Nm with 0.00 deg wrench direction distortion.
-  3. LinearTargetInterpolator ramps 50 Hz targets cleanly across 10x 500 Hz substeps and cuts
-     closed-loop 500 Hz boundary torque kicks >50% in ScaleBfmHilSimulator without losing stability.
+  3. ScaleBfmHilSimulator runs 50 Hz hardware-aligned ZOH closed-loop MuJoCo with 500 Hz
+     Jacobian-projected parallel-ankle clamping on all 10 substeps and live ankle motor telemetry.
   4. Both Tiangong 3 MJCF XMLs eliminate the 3 verified rawCAD=False 2-hop convex-hull phantom
      collisions while preserving genuine 3-hop (hip_yaw<->pelvis) and arm-vs-hip collision checks.
 """
@@ -26,7 +26,6 @@ SDK = ROOT / "sdk"
 if str(SDK) not in sys.path:
     sys.path.insert(0, str(SDK))
 
-from common.control_timing import LinearTargetInterpolator  # noqa: E402
 from common.parallel_ankle import (  # noqa: E402
     OptimizedFuncSPTrans,
     PurePythonFuncSPTrans,
@@ -117,83 +116,28 @@ def test_2_jacobian_parity_and_wrench_preserving_clamp() -> None:
     )
 
 
-def test_3_interpolator_and_hil_ab() -> None:
-    # Unit checks on LinearTargetInterpolator
-    interp = LinearTargetInterpolator(n_substeps=10, enabled=True)
-    interp.reset(np.zeros(4))
-    interp.set_target(np.ones(4))
-    np.testing.assert_allclose(interp.at(0), np.full(4, 0.1), atol=1e-12)
-    np.testing.assert_allclose(interp.at(4), np.full(4, 0.5), atol=1e-12)
-    np.testing.assert_allclose(interp.at(9), np.full(4, 1.0), atol=1e-12)
-
-    zoh = LinearTargetInterpolator(n_substeps=10, enabled=False)
-    zoh.reset(np.zeros(4))
-    zoh.set_target(np.ones(4))
-    np.testing.assert_allclose(zoh.at(0), np.ones(4), atol=1e-12)
-
-    # Closed-loop MuJoCo 500 Hz A/B check (2.0s brisk walk via ScaleBfmHilSimulator)
+def test_3_hil_50hz_zoh_and_ankle_telemetry() -> None:
     motion_npz = SDK / "policy/scalebfm/fixed_test_motion.npz"
     if not motion_npz.is_file():
-        print("[SKIP] Test 3b: fixed_test_motion.npz not present")
+        print("[SKIP] Test 3: fixed_test_motion.npz not present")
         return
 
-    import mujoco
     from policy.scalebfm.hil_simulator import ScaleBfmHilSimulator
 
-    def measure_boundary_jump(interp_flag: bool):
-        sim = ScaleBfmHilSimulator(
-            sdk_root=SDK,
-            hil_mode="off",
-            teleop_kind="file",
-            motion_npz=motion_npz,
-            control_mode=7,
-            interp_500hz=interp_flag,
-            out_dir=None,
-        )
-        # Monkey-patch mj_step briefly to record 500 Hz applied ctrl waveform
-        ctrls = []
-        orig_step = sim._mujoco.mj_step
-
-        def wrapped_step(m, d):
-            ctrls.append(d.ctrl[:29].copy())
-            return orig_step(m, d)
-
-        sim._mujoco.mj_step = wrapped_step
-        try:
-            summary = sim.run(seconds=2.0, viewer=False, realtime=False, verbose=False)
-        finally:
-            sim._mujoco.mj_step = orig_step
-
-        arr = np.asarray(ctrls, dtype=np.float64)
-        # Skip initial 200ms startup settling (first 100 substeps)
-        diffs = np.abs(np.diff(arr[100:], axis=0))
-        bnd_mask = (np.arange(len(diffs)) % 10) == 9
-        mean_bnd = float(np.mean(diffs[bnd_mask]))
-        mean_intra = float(np.mean(diffs[~bnd_mask]))
-        return summary, mean_bnd, mean_intra
-
-    s_zoh, bnd_zoh, intra_zoh = measure_boundary_jump(False)
-    s_int, bnd_int, intra_int = measure_boundary_jump(True)
-
-    # Confirm default constructor aligns strictly with 50 Hz hardware ZOH (interp_500hz=False)
-    sim_default = ScaleBfmHilSimulator(
+    sim = ScaleBfmHilSimulator(
         sdk_root=SDK,
         hil_mode="off",
-        teleop_kind="standing",
-        allow_mock_policy=True,
+        teleop_kind="file",
+        motion_npz=motion_npz,
+        control_mode=7,
         out_dir=None,
     )
-    assert sim_default.interp_500hz is False, "Default hil_simulator must match 50 Hz hardware ZOH (interp_500hz=False)"
-
-    assert s_zoh.fallback_state is None and s_int.fallback_state is None, "Fallback triggered in 2s walk!"
-    assert s_int.interp_500hz is True and s_zoh.interp_500hz is False
-    assert s_int.max_ankle_motor_nm > 5.0, "Expected live max_ankle_motor_nm telemetry"
-    reduction_pct = (1.0 - bnd_int / max(bnd_zoh, 1e-9)) * 100.0
-    assert reduction_pct > 50.0, f"Expected >50% boundary torque jump reduction, got {reduction_pct:.1f}%"
+    summary = sim.run(seconds=2.0, viewer=False, realtime=False, verbose=False)
+    assert summary.fallback_state is None, f"Unexpected fallback: {summary.fallback_state}"
+    assert summary.max_ankle_motor_nm > 5.0, "Expected live max_ankle_motor_nm telemetry"
     print(
-        f"[PASS] Test 3: 500Hz LinearTargetInterpolator cuts 50Hz boundary jump by -{reduction_pct:.1f}% "
-        f"({bnd_zoh:.3f} -> {bnd_int:.3f} Nm, ratio {bnd_zoh/intra_zoh:.1f}x -> {bnd_int/intra_int:.1f}x) | "
-        f"max_tilt={s_int.max_tilt_deg} deg | max_ankle_motor={s_int.max_ankle_motor_nm} Nm"
+        f"[PASS] Test 3: 50Hz ZOH HIL closed-loop walk OK | max_tilt={summary.max_tilt_deg} deg | "
+        f"max_ankle_motor={summary.max_ankle_motor_nm} Nm | clamp_steps={summary.ankle_50nm_clamp_steps}"
     )
 
 
@@ -264,7 +208,7 @@ def test_4_mjcf_2hop_excludes_and_real_collision_preservation() -> None:
 def main() -> int:
     test_1_diamond_guard_and_singularity_rejection()
     test_2_jacobian_parity_and_wrench_preserving_clamp()
-    test_3_interpolator_and_hil_ab()
+    test_3_hil_50hz_zoh_and_ankle_telemetry()
     test_4_mjcf_2hop_excludes_and_real_collision_preservation()
     print("\nALL_SYS0_TIER0_UPGRADE_TESTS_PASSED")
     return 0
