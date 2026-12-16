@@ -35,13 +35,19 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from common.control_timing import LinearTargetInterpolator
 from common.hil_telemetry_bridge import (
     HilEndpoint,
     HilHardwareStatus,
     RealHardwareTelemetryBridge,
     detect_real_hardware_endpoint,
 )
-from common.parallel_ankle import ACTIVE_ANKLE_BACKEND, create_parallel_ankle_solver
+from common.parallel_ankle import (
+    ACTIVE_ANKLE_BACKEND,
+    create_parallel_ankle_solver,
+    guard_ankle_diamond,
+    project_parallel_ankle_torque,
+)
 from common.robot_data import RobotData
 from common.torque_limiter import clamp_parallel_ankle_torque
 from FSM.fsm_base import FSMStateName
@@ -175,6 +181,9 @@ class HilRunSummary:
     max_tilt_deg: float
     max_torque_nm: float
     out_dir: Optional[str]
+    interp_500hz: bool = False
+    ankle_50nm_clamp_steps: int = 0
+    max_ankle_motor_nm: float = 0.0
 
 
 class ScaleBfmHilSimulator:
@@ -197,6 +206,7 @@ class ScaleBfmHilSimulator:
         max_run_tilt_deg: Optional[float] = None,
         ankle_backend: str = "auto",
         allow_mock_policy: bool = True,
+        interp_500hz: bool = False,
         out_dir: Optional[Path] = None,
     ) -> None:
         self.sdk_root = Path(sdk_root) if sdk_root else Path(__file__).resolve().parents[2]
@@ -212,6 +222,7 @@ class ScaleBfmHilSimulator:
         self.engine_path = Path(engine_path) if engine_path else None
         self.control_mode_override = control_mode
         self.allow_mock_policy = bool(allow_mock_policy)
+        self.interp_500hz = bool(interp_500hz)
         self.out_dir = Path(out_dir) if out_dir else None
 
         self.ankle_solver = create_parallel_ankle_solver(ankle_backend)
@@ -320,7 +331,7 @@ class ScaleBfmHilSimulator:
         tau_s = self.mj_data.ctrl[:29].astype(np.float64).copy()
 
         # Roundtrip ankle state through real parallel-ankle IK -> FK to capture real linkage kinematics
-        ank_q = np.array([q_s[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
+        ank_q = guard_ankle_diamond([q_s[i] for i in self.ANKLE_SLOTS])
         ank_qd = np.array([qd_s[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
         ank_tau = np.array([tau_s[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
         if self.ankle_solver.set_s_des(ank_q, ank_qd, ank_tau) and self.ankle_solver.calc_joint_pos_ref():
@@ -368,27 +379,25 @@ class ScaleBfmHilSimulator:
         tau_s = kp * (q_des - q_s) + kd * (qd_des - qd_s)
         tau_s = np.clip(tau_s, -self.effort_limits, self.effort_limits)
 
-        # Real hardware parallel-ankle IK + motor torque clamp
+        # Real hardware parallel-ankle IK + direction-preserving Jacobian-projected ±50 Nm clamp
         t0 = time.perf_counter_ns()
-        ank_q_des = np.array([q_des[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
+        ank_q_des = guard_ankle_diamond([q_des[i] for i in self.ANKLE_SLOTS])
         ank_qd_des = np.array([qd_des[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
         ank_tau_des = np.array([tau_s[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
         ank_q_cur = np.array([q_s[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
-        ank_qd_cur = np.array([qd_s[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
+
+        ank_tau_safe, _tau_p_uncl, _tau_p_safe, _ = project_parallel_ankle_torque(
+            ank_q_cur, ank_tau_des, motor_limit_nm=50.0
+        )
+        for k, idx in enumerate(self.ANKLE_SLOTS):
+            tau_s[idx] = float(np.clip(ank_tau_safe[k], -self.effort_limits[idx], self.effort_limits[idx]))
 
         q_p_cmd = ank_q_des.copy()
-        if self.ankle_solver.set_s_des(ank_q_des, ank_qd_des, ank_tau_des) and self.ankle_solver.calc_joint_pos_ref():
-            # Ensure Jacobian reflects current ankle state before torque projection
+        if self.ankle_solver.set_s_des(ank_q_des, ank_qd_des, ank_tau_safe) and self.ankle_solver.calc_joint_pos_ref():
             self.ankle_solver.calc_joint_tor_des()
-            ok_p, q_p_des, qd_p_des, tau_p_des = self.ankle_solver.get_p_des()
+            ok_p, q_p_des, _qd_p_des, _tau_p_des = self.ankle_solver.get_p_des()
             if ok_p:
                 q_p_cmd = q_p_des
-                tau_p_clamped, _ = clamp_parallel_ankle_torque(tau_p_des, np.full(4, 50.0, dtype=np.float64))
-                if self.ankle_solver.set_p_est(q_p_des, qd_p_des, tau_p_clamped) and self.ankle_solver.calcFK() and self.ankle_solver.calcIK():
-                    ok_s, _qs, _qds, tau_s_eff = self.ankle_solver.get_s_state()
-                    if ok_s:
-                        for k, idx in enumerate(self.ANKLE_SLOTS):
-                            tau_s[idx] = float(np.clip(tau_s_eff[k], -self.effort_limits[idx], self.effort_limits[idx]))
         ankle_us = (time.perf_counter_ns() - t0) * 1e-3
         return tau_s, q_p_cmd, ankle_us
 
@@ -500,6 +509,10 @@ class ScaleBfmHilSimulator:
         fallback_state: Optional[str] = None
         max_tilt = 0.0
         max_tau = 0.0
+        ankle_50nm_clamp_steps = 0
+        max_ankle_motor_nm = 0.0
+        target_interp = LinearTargetInterpolator(n_substeps=10, enabled=self.interp_500hz)
+        target_interp.reset(self.mj_data.qpos[7:36])
 
         mj_viewer_ctx = None
         mj_viewer = None
@@ -559,17 +572,30 @@ class ScaleBfmHilSimulator:
                         self.mj_data.qpos[3:7] = self.robot_data.sdk_a_pelvis_quat.astype(np.float64)
                     self._mujoco.mj_forward(self.mj_model, self.mj_data)
                 else:
-                    # Closed-loop 500 Hz MuJoCo physics with 500 Hz motor-firmware PD + effort clamp
+                    # Closed-loop 500 Hz MuJoCo physics:
+                    #   - Linear target ramp across 10 substeps (when interp_500hz=True) eliminates 50 Hz ZOH torque kicks
+                    #   - Direction-preserving Jacobian-projected ±50 Nm parallel-ankle clamp on EVERY 500 Hz substep
+                    target_interp.set_target(q_des)
+                    step_ank_clipped = False
                     for sub in range(10):
                         q_sub = self.mj_data.qpos[7:36]
                         qd_sub = self.mj_data.qvel[6:35]
-                        tau_sub = np.clip(kp * (q_des - q_sub) + kd * (qd_des - qd_sub), -self.effort_limits, self.effort_limits)
-                        if sub == 0:
-                            # Apply real parallel-ankle ±50 Nm pair clamp on ankle torques
+                        q_des_sub = target_interp.at(sub)
+                        tau_sub = np.clip(kp * (q_des_sub - q_sub) + kd * (qd_des - qd_sub), -self.effort_limits, self.effort_limits)
+                        ank_q_sub = np.array([q_sub[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
+                        ank_tau_sub = np.array([tau_sub[i] for i in self.ANKLE_SLOTS], dtype=np.float64)
+                        ank_tau_safe, tau_p_uncl, _tau_p_safe, ank_clipped = project_parallel_ankle_torque(
+                            ank_q_sub, ank_tau_sub, motor_limit_nm=50.0
+                        )
+                        max_ankle_motor_nm = max(max_ankle_motor_nm, float(np.max(np.abs(tau_p_uncl))))
+                        if ank_clipped:
+                            step_ank_clipped = True
                             for k, idx in enumerate(self.ANKLE_SLOTS):
-                                tau_sub[idx] = tau_s[idx]
+                                tau_sub[idx] = float(np.clip(ank_tau_safe[k], -self.effort_limits[idx], self.effort_limits[idx]))
                         self.mj_data.ctrl[:29] = tau_sub
                         self._mujoco.mj_step(self.mj_model, self.mj_data)
+                    if step_ank_clipped:
+                        ankle_50nm_clamp_steps += 1
                     tau_s = tau_sub
 
                 if mj_viewer is not None:
@@ -706,6 +732,9 @@ class ScaleBfmHilSimulator:
             max_tilt_deg=round(max_tilt, 2),
             max_torque_nm=round(max_tau, 2),
             out_dir=saved_dir,
+            interp_500hz=self.interp_500hz,
+            ankle_50nm_clamp_steps=int(ankle_50nm_clamp_steps),
+            max_ankle_motor_nm=round(max_ankle_motor_nm, 2),
         )
         if saved_dir:
             (Path(saved_dir) / "hil_summary.json").write_text(

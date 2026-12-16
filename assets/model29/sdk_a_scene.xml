@@ -275,6 +275,10 @@
     <exclude body1="knee_pitch_l_link" body2="ankle_roll_l_link" />
     <exclude body1="knee_pitch_r_link" body2="ankle_roll_r_link" />
     <exclude body1="pelvis" body2="waist_roll_link" />
+    <!-- Verified rawCAD=False 2-hop joint-housing exclusions (eliminates convex-hull phantom spikes in deep kneel while preserving real 3-hop hip_yaw<->pelvis and arm<->hip collisions) -->
+    <exclude body1="pelvis" body2="hip_roll_l_link" />
+    <exclude body1="pelvis" body2="hip_roll_r_link" />
+    <exclude body1="waist_yaw_link" body2="waist_pitch_link" />
   </contact>
   <actuator>
     <motor name="hip_pitch_l_joint" joint="hip_pitch_l_joint" ctrllimited="true" ctrlrange="-235 235" />
