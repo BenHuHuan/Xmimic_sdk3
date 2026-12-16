@@ -662,18 +662,25 @@ class OptimizedFuncSPTrans:
         alpha2_candidates = [math.acos(csalpha21), -math.acos(csalpha21),
                            math.acos(csalpha22), -math.acos(csalpha22)]
 
-        # 选择有效解
+        # 选择有效解（若无 [-PI/2, PI/2] 内的实根则显式报错，禁止返回旧值）
+        found1 = False
         for alpha1 in alpha1_candidates:
             if -self.PI/2 <= alpha1 <= self.PI/2:
                 if abs(a1 * math.cos(alpha1) + b1 * math.sin(alpha1) - c1) <= 1e-7:
                     self.alpha1_l_ref = alpha1
+                    found1 = True
                     break
 
+        found2 = False
         for alpha2 in alpha2_candidates:
             if -self.PI/2 <= alpha2 <= self.PI/2:
                 if abs(a2 * math.cos(alpha2) + b2 * math.sin(alpha2) - c2) <= 1e-7:
                     self.alpha2_l_ref = alpha2
+                    found2 = True
                     break
+
+        if not (found1 and found2):
+            return False
 
         self.qP_l_ref[0] = self.alpha1_l_ref - 0.3401
         self.qP_l_ref[1] = self.alpha2_l_ref - 0.3401
@@ -767,18 +774,25 @@ class OptimizedFuncSPTrans:
         alpha2_candidates = [math.acos(csalpha21), -math.acos(csalpha21),
                            math.acos(csalpha22), -math.acos(csalpha22)]
 
-        # 选择有效解
+        # 选择有效解（若无 [-PI/2, PI/2] 内的实根则显式报错，禁止返回旧值）
+        found1 = False
         for alpha1 in alpha1_candidates:
             if -self.PI/2 <= alpha1 <= self.PI/2:
                 if abs(a1 * math.cos(alpha1) + b1 * math.sin(alpha1) - c1) <= 1e-7:
                     self.alpha1_r_ref = alpha1
+                    found1 = True
                     break
 
+        found2 = False
         for alpha2 in alpha2_candidates:
             if -self.PI/2 <= alpha2 <= self.PI/2:
                 if abs(a2 * math.cos(alpha2) + b2 * math.sin(alpha2) - c2) <= 1e-7:
                     self.alpha2_r_ref = alpha2
+                    found2 = True
                     break
+
+        if not (found1 and found2):
+            return False
 
         self.qP_r_ref[0] = self.alpha1_r_ref - 0.3401
         self.qP_r_ref[1] = self.alpha2_r_ref - 0.3401

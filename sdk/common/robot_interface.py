@@ -31,7 +31,11 @@ from .torque_limiter import (
 import functools
 import time
 import math
-from .parallel_ankle import FuncSPTrans
+from .parallel_ankle import (
+    FuncSPTrans,
+    guard_ankle_diamond,
+    project_parallel_ankle_torque,
+)
 
 from common.joystick import ControlFlag
 from geometry_msgs.msg import TwistStamped
@@ -1201,19 +1205,20 @@ class RobotInterfaceImpl(RobotInterface):
             print("qdot_d_s:", qdot_d_s)
             print("tor_d_s:", tor_d_s)
 
-        # 串转并计算：tor_d_s 已由期望 q_d_s 算出；传入 sptlib 的位置参考需落在并联连杆可解域内以避免无效 IK 报错
-        q_d_s_ik = q_d_s.copy()
-        if tl_active:
-            for p_i, r_i in ((0, 1), (2, 3)):
-                p_val = float(np.clip(q_d_s_ik[p_i], -1.10, 0.48))
-                r_val = float(np.clip(q_d_s_ik[r_i], -0.45, 0.45))
-                env_norm = abs(p_val) / 1.10 + abs(r_val) / 0.52
-                if env_norm > 1.0:
-                    p_val /= env_norm
-                    r_val /= env_norm
-                q_d_s_ik[p_i] = p_val
-                q_d_s_ik[r_i] = r_val
-        self.fun_s2p.set_s_des(q_d_s_ik, qdot_d_s, tor_d_s)
+        # 串转并计算：
+        # 1) 始终对传入 sptlib 的串联角度应用零奇异菱形护栏（避免 ErrorID00/01 静默返回旧值或 aarch64 报错）
+        # 2) 在进入 sptlib 之前通过当前姿态解析雅可比做保方向比例 ±50 Nm 限幅（避免厂商 C++ 内部逐维截断导致力矩方向畸变）
+        q_d_s_ik = guard_ankle_diamond(q_d_s)
+        motor_lim_p = np.full(4, 50.0, dtype=np.float64)
+        if tl_active and ankle_lim is not None:
+            motor_lim_p = np.minimum(motor_lim_p, np.asarray(ankle_lim, dtype=np.float64))
+        tor_d_s_proj, _tor_p_uncl, _tor_p_proj, p_proj_clipped = project_parallel_ankle_torque(
+            q_a_s, tor_d_s, motor_limit_nm=motor_lim_p
+        )
+        if p_proj_clipped and self.last_torque_limit_stats:
+            self.last_torque_limit_stats["parallel_ankle_clipped"] = True
+
+        self.fun_s2p.set_s_des(q_d_s_ik, qdot_d_s, tor_d_s_proj)
         self.fun_s2p.calc_joint_pos_ref()
         self.fun_s2p.calc_joint_tor_des()
         success, q_d_p, qdot_d_p, tor_d_p = self.fun_s2p.get_p_des()
@@ -1221,7 +1226,7 @@ class RobotInterfaceImpl(RobotInterface):
             raise RuntimeError("sptlib get_p_des failed or returned invalid/non-finite ankle command")
 
         if tl_active and ankle_lim is not None:
-            tor_d_p, p_clipped = clamp_parallel_ankle_torque(tor_d_p, ankle_lim)
+            tor_d_p, p_clipped = clamp_parallel_ankle_torque(tor_d_p, motor_lim_p)
             if p_clipped and self.last_torque_limit_stats:
                 self.last_torque_limit_stats["parallel_ankle_clipped"] = True
 
