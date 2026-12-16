@@ -52,7 +52,6 @@ def main() -> int:
     parser.add_argument("--mode", type=int, default=None, choices=range(8), help="ScaleBFM control mode 0..7 (default from config: 7=WholeBody-14)")
     parser.add_argument("--max-run-tilt", type=float, default=None, help="Override FSM max_run_tilt_deg (e.g. 75 for deep kneeling)")
     parser.add_argument("--ankle-backend", choices=("auto", "cpp", "python"), default="auto", help="Parallel ankle solver backend")
-    parser.add_argument("--no-interp-500hz", action="store_true", help="Disable 500 Hz linear target interpolation (use raw 50 Hz ZOH steps)")
     parser.add_argument("--seconds", type=float, default=5.0, help="Simulation duration in seconds (default 5.0; ignored until viewer closes if --seconds 0)")
     parser.add_argument("--viewer", action="store_true", help="Open interactive 3D MuJoCo viewer")
     parser.add_argument("--render-mp4", type=Path, default=None, help="Record 50 Hz offscreen MuJoCo MP4 video")
@@ -76,7 +75,6 @@ def main() -> int:
         control_mode=args.mode,
         max_run_tilt_deg=args.max_run_tilt,
         ankle_backend=args.ankle_backend,
-        interp_500hz=not args.no_interp_500hz,
         out_dir=out_dir,
     )
     summary = sim.run(

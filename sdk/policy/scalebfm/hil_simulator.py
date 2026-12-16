@@ -181,7 +181,7 @@ class HilRunSummary:
     max_tilt_deg: float
     max_torque_nm: float
     out_dir: Optional[str]
-    interp_500hz: bool = True
+    interp_500hz: bool = False
     ankle_50nm_clamp_steps: int = 0
     max_ankle_motor_nm: float = 0.0
 
@@ -206,7 +206,7 @@ class ScaleBfmHilSimulator:
         max_run_tilt_deg: Optional[float] = None,
         ankle_backend: str = "auto",
         allow_mock_policy: bool = True,
-        interp_500hz: bool = True,
+        interp_500hz: bool = False,
         out_dir: Optional[Path] = None,
     ) -> None:
         self.sdk_root = Path(sdk_root) if sdk_root else Path(__file__).resolve().parents[2]

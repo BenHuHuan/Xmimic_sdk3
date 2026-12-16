@@ -175,6 +175,16 @@ def test_3_interpolator_and_hil_ab() -> None:
     s_zoh, bnd_zoh, intra_zoh = measure_boundary_jump(False)
     s_int, bnd_int, intra_int = measure_boundary_jump(True)
 
+    # Confirm default constructor aligns strictly with 50 Hz hardware ZOH (interp_500hz=False)
+    sim_default = ScaleBfmHilSimulator(
+        sdk_root=SDK,
+        hil_mode="off",
+        teleop_kind="standing",
+        allow_mock_policy=True,
+        out_dir=None,
+    )
+    assert sim_default.interp_500hz is False, "Default hil_simulator must match 50 Hz hardware ZOH (interp_500hz=False)"
+
     assert s_zoh.fallback_state is None and s_int.fallback_state is None, "Fallback triggered in 2s walk!"
     assert s_int.interp_500hz is True and s_zoh.interp_500hz is False
     assert s_int.max_ankle_motor_nm > 5.0, "Expected live max_ankle_motor_nm telemetry"
