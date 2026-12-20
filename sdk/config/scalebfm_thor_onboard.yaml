@@ -76,6 +76,10 @@ scalebfm:
   require_fix_entry: true
   max_entry_tilt_deg: 15.0
   max_run_tilt_deg: 35.0
+  tilt_guard_enabled: true          # Set false on hardware to disable runtime tilt E-stop manually
+  adaptive_tilt_guard_enabled: true # Auto-relax tilt limit to 85 deg during kneel/squat (target pelvis_z < 0.65m)
+  low_pose_pelvis_z_m: 0.65
+  max_low_pose_tilt_deg: 85.0
   torque_limit_enabled: true
   torque_limit_scale: 1.0
   action_filter_enabled: false

@@ -153,6 +153,11 @@ class FSMStateScaleBFM(FSMState):
         self.l3_disconnect_timeout_s = float(self.settings.get("l3_disconnect_timeout_s", 2.0))
         self.max_entry_tilt_deg = float(self.settings.get("max_entry_tilt_deg", 15.0))
         self.max_run_tilt_deg = float(self.settings.get("max_run_tilt_deg", 35.0))
+        self.tilt_guard_enabled = bool(self.settings.get("tilt_guard_enabled", True))
+        self.adaptive_tilt_guard_enabled = bool(self.settings.get("adaptive_tilt_guard_enabled", True))
+        self.low_pose_pelvis_z_m = float(self.settings.get("low_pose_pelvis_z_m", 0.65))
+        self.low_pose_blend_span_m = max(float(self.settings.get("low_pose_blend_span_m", 0.15)), 1e-3)
+        self.max_low_pose_tilt_deg = float(self.settings.get("max_low_pose_tilt_deg", 85.0))
         self.require_fix_entry = bool(self.settings.get("require_fix_entry", self.hardware))
 
         # Backend (TensorRT .engine -> ORT TRT/CUDA/CPU)
@@ -195,6 +200,7 @@ class FSMStateScaleBFM(FSMState):
         self._pos_offset = np.zeros(3, dtype=np.float32)
         self._quat_offset = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
         self._calibrated = False
+        self._last_ref_pelvis_z: float = 1.0
         self._last_valid_pos_b: Optional[np.ndarray] = None
         self._last_valid_rot_b: Optional[np.ndarray] = None
         self._last_valid_toff: Optional[np.ndarray] = None
@@ -342,10 +348,28 @@ class FSMStateScaleBFM(FSMState):
         self._degraded_l2 = False
         self.active_mode = self.requested_mode
         self._force_fallback_state = None
+        self._last_ref_pelvis_z = 1.0
         self._last_valid_pos_b = None
         self._last_valid_rot_b = None
         self._last_valid_toff = None
         self._calibrate_alignment(robot_q)
+
+    def effective_run_tilt_limit_deg(self, ref_pelvis_z: Optional[float] = None) -> Optional[float]:
+        """Return effective runtime tilt limit (deg), or None if tilt guard is disabled.
+
+        During intentional low poses (crouch / double-knee kneel where teleop reference pelvis Z
+        falls below ``low_pose_pelvis_z_m``), smoothly relaxes the tilt threshold up to
+        ``max_low_pose_tilt_deg`` so heavy-box kneel-pickup does not false-trigger E-stop, while
+        preserving strict ``max_run_tilt_deg`` during upright standing and walking.
+        """
+        if not self.tilt_guard_enabled:
+            return None
+        if not self.adaptive_tilt_guard_enabled:
+            return float(self.max_run_tilt_deg)
+        z = self._last_ref_pelvis_z if ref_pelvis_z is None else float(ref_pelvis_z)
+        low_limit = max(float(self.max_run_tilt_deg), float(self.max_low_pose_tilt_deg))
+        alpha = float(np.clip((z - self.low_pose_pelvis_z_m) / self.low_pose_blend_span_m, 0.0, 1.0))
+        return low_limit + alpha * (float(self.max_run_tilt_deg) - low_limit)
 
     def _update_mode_and_safety(
         self, now_mono: float, robot_q: np.ndarray
@@ -359,10 +383,20 @@ class FSMStateScaleBFM(FSMState):
         if btns.get("calibrate"):
             self._calibrate_alignment(robot_q)
 
+        latest_for_tilt = self.teleop.latest_frame()
+        if latest_for_tilt is not None and np.isfinite(latest_for_tilt.body_pos_w[0, 2]):
+            self._last_ref_pelvis_z = float(latest_for_tilt.body_pos_w[0, 2])
+
         tilt_deg = _tilt_deg_from_quat_wxyz(robot_q)
-        if tilt_deg > self.max_run_tilt_deg:
+        eff_tilt_limit = self.effective_run_tilt_limit_deg(self._last_ref_pelvis_z)
+        if eff_tilt_limit is not None and tilt_deg > eff_tilt_limit:
             self._force_fallback_state = FSMStateName.STOP
-            return None, {"event": f"tilt_exceeded:{tilt_deg:.1f}deg"}
+            return None, {
+                "event": f"tilt_exceeded:{tilt_deg:.1f}deg>{eff_tilt_limit:.1f}deg",
+                "tilt_deg": tilt_deg,
+                "effective_tilt_limit_deg": eff_tilt_limit,
+                "ref_pelvis_z": self._last_ref_pelvis_z,
+            }
 
         h = self.teleop.health(now_mono=now_mono)
 
@@ -427,6 +461,8 @@ class FSMStateScaleBFM(FSMState):
         return (t_pos_b, t_rot_b, toff_b), {
             "age_s": age_s,
             "tilt_deg": tilt_deg,
+            "effective_tilt_limit_deg": eff_tilt_limit,
+            "ref_pelvis_z": self._last_ref_pelvis_z,
             "retarget_ms": h.retarget_ms,
         }
 

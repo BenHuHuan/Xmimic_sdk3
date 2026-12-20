@@ -72,6 +72,10 @@ scalebfm:
   require_fix_entry: true           # Hardware: only allow entering SCALEBFM from FIX standing
   max_entry_tilt_deg: 15.0
   max_run_tilt_deg: 35.0
+  tilt_guard_enabled: true
+  adaptive_tilt_guard_enabled: true
+  low_pose_pelvis_z_m: 0.65
+  max_low_pose_tilt_deg: 85.0
   torque_limit_enabled: true
   torque_limit_scale: 1.0
   action_filter_enabled: false
