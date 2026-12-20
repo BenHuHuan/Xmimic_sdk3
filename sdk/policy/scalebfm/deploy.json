@@ -2,12 +2,12 @@
   "format": "scalebfm_tiangong3_deploy_v1",
   "robot_name": "tiangong3_v2_29_head_fixed",
   "model_size": "xxxl_6l",
-  "checkpoint_path": "/data/Huan/scalebfm_tiangong3/logs/tiangong3_bfm_xxxl6l_v4_pro6000_1/model_23000.pt",
-  "checkpoint_iter": 23000,
-  "checkpoint_sha256": "d6c1d09cd9ed11d7fa4909c42fc4b344aedadace94a685461c8d4eadb53840ac",
+  "checkpoint_path": "tiangong3_bfm_xxxl6l_v9_final_from30k_2gpu/model_31750.pt",
+  "checkpoint_iter": 31750,
+  "checkpoint_sha256": "ab3520d1b181bd0f2bb0d994143a986d4090cef211eac9c2249547e6b5f99c23",
   "onnx_file": "policy.onnx",
   "onnx_opset": 17,
-  "onnx_sha256": "18ec40a75c03c055b13b97f8f65c1eaacd3d046d34dff213af03e63c5aa15647",
+  "onnx_sha256": "47ee6fa7e9ac816f976fbe93282d76212034080cd940fe32339771197bac508e",
   "input_names": [
     "root_quat_buffer",
     "base_ang_vel_buffer",
@@ -388,9 +388,18 @@
     40.0
   ],
   "verification": {
-    "fk_pos_max_err_m": 1.1501368490929309e-07,
-    "fk_quat_max_err": 1.360920401927146e-07,
-    "ort_8mode_max_abs_diff": 4.291534423828125e-06,
-    "live_sim_max_abs_diff": 2.6226043701171875e-06
+    "fk_pos_max_err_m": 1.73056939223315e-07,
+    "fk_quat_max_err": 2.062359898413746e-07,
+    "ort_8mode_max_abs_diff": 2.2649765014648438e-06
+  },
+  "release_tag": "system0_v9_final_31750",
+  "training_preset": "v85_heft",
+  "benchmark_500hz_34cases": {
+    "total_pass": "33/34",
+    "heft_heavy_box_pass": "8/8",
+    "teleop_8modes_and_seq_pass": "8/8",
+    "kneel_box_16kg": "PASS (loc=9.1cm, 211W, ank50=0.06%)",
+    "walk_pd060": "PASS (loc=5.8cm, 362W, ank50=0.00%)",
+    "seq_kneel_hug10kg_walk": "PASS (loc=7.4cm, 271W, z=0.43->0.97m)"
   }
 }
