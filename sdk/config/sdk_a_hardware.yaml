@@ -291,8 +291,8 @@ sdk_a:
   action_filter_enabled: false
   action_filter_alpha: 0.35
   ref_name: STAND
-  ref_start: 50
-  ref_end: 240
+  ref_start: 184
+  ref_end: 184
 passive:
   stow_duration_s: 2.5
   fade_duration_s: 1.2

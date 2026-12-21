@@ -138,8 +138,8 @@ class FSMStateSDKA(FSMState):
                     yaw=pelvis.as_euler('xyz')[2]
                     self.heading=Rotation.from_euler('z',yaw).as_quat(scalar_first=True)[None].astype(np.float32)
             sensors=np.r_[d.q_a_s_[6:],d.q_dot_a_s_[6:],d.sdk_a_pelvis_quat,d.sdk_a_gyro][None].astype(np.float32)
-            ref_start=int(self.settings.get('ref_start',50))
-            ref_end=int(self.settings.get('ref_end',240))
+            ref_start=int(self.settings.get('ref_start',184))
+            ref_end=int(self.settings.get('ref_end',184))
             ref_span=max(1,ref_end-ref_start+1)
             ref_idx=ref_start+((self.phase+self.counter)%ref_span)
             prev_executed_raw=self.raw[0].copy()
