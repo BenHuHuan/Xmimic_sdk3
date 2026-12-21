@@ -50,6 +50,19 @@ robot_interface:
   clip_actions: false
   torque_limit_enabled: true
   torque_limit_scale: 1.0
+  # Opt-in whole-body peak power limit (disabled by default; enable only after testing).
+  power_limit:
+    enabled: false
+    peak_power_w: 2000.0
+    idle_power_w: 168.0
+    efficiency: 0.85
+    winding_resistance_ohm: 0.04
+    states:
+    - SDK_A
+    - FIX
+    - ZERO
+    - WALKAMP
+    - DEXAMP
   torque_limit_states:
   - SDK_A
   - FIX

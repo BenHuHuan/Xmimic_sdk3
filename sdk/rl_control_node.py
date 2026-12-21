@@ -251,8 +251,11 @@ class XMIGCSControlNode(Node):
         passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
         if passive_obj is None:
             return False
+        cur_state = self.robot_fsm.get_current_state()
+        if cur_state == FSMStateName.STOP:
+            return False
         if (
-            self.robot_fsm.get_current_state() == FSMStateName.PASSIVE
+            cur_state == FSMStateName.PASSIVE
             and passive_obj.is_complete
             and (not self.safe_shutdown_zero_damping or passive_obj.zero_damping_active)
         ):
@@ -557,13 +560,31 @@ def main(args=None):
     node = None
     stop = threading.Event()
     force_exit = threading.Event()
+    sig_count = [0]
+    console_fd_env = os.environ.get('TG_CONSOLE_FD')
+    console_fd = int(console_fd_env) if console_fd_env else 2
+
+    def _console_write(msg: bytes):
+        try:
+            os.write(console_fd, msg)
+        except OSError:
+            pass
+
     def _handle_sig(*_):
-        if not stop.is_set():
+        sig_count[0] += 1
+        if sig_count[0] == 1:
             stop.set()
-            print("\n[Shutdown] Safe stow->passive requested (press Ctrl+C again to abort immediately).", flush=True)
-        else:
+            _console_write(b"\n[Shutdown] Stopping cleanly (safe stow->passive if active; press Ctrl+C again to force quit)...\n")
+        elif sig_count[0] == 2:
             force_exit.set()
-            print("\n[Shutdown] Forced immediate exit.", flush=True)
+            _console_write(b"\n[Shutdown] Forced immediate exit (press Ctrl+C once more to hard-kill)...\n")
+            def _watchdog():
+                time.sleep(2.5)
+                os._exit(130)
+            threading.Thread(target=_watchdog, daemon=True).start()
+        else:
+            _console_write(b"\n[Shutdown] Hard kill (os._exit).\n")
+            os._exit(130)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, _handle_sig)
     try:

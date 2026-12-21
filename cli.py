@@ -318,13 +318,43 @@ if a.cmd in ('upload','deploy','remote','body') or (a.cmd=='run' and a.host):
  elif a.cmd=='body':
   domain=str(a.domain if a.domain is not None else 0)
   if a.stop:
-   command='sudo pkill -INT -f body_control.launch.py'
+   stop_inner=(
+    'pkill -INT -f "[b]ody_control.launch.py" 2>/dev/null || true; '
+    'pkill -INT -f "[c]omponent_container.*__node:=bodyctrl_nodes" 2>/dev/null || true; '
+    'for _ in $(seq 1 10); do pgrep -f "[c]omponent_container.*__node:=bodyctrl_nodes" >/dev/null || exit 0; sleep 0.5; done; '
+    'pkill -TERM -f "[b]ody_control.launch.py" 2>/dev/null || true; '
+    'pkill -TERM -f "[c]omponent_container.*__node:=bodyctrl_nodes" 2>/dev/null || true; '
+    'sleep 2; '
+    'pkill -KILL -f "[c]omponent_container.*__node:=bodyctrl_nodes" 2>/dev/null || true'
+   )
+   command='sudo bash -c '+shlex.quote(stop_inner)
   else:
-   inner=f'source /home/ubuntu/xos/setup.bash && export ROS_DOMAIN_ID={shlex.quote(domain)} && exec chrt -r 99 taskset -c 6-9 ros2 launch body_control body_control.launch.py'
+   inner=(
+    f'source /home/ubuntu/xos/setup.bash && export ROS_DOMAIN_ID={shlex.quote(domain)} && export ROS_HOME=/home/ubuntu; '
+    'cleanup(){ '
+    'trap "" INT TERM HUP; '
+    'echo "[body_control] Stopping..." >&2; '
+    '[ -n "${PID:-}" ] && kill -INT "$PID" 2>/dev/null || true; '
+    'pkill -INT -f "[c]omponent_container.*__node:=bodyctrl_nodes" 2>/dev/null || true; '
+    'for _ in $(seq 1 10); do pgrep -f "[c]omponent_container.*__node:=bodyctrl_nodes" >/dev/null || break; sleep 0.5; done; '
+    'if pgrep -f "[c]omponent_container.*__node:=bodyctrl_nodes" >/dev/null; then '
+    '  [ -n "${PID:-}" ] && kill -TERM "$PID" 2>/dev/null || true; '
+    '  pkill -TERM -f "[c]omponent_container.*__node:=bodyctrl_nodes" 2>/dev/null || true; '
+    '  sleep 2; '
+    '  pkill -KILL -f "[c]omponent_container.*__node:=bodyctrl_nodes" 2>/dev/null || true; '
+    'fi; '
+    'wait "${PID:-}" 2>/dev/null || true; '
+    'exit 130; '
+    '}; '
+    'trap cleanup INT TERM HUP; '
+    'chrt -r 99 taskset -c 6-9 ros2 launch body_control body_control.launch.py & '
+    'PID=$!; '
+    'wait "$PID"'
+   )
    command='sudo bash -c '+shlex.quote(inner)
   ssh_command=['ssh','-t',*ssh_opts,a.host,command]
   if a.dry_run:print('Command:',shlex.join(ssh_command))
-  else:subprocess.run(ssh_command,check=True)
+  else:os.execvp('ssh',ssh_command)
  else:
   domain=str(a.domain if a.domain is not None else 0)
   remote_args=['./xrobot3','run','--target','real','--mode','onboard','--domain',domain]
@@ -337,7 +367,7 @@ if a.cmd in ('upload','deploy','remote','body') or (a.cmd=='run' and a.host):
   command='cd '+shlex.quote(a.path)+' && exec '+shlex.join(remote_args)
   ssh_command=['ssh','-t',*ssh_opts,a.host,command]
   if getattr(a,'dry_run',False):print('Command:',shlex.join(ssh_command))
-  else:subprocess.run(ssh_command,check=True)
+  else:os.execvp('ssh',ssh_command)
  sys.exit()
 if a.cmd in ('diagnose','dignose'):
  sys.path.insert(0,str(ROOT/'sdk/local_setup'))
