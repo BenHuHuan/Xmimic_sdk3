@@ -10,6 +10,7 @@ from policy.walk_amp.fsm_walkamp import FSMStateWALKAMP
 from policy.zero.fsm_zero import FSMStateZero
 from policy.stop.fsm_stop import FSMStateStop
 from policy.fix.fsm_fix import FSMStateFix
+from policy.passive.fsm_passive import FSMStatePassive
 from policy.beyond_mimic.fsm_beyond_mimic import FSMStateBeyondMimic
 from policy.beyondzero.fsm_beyondzero import FSMStateBeyondZero
 from policy.walk_lion.fsm_walklion import FSMStateWalkLion
@@ -84,6 +85,7 @@ class RobotFSMImpl(RobotFSM):
         self.state_objects[FSMStateName.STOP] = FSMStateStop(self.robot_data_)
         self.state_objects[FSMStateName.ZERO] = FSMStateZero(self.robot_data_)
         self.state_objects[FSMStateName.FIX] = FSMStateFix(self.robot_data_)
+        self.state_objects[FSMStateName.PASSIVE] = FSMStatePassive(self.robot_data_)
         if self.config.get("enable_scalebfm", False):
             from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
             self.state_objects[FSMStateName.SCALEBFM] = FSMStateScaleBFM(self.robot_data_)
@@ -112,7 +114,12 @@ class RobotFSMImpl(RobotFSM):
         """运行FSM"""
         # 检查状态转换
         current_state_obj = self.state_objects[self.current_state]
-        next_state = FSMStateName.FIX if flag.fsm_state_command == 'gotoFIX' else current_state_obj.check_transition(flag)
+        if flag.fsm_state_command == 'gotoFIX':
+            next_state = FSMStateName.FIX
+        elif flag.fsm_state_command == 'gotoPASSIVE' and FSMStateName.PASSIVE in self.state_objects:
+            next_state = FSMStateName.PASSIVE
+        else:
+            next_state = current_state_obj.check_transition(flag)
 
         event = (flag.fsm_state_command, getattr(flag, "fsm_event_id", 0))
         fresh_event = event != self._last_fsm_event

@@ -33,9 +33,11 @@ robot_interface:
     - SDK_A
     - FIX
     - ZERO
+    - PASSIVE
   waist_control_status:
     - STOP
     - ZERO
+    - PASSIVE
     - FIX
     - SDK_A
     - SCALEBFM
@@ -43,6 +45,7 @@ robot_interface:
   arms_control_status:
     - STOP
     - ZERO
+    - PASSIVE
     - FIX
     - SDK_A
     - SCALEBFM

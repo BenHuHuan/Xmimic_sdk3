@@ -8,6 +8,8 @@ button{font:20px system-ui,sans-serif;padding:.7em 1.1em;margin:.3em;border-radi
 button:active{transform:scale(.98)}
 button.active{background:#1b8f4b;color:#fff;border-color:#15723b;font-weight:600}
 #stop{background:#d93838;color:#fff;border-color:#b52828;font-weight:700}
+#btn_PASSIVE{background:#fff7ed;color:#9a3412;border-color:#fdba74;font-weight:600}
+#btn_PASSIVE.active{background:#ea580c;color:#fff;border-color:#c2410c}
 #filter_toggle.active{background:#1b8f4b;color:#fff}
 </style>
 <h1>Tiangong 3 · SDK-A TO 30k</h1>
@@ -18,6 +20,7 @@ button.active{background:#1b8f4b;color:#fff;border-color:#15723b;font-weight:600
   <button id="btn_FIX" onclick="send('fix')">FIX</button>
   <button id="btn_SDK-A" onclick="send('run_policy')">SDK-A</button>
   <button id="btn_WALK" onclick="send('walk')">WALK</button>
+  <button id="btn_PASSIVE" onclick="send('passive')">PASSIVE (缓放)</button>
   <button id="stop" onclick="send('stop')">STOP</button>
 </div>
 <div class="bar">
@@ -52,8 +55,9 @@ async function pollStatus(){
     const s=await r.json();
     const fc=s.filter_cutoff_hz?` (${s.filter_cutoff_hz.toFixed(1)}Hz)`:'';
     const ftxt=s.filter_enabled?`ON α=${s.filter_alpha}${fc}`:'OFF (RAW)';
-    document.getElementById('status').textContent=`Connected | State: ${s.state} | Filter: ${ftxt} | REF: ${s.ref_name} (${s.ref_start}..${s.ref_end})`;
-    ['ZERO','FIX','SDK-A','WALK'].forEach(k=>{const el=document.getElementById('btn_'+k);if(el)el.classList.toggle('active',s.state===k)});
+    const pstage=s.state==='PASSIVE'&&s.passive_stage&&s.passive_stage!=='PASSIVE'?` (${s.passive_stage})`:'';
+    document.getElementById('status').textContent=`Connected | State: ${s.state}${pstage} | Filter: ${ftxt} | REF: ${s.ref_name} (${s.ref_start}..${s.ref_end})`;
+    ['ZERO','FIX','SDK-A','WALK','PASSIVE'].forEach(k=>{const el=document.getElementById('btn_'+k);if(el)el.classList.toggle('active',s.state===k)});
     ['STAND','DANCE','FULL'].forEach(k=>{const el=document.getElementById('ref_'+k);if(el)el.classList.toggle('active',s.ref_name===k)});
     const ft=document.getElementById('filter_toggle');
     ft.textContent=s.filter_enabled?`滤波开关: ON (α=${s.filter_alpha})`:'滤波开关: OFF';

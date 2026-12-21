@@ -59,12 +59,12 @@ websocket:
 
 robot_interface:
   clip_actions: false
-  waist_control_status: ["ZERO", "STOP", "BEYONDMIMIC", "BEYONDZERO", "WALKAMP",
+  waist_control_status: ["ZERO", "STOP", "PASSIVE", "BEYONDMIMIC", "BEYONDZERO", "WALKAMP",
                          "WALKLION", "WALKLIONDWAQ", "LIONZERO", "POLICYZERO",
                          "WALKDEPTH", "STAND", "WALKDEPTH100HZ", "MULTIAMP", "DEXAMP", "DEXDELTA"
                         ] #
   legs_control_status: [] #空代表都允许控制，仅腿部是这个逻辑
-  arms_control_status: ["ZERO", "STOP",  "BEYONDMIMIC", "BEYONDZERO", "WALKAMP",
+  arms_control_status: ["ZERO", "STOP", "PASSIVE", "BEYONDMIMIC", "BEYONDZERO", "WALKAMP",
                         "WALKLION", "WALKLIONDWAQ", "LIONZERO", "POLICYZERO",
                          "WALKDEPTH", "STAND", "WALKDEPTH100HZ", "MULTIAMP", "DEXAMP", "DEXDELTA"
                        ] #

@@ -54,11 +54,13 @@ robot_interface:
   - SDK_A
   - FIX
   - ZERO
+  - PASSIVE
   - WALKAMP
   - DEXAMP
   waist_control_status:
   - STOP
   - ZERO
+  - PASSIVE
   - FIX
   - SDK_A
   - WALKAMP
@@ -67,6 +69,7 @@ robot_interface:
   arms_control_status:
   - STOP
   - ZERO
+  - PASSIVE
   - FIX
   - SDK_A
   - WALKAMP
@@ -277,3 +280,10 @@ sdk_a:
   ref_name: STAND
   ref_start: 50
   ref_end: 240
+passive:
+  stow_duration_s: 2.5
+  fade_duration_s: 1.2
+  kd_end_scale: 0.35
+safe_shutdown:
+  enabled: true
+  zero_damping: true

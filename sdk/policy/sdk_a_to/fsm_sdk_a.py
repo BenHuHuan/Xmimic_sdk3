@@ -196,4 +196,4 @@ class FSMStateSDKA(FSMState):
         self.target=np.asarray(exec_q_d,dtype=np.float32)
     def on_exit(self):pass
     def check_transition(self,flag):
-        return {'gotoDEXAMP':FSMStateName.DEXAMP,'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO}.get(flag.fsm_state_command,FSMStateName.SDK_A)
+        return {'gotoDEXAMP':FSMStateName.DEXAMP,'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,'gotoPASSIVE':FSMStateName.PASSIVE}.get(flag.fsm_state_command,FSMStateName.SDK_A)

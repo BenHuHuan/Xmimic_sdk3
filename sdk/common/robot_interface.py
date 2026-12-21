@@ -1188,6 +1188,21 @@ class RobotInterfaceImpl(RobotInterface):
         kd[2:] = self.robot_data_.joint_kd_p_[self.right_ankle_indices -
                                               self.floating_base_dof]
 
+        # True zero-gain PASSIVE exit: emit pure zero kp/kd/tau instead of ankle_kp_p/kd_p cancellation.
+        if (
+            self.current_state == FSMStateName.PASSIVE
+            and np.all(kp == 0.0)
+            and np.all(kd == 0.0)
+            and np.all(tor_d_s == 0.0)
+        ):
+            ankle_indices = np.concatenate((self.left_ankle_indices, self.right_ankle_indices))
+            self.robot_data_.q_d_p_[ankle_indices] = self.robot_data_.q_a_p_[ankle_indices]
+            self.robot_data_.q_dot_d_p_[ankle_indices] = 0.0
+            self.robot_data_.tau_d_p_[ankle_indices] = 0.0
+            self.robot_data_.joint_kp_p_[ankle_indices - self.floating_base_dof] = 0.0
+            self.robot_data_.joint_kd_p_[ankle_indices - self.floating_base_dof] = 0.0
+            return
+
         tor_d_s = kp * (q_d_s - q_a_s) + kd * (qdot_d_s - qdot_a_s) + tor_d_s
         tl_active = self._is_torque_limit_active()
         ankle_lim = None

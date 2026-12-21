@@ -232,6 +232,37 @@ class XMIGCSControlNode(Node):
         # 控制标志
         self.control_running = False
         self.control_thread = None
+        ss_cfg = self.config.get('safe_shutdown') or {}
+        default_ss = bool(self.config.get('sdk_a_hardware', False) or self.config.get('sdk_a_only', False))
+        self.safe_shutdown_enabled = bool(ss_cfg.get('enabled', default_ss))
+        self.safe_shutdown_zero_damping = bool(ss_cfg.get('zero_damping', True))
+        self._safe_shutdown_requested = threading.Event()
+        self._safe_shutdown_done = threading.Event()
+        self._safe_shutdown_engaged = False
+        self._safe_shutdown_extra_ticks = 0
+        self._first_feedback_ready = threading.Event()
+
+    def begin_safe_shutdown(self) -> bool:
+        """Request smooth stow->passive ramp before exiting; return False if no ramp is needed."""
+        if not self.safe_shutdown_enabled or not self.control_running:
+            return False
+        if not self._first_feedback_ready.is_set():
+            return False
+        passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
+        if passive_obj is None:
+            return False
+        if (
+            self.robot_fsm.get_current_state() == FSMStateName.PASSIVE
+            and passive_obj.is_complete
+            and (not self.safe_shutdown_zero_damping or passive_obj.zero_damping_active)
+        ):
+            return False
+        self._safe_shutdown_requested.set()
+        return True
+
+    def safe_shutdown_timeout_s(self) -> float:
+        passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
+        return float(passive_obj.total_duration_s + 2.0) if passive_obj is not None else 5.0
 
     def _start_control_thread(self):
         """启动控制线程"""
@@ -254,6 +285,7 @@ class XMIGCSControlNode(Node):
         # Wait for first sensor feedback and latch initial state (e.g. STOP hold pose)
         # from actual measured joint positions before the first command is sent.
         self._update_robot_data(self.control_flag, time_passed)
+        self._first_feedback_ready.set()
         self.robot_fsm.state_objects[self.robot_fsm.get_current_state()].on_enter()
 
         while self.control_running and rclpy.ok():
@@ -270,7 +302,18 @@ class XMIGCSControlNode(Node):
             self._process_controller_data()
             self._update_robot_data(self.control_flag, time_passed)
             fsm_started = time.perf_counter()
-            self.robot_fsm.run_fsm(self.robot_data.control_flag)
+            fsm_flag = self.robot_data.control_flag
+            if self._safe_shutdown_requested.is_set():
+                passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
+                if passive_obj is not None:
+                    if not self._safe_shutdown_engaged:
+                        self._safe_shutdown_engaged = True
+                        if self.safe_shutdown_zero_damping:
+                            passive_obj.request_zero_damping_exit()
+                    shutdown_flag = ControlFlag()
+                    shutdown_flag.fsm_state_command = 'gotoPASSIVE'
+                    fsm_flag = shutdown_flag
+            self.robot_fsm.run_fsm(fsm_flag)
             fsm_ms = (time.perf_counter() - fsm_started) * 1000
 
             # 发布控制命令
@@ -292,6 +335,17 @@ class XMIGCSControlNode(Node):
                     )
                 except Exception:
                     pass
+            if self._safe_shutdown_requested.is_set():
+                passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
+                if (
+                    passive_obj is not None
+                    and self.robot_fsm.get_current_state() == FSMStateName.PASSIVE
+                    and passive_obj.is_complete
+                ):
+                    self._safe_shutdown_extra_ticks += 1
+                    if self._safe_shutdown_extra_ticks >= 3:
+                        self._safe_shutdown_done.set()
+                        break
             if self.control_tool == 'websocket':
                 self.websocket_controller.complete_terminal_requests()
 
@@ -498,12 +552,34 @@ class XMIGCSControlNode(Node):
 def main(args=None):
     """主函数"""
 
-    rclpy.init(args=args)
+    from rclpy.signals import SignalHandlerOptions
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = None
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    stop = threading.Event()
+    force_exit = threading.Event()
+    def _handle_sig(*_):
+        if not stop.is_set():
+            stop.set()
+            print("\n[Shutdown] Safe stow->passive requested (press Ctrl+C again to abort immediately).", flush=True)
+        else:
+            force_exit.set()
+            print("\n[Shutdown] Forced immediate exit.", flush=True)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _handle_sig)
     try:
         node = XMIGCSControlNode(debug=False)
-        rclpy.spin(node)
+        while rclpy.ok() and not stop.is_set() and node.control_running:
+            rclpy.spin_once(node, timeout_sec=0.1)
+        if stop.is_set() and not force_exit.is_set() and rclpy.ok() and node.begin_safe_shutdown():
+            deadline = time.monotonic() + node.safe_shutdown_timeout_s()
+            while (
+                rclpy.ok()
+                and not force_exit.is_set()
+                and node.control_running
+                and not node._safe_shutdown_done.is_set()
+                and time.monotonic() < deadline
+            ):
+                rclpy.spin_once(node, timeout_sec=0.02)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     except RuntimeError:
@@ -512,12 +588,12 @@ def main(args=None):
         if rclpy.ok():
             raise
     finally:
-        try:
-            node.destroy_node()
-        except Exception as e:
-            pass
-        if rclpy.ok():
-            rclpy.shutdown()
+        if node is not None:
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
+        rclpy.try_shutdown()
 
 
 
