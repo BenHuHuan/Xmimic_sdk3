@@ -6,7 +6,7 @@ import sys
 import threading
 
 EVENTS = {'STOP': 'stop', 'ZERO': 'init_pose', 'PASSIVE': 'passive', 'SDK-A': 'run_policy', 'SDK_A': 'run_policy', 'SCALEBFM': 'scalebfm', 'BFM': 'scalebfm', 'WALK': 'walk', 'FIX': 'fix', 'FIXSTAND': 'fix', 'STAND': 'fix'}
-REF_PRESETS = {'STAND': (50, 240, 'STAND'), 'DANCE': (250, 430, 'DANCE'), 'FULL': (0, 6573, 'FULL')}
+REF_PRESETS = {'STAND': (184, 184, 'STAND'), 'DANCE': (250, 430, 'DANCE'), 'FULL': (0, 6573, 'FULL')}
 FILTER_PRESETS = {'LIGHT': 0.50, 'MED': 0.35, 'DEFAULT': 0.35, 'STRONG': 0.25}
 
 def parse_state_command(text):
