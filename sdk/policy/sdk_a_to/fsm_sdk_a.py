@@ -7,6 +7,49 @@ from FSM.fsm_base import FSMState,FSMStateName
 from common.control_timing import TickDecimator
 from common.torque_limiter import clamp_pd_target_by_torque
 
+DEFAULT_NUM_REF_FRAMES = 6574
+
+
+def detect_onnx_num_ref_frames(onnx_path, meta=None, default=DEFAULT_NUM_REF_FRAMES):
+    """Detect embedded reference timeline length from ONNX initializers or manifest."""
+    path = Path(onnx_path)
+    if path.is_file():
+        try:
+            import onnx
+
+            model = onnx.load(str(path), load_external_data=False)
+            for tensor in model.graph.initializer:
+                if tensor.name == 'reference_q' and len(tensor.dims) >= 2 and int(tensor.dims[0]) > 0:
+                    return int(tensor.dims[0])
+            for tensor in model.graph.initializer:
+                if len(tensor.dims) == 2 and int(tensor.dims[1]) == 29 and int(tensor.dims[0]) >= 100:
+                    return int(tensor.dims[0])
+            for node in model.graph.node:
+                if node.op_type == 'Constant':
+                    for attr in node.attribute:
+                        if (
+                            attr.name == 'value'
+                            and len(attr.t.dims) == 2
+                            and int(attr.t.dims[1]) == 29
+                            and int(attr.t.dims[0]) >= 100
+                        ):
+                            return int(attr.t.dims[0])
+        except Exception:
+            pass
+    if isinstance(meta, dict):
+        candidates = (
+            meta.get('reference_frames'),
+            meta.get('num_ref_frames'),
+            (meta.get('reference_prefix') or {}).get('total_frames') if isinstance(meta.get('reference_prefix'), dict) else None,
+            (meta.get('model') or {}).get('reference_frames') if isinstance(meta.get('model'), dict) else None,
+            (meta.get('reference') or {}).get('num_frames') if isinstance(meta.get('reference'), dict) else None,
+        )
+        for val in candidates:
+            if isinstance(val, (int, np.integer)) and int(val) > 0:
+                return int(val)
+    return int(default)
+
+
 class FSMStateSDKA(FSMState):
     def __init__(self,robot_data):
         super().__init__(robot_data)
@@ -58,7 +101,10 @@ class FSMStateSDKA(FSMState):
         if self.hardware and self.settings.get('imu_input_frame') != 'sdk_body_euler' and not self.settings.get('imu_mount_verified',False):
             raise ValueError('Set the measured IMU-to-pelvis mounting quaternion and verify it before hardware deployment')
         opt=ort.SessionOptions();opt.intra_op_num_threads=1;opt.inter_op_num_threads=1
-        self.session=ort.InferenceSession(str(root/'policy.onnx'),opt,providers=['CPUExecutionProvider'])
+        self.onnx_path=root/'policy.onnx'
+        self.num_ref_frames=detect_onnx_num_ref_frames(self.onnx_path,self.meta)
+        self._default_ref_stand=min(int(self.settings.get('ref_start',184)),self.num_ref_frames-1)
+        self.session=ort.InferenceSession(str(self.onnx_path),opt,providers=['CPUExecutionProvider'])
         bplus_dir=self.settings.get('bplus_bundle') or os.environ.get('XROBOT_BPLUS_BUNDLE')
         bridge_dir=self.settings.get('ground_bridge_bundle') or os.environ.get('XROBOT_GROUND_BRIDGE_BUNDLE')
         if bridge_dir and not bplus_dir:
@@ -95,16 +141,48 @@ class FSMStateSDKA(FSMState):
             return None
         tau=self.control_dt*(1.0-self.action_filter_alpha)/self.action_filter_alpha
         return float(1.0/(2.0*np.pi*max(tau,1e-9)))
+    def ref_presets(self):
+        n = int(self.num_ref_frames)
+        prefix = 0
+        ref_prefix_meta = self.meta.get('reference_prefix') if isinstance(self.meta, dict) else None
+        if isinstance(ref_prefix_meta, dict):
+            if isinstance(ref_prefix_meta.get('prefix_frames'), (int, np.integer)):
+                prefix = max(0, int(ref_prefix_meta['prefix_frames']))
+            elif isinstance(ref_prefix_meta.get('hold_frames'), (int, np.integer)) or isinstance(ref_prefix_meta.get('transition_frames'), (int, np.integer)):
+                prefix = max(0, int(ref_prefix_meta.get('hold_frames', 0)) + int(ref_prefix_meta.get('transition_frames', 0)))
+        elif n > DEFAULT_NUM_REF_FRAMES:
+            prefix = n - DEFAULT_NUM_REF_FRAMES
+        stand_idx = min(max(0, int(self._default_ref_stand)), n - 1)
+        dance_start = min(prefix + 250, n - 1)
+        dance_end = min(prefix + 430, n - 1)
+        return {
+            'STAND': (stand_idx, stand_idx, 'STAND'),
+            'DANCE': (dance_start, dance_end, 'DANCE'),
+            'FULL': (0, n - 1, 'FULL'),
+        }
     def set_reference_window(self,start,end,name=None):
         start=int(start);end=int(end)
-        if start<0 or end<start or end>=6574:raise ValueError('Reference frame range must satisfy 0 <= start <= end < 6574')
+        if start<0 or end<start or end>=self.num_ref_frames:
+            raise ValueError(f'Reference frame range must satisfy 0 <= start <= end < {self.num_ref_frames}')
         self.settings['ref_start']=start;self.settings['ref_end']=end
         self.ref_name=name or f'{start}..{end}'
         self.counter=0
+    def set_reference_preset(self,preset_name):
+        key=str(preset_name).strip().upper()
+        presets=self.ref_presets()
+        if key not in presets:
+            raise ValueError(f'Unknown reference preset {preset_name!r}; expected one of {tuple(presets)}')
+        start,end,label=presets[key]
+        self.set_reference_window(start,end,label)
+        return start,end,label
     def on_enter(self):
         self._inference_clock.reset()
         self.history=np.zeros((1,884),np.float32);self.raw=np.zeros((1,29),np.float32);self.reset=True
         self.counter=0;self.phase=0;self.running=self.hardware;self.heading=np.array([[1,0,0,0]],np.float32);self.weights=np.array([1.,0.])
+        ref_start=int(self.settings.get('ref_start',184))
+        ref_end=int(self.settings.get('ref_end',184))
+        if ref_start<0 or ref_end<ref_start or ref_end>=self.num_ref_frames:
+            raise ValueError(f'Configured reference window {ref_start}..{ref_end} exceeds loaded policy length {self.num_ref_frames}')
         qa=self.robot_data_.q_a_s_[6:]
         init_pose=np.asarray(qa if np.any(qa) else self.contract['offset'],dtype=np.float64).copy()
         self.unclamped_target=np.asarray(self.contract['offset'],dtype=np.float64).copy()

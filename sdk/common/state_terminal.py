@@ -44,8 +44,8 @@ def parse_terminal_command(text):
         if len(parts)==3:
             try:start,end=int(parts[1]),int(parts[2])
             except ValueError:raise ValueError('Usage: REF STAND | DANCE | FULL | <start_frame> <end_frame>')
-            if start<0 or end<start or end>=6574:
-                raise ValueError('Reference frame range must satisfy 0 <= start <= end <= 6573')
+            if start<0 or end<start:
+                raise ValueError('Reference frame range must satisfy 0 <= start <= end')
             return 'terminal_ref',(start,end,f'{start}..{end}')
         raise ValueError('Usage: REF STAND | DANCE | FULL | <start_frame> <end_frame>')
     if parts and parts[0].upper() == 'BFMMODE':
