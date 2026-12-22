@@ -436,7 +436,13 @@ class WebsocketController:
                 if sdka is None or not hasattr(sdka,'set_reference_window'):
                     print('REF rejected: SDK-A state is not loaded.',flush=True);return False
                 start,end,rname=value
-                sdka.set_reference_window(start,end,rname)
+                try:
+                    if rname in ('STAND','DANCE','FULL') and hasattr(sdka,'set_reference_preset'):
+                        start,end,rname=sdka.set_reference_preset(rname)
+                    else:
+                        sdka.set_reference_window(start,end,rname)
+                except ValueError as exc:
+                    print(f'REF rejected: {exc}',flush=True);return False
                 print(f'SDK-A reference set to {rname} ({start}..{end})',flush=True);return True
             # a value=2 right after value=1 of the same key is the release
             # half of a desktop press/release pair -> apply only once
@@ -679,6 +685,11 @@ class WebsocketController:
             "ref_name": getattr(sdka, "ref_name", "STAND") if sdka else None,
             "ref_start": sdka.settings.get("ref_start", 184) if sdka else None,
             "ref_end": sdka.settings.get("ref_end", 184) if sdka else None,
+            "num_ref_frames": int(getattr(sdka, "num_ref_frames", 6574)) if sdka else None,
+            "ref_presets": (
+                {k: [v[0], v[1]] for k, v in sdka.ref_presets().items()}
+                if (sdka and hasattr(sdka, "ref_presets")) else None
+            ),
             "filter_enabled": bool(getattr(sdka, "action_filter_enabled", False)) if sdka else False,
             "filter_alpha": float(getattr(sdka, "action_filter_alpha", 0.35)) if sdka else 0.35,
             "filter_cutoff_hz": sdka.action_filter_cutoff_hz() if (sdka and hasattr(sdka, "action_filter_cutoff_hz")) else None,

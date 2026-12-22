@@ -58,6 +58,13 @@ async function pollStatus(){
     const pstage=s.state==='PASSIVE'&&s.passive_stage&&s.passive_stage!=='PASSIVE'?` (${s.passive_stage})`:'';
     document.getElementById('status').textContent=`Connected | State: ${s.state}${pstage} | Filter: ${ftxt} | REF: ${s.ref_name} (${s.ref_start}..${s.ref_end})`;
     ['ZERO','FIX','SDK-A','WALK','PASSIVE'].forEach(k=>{const el=document.getElementById('btn_'+k);if(el)el.classList.toggle('active',s.state===k)});
+    if(s.ref_presets){
+      const ps=s.ref_presets;
+      const fmt=(r)=>r[0]===r[1]?`${r[0]}`:`${r[0]}..${r[1]}`;
+      if(ps.STAND){const el=document.getElementById('ref_STAND');if(el)el.textContent=`REF STAND (${fmt(ps.STAND)})`;}
+      if(ps.DANCE){const el=document.getElementById('ref_DANCE');if(el)el.textContent=`REF DANCE (${fmt(ps.DANCE)})`;}
+      if(ps.FULL){const el=document.getElementById('ref_FULL');if(el)el.textContent=`REF FULL (${fmt(ps.FULL)})`;}
+    }
     ['STAND','DANCE','FULL'].forEach(k=>{const el=document.getElementById('ref_'+k);if(el)el.classList.toggle('active',s.ref_name===k)});
     const ft=document.getElementById('filter_toggle');
     ft.textContent=s.filter_enabled?`滤波开关: ON (α=${s.filter_alpha})`:'滤波开关: OFF';
