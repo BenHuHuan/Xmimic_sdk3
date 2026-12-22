@@ -57,6 +57,7 @@ from .joystick import ControlFlag
 # button event -> FSM state command
 EVENT_TO_FSM = {
     "stop": "gotoSTOP",
+    "passive": "gotoPASSIVE",
     "start": "gotoZERO",
     "init_pose": "gotoZERO",
     "run_policy": "gotoWALKAMP",
@@ -86,6 +87,7 @@ COMMAND_TO_STATE_ID = {
     "gotoSDK_A": 3,
     "gotoSTOP": 1,
     "gotoZERO": 2,
+    "gotoPASSIVE": 7,
     "gotoWALKAMP": 3,
     "gotoWALKDEPTH": 4,
     "gotoWALKDEPTH100HZ": 5,
@@ -234,6 +236,7 @@ class WebsocketController:
                     {"id": 4, "name": "fsm_walkdepth"},
                     {"id": 5, "name": "fsm_stand"},
                     {"id": 6, "name": "fsm_multiamp"},
+                    {"id": 7, "name": "fsm_passive"},
                 ]
             }
         )
@@ -360,7 +363,7 @@ class WebsocketController:
     def complete_terminal_requests(self):
         pending=getattr(self,'_terminal_pending',[])
         self._terminal_pending=[]
-        targets={'fix':'FIX','stop':'STOP','init_pose':'ZERO','run_policy':'SDK_A','scalebfm':'SCALEBFM','walk':'DEXAMP'}
+        targets={'fix':'FIX','stop':'STOP','passive':'PASSIVE','init_pose':'ZERO','run_policy':'SDK_A','scalebfm':'SCALEBFM','walk':'DEXAMP'}
         state=self.fsm.get_current_state().name
         label={'SDK_A':'SDK-A','DEXAMP':'WALK'}.get(state,state)
         for event,reply in pending:
@@ -370,12 +373,17 @@ class WebsocketController:
                 reply.put(f'ScaleBFM requested_mode={getattr(bfm,"requested_mode",None)} active_mode={getattr(bfm,"active_mode",None)} | Current state: {label}')
             elif event=='terminal_bfm_calib':
                 reply.put(f'ScaleBFM recalibration requested | Current state: {label}')
+            elif event=='passive' and state=='PASSIVE':
+                from FSM.fsm_base import FSMStateName
+                pobj=self.fsm.state_objects.get(FSMStateName.PASSIVE)
+                pstage=getattr(pobj,'stage','PASSIVE')
+                reply.put(f'Current state: PASSIVE ({pstage})')
             elif event=='terminal_vel' and state=='DEXAMP':
                 reply.put(f'Velocity applied: {self.flag.x_speed_command:g} {self.flag.y_speed_command:g} {self.flag.yaw_speed_command:g}')
             elif event=='terminal_ref':
                 from FSM.fsm_base import FSMStateName
                 sdka=self.fsm.state_objects.get(FSMStateName.SDK_A)
-                s=sdka.settings.get('ref_start',50);e=sdka.settings.get('ref_end',240);rname=getattr(sdka,'ref_name',f'{s}..{e}')
+                s=sdka.settings.get('ref_start',184);e=sdka.settings.get('ref_end',184);rname=getattr(sdka,'ref_name',f'{s}..{e}')
                 reply.put(f'SDK-A reference: {rname} (frames {s}..{e}, {(e-s+1)*0.02:.2f}s loop) | Current state: {label}')
             elif event=='terminal_filter':
                 from FSM.fsm_base import FSMStateName
@@ -474,7 +482,7 @@ class WebsocketController:
                 self.flag.enable=True
                 self.flag.fsm_state_command='gotoDEXAMP';self.flag.fsm_event_id+=1
                 return True
-            if name in ('stop','init_pose','run_policy'):
+            if name in ('stop','passive','init_pose','run_policy'):
                 self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0
             previous_value = self._last_button_value.get(name)
             is_release = value == 2 and previous_value == 1
@@ -664,11 +672,13 @@ class WebsocketController:
         state = self.fsm.get_current_state().name if self.fsm else "UNKNOWN"
         label = {"SDK_A": "SDK-A", "DEXAMP": "WALK"}.get(state, state)
         sdka = self.fsm.state_objects.get(FSMStateName.SDK_A) if self.fsm else None
+        pobj = self.fsm.state_objects.get(FSMStateName.PASSIVE) if self.fsm else None
         payload = {
             "state": label,
+            "passive_stage": getattr(pobj, "stage", None) if (state == "PASSIVE" and pobj is not None) else None,
             "ref_name": getattr(sdka, "ref_name", "STAND") if sdka else None,
-            "ref_start": sdka.settings.get("ref_start", 50) if sdka else None,
-            "ref_end": sdka.settings.get("ref_end", 240) if sdka else None,
+            "ref_start": sdka.settings.get("ref_start", 184) if sdka else None,
+            "ref_end": sdka.settings.get("ref_end", 184) if sdka else None,
             "filter_enabled": bool(getattr(sdka, "action_filter_enabled", False)) if sdka else False,
             "filter_alpha": float(getattr(sdka, "action_filter_alpha", 0.35)) if sdka else 0.35,
             "filter_cutoff_hz": sdka.action_filter_cutoff_hz() if (sdka and hasattr(sdka, "action_filter_cutoff_hz")) else None,

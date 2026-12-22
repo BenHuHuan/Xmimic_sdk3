@@ -503,6 +503,7 @@ def main():
                         print(line,end='',flush=True)
                 relay=threading.Thread(target=relay_output,daemon=True);relay.start()
             try:simulator(a)
+            except KeyboardInterrupt:pass
             finally:
                 child.terminate()
                 try:child.wait(timeout=5)

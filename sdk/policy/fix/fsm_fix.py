@@ -32,4 +32,4 @@ class FSMStateFix(FSMState):
         return {'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,
                 'gotoSDK_A':FSMStateName.SDK_A,'gotoDEXAMP':FSMStateName.DEXAMP,
                 'gotoSCALEBFM':FSMStateName.SCALEBFM,
-                'gotoFIX':FSMStateName.FIX}.get(flag.fsm_state_command)
+                'gotoFIX':FSMStateName.FIX,'gotoPASSIVE':FSMStateName.PASSIVE}.get(flag.fsm_state_command)

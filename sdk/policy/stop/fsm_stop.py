@@ -88,5 +88,7 @@ class FSMStateStop(FSMState):
             return FSMStateName.BEYONDZERO
         elif flag.fsm_state_command == "gotoLIONZERO":
             return FSMStateName.LIONZERO
+        elif flag.fsm_state_command == "gotoPASSIVE":
+            return FSMStateName.PASSIVE
         else:
             return None  # 无状态转换

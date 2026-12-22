@@ -25,6 +25,7 @@ from .robot_data import RobotData
 from .torque_limiter import (
     clamp_parallel_ankle_torque,
     clamp_pd_target_by_torque,
+    clamp_pd_target_by_total_power,
     enforce_wire_float32_torque_limit,
     load_sim_effort_limits,
 )
@@ -163,6 +164,14 @@ class RobotInterfaceImpl(RobotInterface):
         self.torque_limit_states: set[FSMStateName] = set()
         self.effective_effort_limits: np.ndarray | None = None
         self.last_torque_limit_stats: Dict[str, Any] = {}
+        # Opt-in whole-body electrical power cap (disabled by default).
+        self.power_limit_enabled = False
+        self.power_limit_peak_w = 2700.0
+        self.power_limit_idle_w = 168.0
+        self.power_limit_efficiency = 0.85
+        self.power_limit_winding_r: np.ndarray | None = None
+        self.power_limit_states: set[FSMStateName] = set()
+        self.last_power_limit_stats: Dict[str, Any] = {}
 
         # TF相关属性
         self.tf_buffer = None
@@ -277,6 +286,29 @@ class RobotInterfaceImpl(RobotInterface):
             )
         else:
             self.effective_effort_limits = None
+
+        # Opt-in whole-body electrical power limit (always False unless explicitly enabled in YAML).
+        pl_cfg = interface_config.get('power_limit') or {}
+        self.power_limit_enabled = bool(pl_cfg.get('enabled', False))
+        self.power_limit_peak_w = float(pl_cfg.get('peak_power_w', 2700.0))
+        self.power_limit_idle_w = float(pl_cfg.get('idle_power_w', 168.0))
+        self.power_limit_efficiency = float(pl_cfg.get('efficiency', 0.85))
+        r_raw = pl_cfg.get('winding_resistance_ohm')
+        if r_raw is not None:
+            if np.isscalar(r_raw):
+                r_val = float(r_raw)
+                if not np.isfinite(r_val) or r_val < 0.0:
+                    raise ValueError("power_limit.winding_resistance_ohm scalar must be finite and >= 0")
+                self.power_limit_winding_r = np.full(self.id_map.whole_motor_nums, r_val, dtype=np.float64)
+            else:
+                r_arr = np.asarray(r_raw, dtype=np.float64)
+                if r_arr.shape != (self.id_map.whole_motor_nums,) or not np.isfinite(r_arr).all() or np.any(r_arr < 0.0):
+                    raise ValueError("power_limit.winding_resistance_ohm must be a scalar or 29 non-negative finite floats")
+                self.power_limit_winding_r = r_arr
+        else:
+            self.power_limit_winding_r = None
+        pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'DEXAMP'])
+        self.power_limit_states = {state_map[name] for name in pl_state_names if name in state_map}
 
         self.depth_cfg = interface_config.get('depth', {})
         self.depth_type = self.depth_cfg.get('type', 'disable')
@@ -1040,6 +1072,39 @@ class RobotInterfaceImpl(RobotInterface):
                 "state": self.current_state.name,
             }
 
+        if (
+            self.power_limit_enabled
+            and (not self.disable_joints_)
+            and (len(self.power_limit_states) == 0 or self.current_state in self.power_limit_states)
+        ):
+            tail = slice(self.floating_base_dof, None)
+            q_d_p_new, tau_d_p_new, alpha, p_before, p_after, p_clipped = clamp_pd_target_by_total_power(
+                q_d=rd.q_d_p_[tail],
+                q_a=rd.q_a_s_[tail],
+                q_dot_a=rd.q_dot_a_s_[tail],
+                kp=rd.joint_kp_p_,
+                kd=rd.joint_kd_p_,
+                peak_power_w=self.power_limit_peak_w,
+                idle_power_w=self.power_limit_idle_w,
+                efficiency=self.power_limit_efficiency,
+                ct_scale=self.ct_scale if self.power_limit_winding_r is not None else None,
+                winding_resistance_ohm=self.power_limit_winding_r,
+                q_dot_d=rd.q_dot_d_p_[tail],
+                tau_d=rd.tau_d_p_[tail],
+            )
+            rd.q_d_p_[tail] = q_d_p_new
+            rd.tau_d_p_[tail] = tau_d_p_new
+            self.last_power_limit_stats = {
+                "active": True,
+                "clipped": bool(p_clipped),
+                "alpha": float(alpha),
+                "p_before_w": float(p_before),
+                "p_after_w": float(p_after),
+                "peak_power_w": float(self.power_limit_peak_w),
+            }
+        else:
+            self.last_power_limit_stats = {"active": False}
+
         if not self.sim:
             #真机
             self.ankle_serial_to_parallel()
@@ -1187,6 +1252,21 @@ class RobotInterfaceImpl(RobotInterface):
                                               self.floating_base_dof]
         kd[2:] = self.robot_data_.joint_kd_p_[self.right_ankle_indices -
                                               self.floating_base_dof]
+
+        # True zero-gain PASSIVE exit: emit pure zero kp/kd/tau instead of ankle_kp_p/kd_p cancellation.
+        if (
+            self.current_state == FSMStateName.PASSIVE
+            and np.all(kp == 0.0)
+            and np.all(kd == 0.0)
+            and np.all(tor_d_s == 0.0)
+        ):
+            ankle_indices = np.concatenate((self.left_ankle_indices, self.right_ankle_indices))
+            self.robot_data_.q_d_p_[ankle_indices] = self.robot_data_.q_a_p_[ankle_indices]
+            self.robot_data_.q_dot_d_p_[ankle_indices] = 0.0
+            self.robot_data_.tau_d_p_[ankle_indices] = 0.0
+            self.robot_data_.joint_kp_p_[ankle_indices - self.floating_base_dof] = 0.0
+            self.robot_data_.joint_kd_p_[ankle_indices - self.floating_base_dof] = 0.0
+            return
 
         tor_d_s = kp * (q_d_s - q_a_s) + kd * (qdot_d_s - qdot_a_s) + tor_d_s
         tl_active = self._is_torque_limit_active()

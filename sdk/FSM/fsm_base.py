@@ -13,6 +13,7 @@ class FSMStateName(Enum):
     """FSM状态枚举"""
     FIX = 17     # Timed fixed-standing PD state
     SCALEBFM = 18  # Parallel ScaleBFM whole-body / PICO VR teleop policy
+    PASSIVE = 19 # Smooth cosine stow to rest pose, then fade gains to passive
     SDK_A = 16   # SDK-A TO 30k full-body recovery/tracking
     STOP = 0      # 停止状态
     ZERO = 1      # 零位状态

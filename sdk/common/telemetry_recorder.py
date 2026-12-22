@@ -350,145 +350,165 @@ class RobotTelemetryRecorder:
                     self.topic_last_ros_ns[topic] = ros_ns
                     self.topic_clock_offset_ms[topic] = (ros_ns - wall_ns) * 1e-6
 
-                if kind == "motor":
-                    for st in getattr(msg, "status", []):
-                        cid = int(st.name)
-                        slot = CAN_ID_TO_SLOT.get(cid)
-                        if slot is not None:
-                            self._motor_seen[slot] = True
-                            self._motor_pos[slot] = float(st.pos)
-                            self._motor_vel[slot] = float(st.speed)
-                            self._motor_curr[slot] = float(st.current)
-                            self._motor_temp[slot] = float(st.temperature)
-                            self._motor_err[slot] = int(st.error)
-                        else:
-                            self._extra_motors[cid] = {
-                                "id": cid,
+                try:
+                    if kind == "motor":
+                        for st in getattr(msg, "status", []):
+                            cid = int(st.name)
+                            slot = CAN_ID_TO_SLOT.get(cid)
+                            if slot is not None:
+                                self._motor_seen[slot] = True
+                                self._motor_pos[slot] = float(st.pos)
+                                self._motor_vel[slot] = float(st.speed)
+                                self._motor_curr[slot] = float(st.current)
+                                self._motor_temp[slot] = float(st.temperature)
+                                self._motor_err[slot] = int(st.error)
+                            else:
+                                self._extra_motors[cid] = {
+                                    "id": cid,
+                                    "topic": topic,
+                                    "pos": float(st.pos),
+                                    "speed": float(st.speed),
+                                    "current": float(st.current),
+                                    "temperature": float(st.temperature),
+                                    "error": int(st.error),
+                                }
+                    elif kind == "motor_temp":
+                        for st in getattr(msg, "status", []):
+                            cid = int(st.name)
+                            slot = CAN_ID_TO_SLOT.get(cid)
+                            if slot is not None:
+                                mt = float(getattr(st, "motortemperature", float("nan")))
+                                mos = float(getattr(st, "mostemperature", float("nan")))
+                                if math.isfinite(mt):
+                                    self._motor_temp[slot] = mt
+                                if math.isfinite(mos):
+                                    self._motor_mos_temp[slot] = mos
+                    elif kind == "body_imu":
+                        q = msg.orientation
+                        w_v = msg.angular_velocity
+                        a_v = msg.linear_acceleration
+                        eul = msg.euler
+                        self._imu_seen = True
+                        self._imu_frame = str(getattr(msg.header, "frame_id", ""))
+                        self._imu_quat[:] = (float(q.w), float(q.x), float(q.y), float(q.z))
+                        self._imu_euler[:] = (float(eul.roll), float(eul.pitch), float(eul.yaw))
+                        self._imu_ang_vel[:] = (float(w_v.x), float(w_v.y), float(w_v.z))
+                        self._imu_lin_acc[:] = (float(a_v.x), float(a_v.y), float(a_v.z))
+                        self._imu_err = int(getattr(msg, "error", 0))
+                    elif kind == "std_imu":
+                        q = msg.orientation
+                        a_v = msg.linear_acceleration
+                        self._std_imu_seen = True
+                        self._std_imu_quat[:] = (float(q.w), float(q.x), float(q.y), float(q.z))
+                        self._std_imu_acc[:] = (float(a_v.x), float(a_v.y), float(a_v.z))
+                    elif kind == "livox_imu":
+                        w_v = msg.angular_velocity
+                        a_v = msg.linear_acceleration
+                        self._livox_seen = True
+                        self._livox_ang_vel[:] = (float(w_v.x), float(w_v.y), float(w_v.z))
+                        self._livox_lin_acc[:] = (float(a_v.x), float(a_v.y), float(a_v.z))
+                    elif kind in ("odom", "lidar_odom"):
+                        if kind == "odom" or not self._odom_seen:
+                            p = msg.pose.pose.position
+                            q = msg.pose.pose.orientation
+                            lv = msg.twist.twist.linear
+                            av = msg.twist.twist.angular
+                            self._odom_seen = True
+                            self._odom_source = topic
+                            self._odom_pos[:] = (float(p.x), float(p.y), float(p.z))
+                            self._odom_quat[:] = (float(q.w), float(q.x), float(q.y), float(q.z))
+                            self._odom_lin_vel[:] = (float(lv.x), float(lv.y), float(lv.z))
+                            self._odom_ang_vel[:] = (float(av.x), float(av.y), float(av.z))
+                    elif kind == "battery":
+                        self._battery_seen = True
+                        self._battery_vec[:] = (
+                            float(getattr(msg, "master_battery_voltage", float("nan"))),
+                            float(getattr(msg, "master_battery_current", float("nan"))),
+                            float(getattr(msg, "master_battery_power", float("nan"))),
+                            float(getattr(msg, "master_battery_pcbtemp", float("nan"))),
+                            float(getattr(msg, "little_battery_voltage", float("nan"))),
+                            float(getattr(msg, "little_battery_power", float("nan"))),
+                        )
+                    elif kind == "power_board":
+                        self._power_board_seen = True
+                        self._power_board_vec[:] = (
+                            float(getattr(msg, "bus_volt", float("nan"))),
+                            float(getattr(msg, "leg_a_volt", float("nan"))),
+                            float(getattr(msg, "leg_b_volt", float("nan"))),
+                            float(getattr(msg, "arm_a_volt", float("nan"))),
+                            float(getattr(msg, "arm_b_volt", float("nan"))),
+                            float(getattr(msg, "waist_volt", float("nan"))),
+                            float(getattr(msg, "leg_a_curr", float("nan"))),
+                            float(getattr(msg, "leg_b_curr", float("nan"))),
+                            float(getattr(msg, "arm_a_curr", float("nan"))),
+                            float(getattr(msg, "arm_b_curr", float("nan"))),
+                            float(getattr(msg, "waist_curr", float("nan"))),
+                            float(getattr(msg, "head_curr", float("nan"))),
+                        )
+                        self._power_board_temps[:] = (
+                            float(getattr(msg, "waist_temp", float("nan"))),
+                            float(getattr(msg, "leg_a_temp", float("nan"))),
+                            float(getattr(msg, "leg_b_temp", float("nan"))),
+                            float(getattr(msg, "arm_a_temp", float("nan"))),
+                            float(getattr(msg, "arm_b_temp", float("nan"))),
+                        )
+                        self._power_board_ver = (
+                            str(getattr(msg, "software_version", "")),
+                            str(getattr(msg, "hardware_version", "")),
+                        )
+                    elif kind == "power_key":
+                        def _bval(field: str) -> int:
+                            raw = getattr(msg, field, None)
+                            if raw is None:
+                                return 0
+                            return int(bool(getattr(raw, "data", raw)))
+                        self._power_key_seen = True
+                        self._power_key_vec[:] = (
+                            _bval("is_estop"),
+                            _bval("is_remote_estop"),
+                            _bval("is_power_on"),
+                            _bval("is_shutting_down"),
+                            _bval("is_battery_unlock"),
+                            int(getattr(msg, "work_time", 0)),
+                        )
+                    elif kind == "sbus":
+                        self._sbus_seen = True
+                        self._sbus_sticks[:] = (float(msg.x1), float(msg.y1), float(msg.x2), float(msg.y2))
+                        self._sbus_buttons[:] = tuple(int(getattr(msg, f"button_{k}")) for k in "abcdefgh")
+                        self._sbus_event = int(msg.key_event_new)
+                    elif kind == "joy":
+                        if not self._sbus_seen and len(msg.axes) >= 4:
+                            self._sbus_sticks[:] = [float(x) for x in msg.axes[:4]]
+                    elif kind == "x86_temp":
+                        self._x86_temp_c = float(getattr(msg, "x86_temperature", float("nan")))
+                    elif kind == "node_state":
+                        self._node_states[topic] = int(getattr(msg, "state", -1))
+                    elif kind == "alarm":
+                        self._alarms.append(
+                            {
+                                "t_mono_ns": now_ns,
+                                "t_rel_s": round((now_ns - self.start_mono_ns) * 1e-9, 4),
+                                "ros_stamp_ns": ros_ns,
                                 "topic": topic,
-                                "pos": float(st.pos),
-                                "speed": float(st.speed),
-                                "current": float(st.current),
-                                "temperature": float(st.temperature),
-                                "error": int(st.error),
+                                "node_name": str(getattr(msg, "node_name", "")),
+                                "error_code": int(getattr(msg, "error_code", 0)),
+                                "level": int(getattr(msg, "level", 0)),
+                                "description": str(getattr(msg, "description", "")),
                             }
-                elif kind == "motor_temp":
-                    for st in getattr(msg, "status", []):
-                        cid = int(st.name)
-                        slot = CAN_ID_TO_SLOT.get(cid)
-                        if slot is not None:
-                            mt = float(getattr(st, "motortemperature", float("nan")))
-                            mos = float(getattr(st, "mostemperature", float("nan")))
-                            if math.isfinite(mt):
-                                self._motor_temp[slot] = mt
-                            if math.isfinite(mos):
-                                self._motor_mos_temp[slot] = mos
-                elif kind == "body_imu":
-                    q = msg.orientation
-                    w_v = msg.angular_velocity
-                    a_v = msg.linear_acceleration
-                    eul = msg.euler
-                    self._imu_seen = True
-                    self._imu_frame = str(getattr(msg.header, "frame_id", ""))
-                    self._imu_quat[:] = (float(q.w), float(q.x), float(q.y), float(q.z))
-                    self._imu_euler[:] = (float(eul.roll), float(eul.pitch), float(eul.yaw))
-                    self._imu_ang_vel[:] = (float(w_v.x), float(w_v.y), float(w_v.z))
-                    self._imu_lin_acc[:] = (float(a_v.x), float(a_v.y), float(a_v.z))
-                    self._imu_err = int(getattr(msg, "error", 0))
-                elif kind == "std_imu":
-                    q = msg.orientation
-                    a_v = msg.linear_acceleration
-                    self._std_imu_seen = True
-                    self._std_imu_quat[:] = (float(q.w), float(q.x), float(q.y), float(q.z))
-                    self._std_imu_acc[:] = (float(a_v.x), float(a_v.y), float(a_v.z))
-                elif kind == "livox_imu":
-                    w_v = msg.angular_velocity
-                    a_v = msg.linear_acceleration
-                    self._livox_seen = True
-                    self._livox_ang_vel[:] = (float(w_v.x), float(w_v.y), float(w_v.z))
-                    self._livox_lin_acc[:] = (float(a_v.x), float(a_v.y), float(a_v.z))
-                elif kind in ("odom", "lidar_odom"):
-                    if kind == "odom" or not self._odom_seen:
-                        p = msg.pose.pose.position
-                        q = msg.pose.pose.orientation
-                        lv = msg.twist.twist.linear
-                        av = msg.twist.twist.angular
-                        self._odom_seen = True
-                        self._odom_source = topic
-                        self._odom_pos[:] = (float(p.x), float(p.y), float(p.z))
-                        self._odom_quat[:] = (float(q.w), float(q.x), float(q.y), float(q.z))
-                        self._odom_lin_vel[:] = (float(lv.x), float(lv.y), float(lv.z))
-                        self._odom_ang_vel[:] = (float(av.x), float(av.y), float(av.z))
-                elif kind == "battery":
-                    self._battery_seen = True
-                    self._battery_vec[:] = (
-                        float(msg.master_battery_voltage),
-                        float(msg.master_battery_current),
-                        float(msg.master_battery_power),
-                        float(msg.master_battery_pcbtemp),
-                        float(msg.little_battery_voltage),
-                        float(msg.little_battery_power),
-                    )
-                elif kind == "power_board":
-                    self._power_board_seen = True
-                    self._power_board_vec[:] = (
-                        float(msg.bus_volt),
-                        float(msg.leg_a_volt),
-                        float(msg.leg_b_volt),
-                        float(msg.arm_a_volt),
-                        float(msg.arm_b_volt),
-                        float(msg.waist_volt),
-                        float(msg.leg_a_curr),
-                        float(msg.leg_b_curr),
-                        float(msg.arm_a_curr),
-                        float(msg.arm_b_curr),
-                        float(msg.waist_curr),
-                        float(msg.head_curr),
-                    )
-                    self._power_board_temps[:] = (
-                        float(msg.waist_temp),
-                        float(msg.leg_a_temp),
-                        float(msg.leg_b_temp),
-                        float(msg.arm_a_temp),
-                        float(msg.arm_b_temp),
-                    )
-                    self._power_board_ver = (str(msg.software_version), str(msg.hardware_version))
-                elif kind == "power_key":
-                    self._power_key_seen = True
-                    self._power_key_vec[:] = (
-                        int(bool(msg.is_estop.data)),
-                        int(bool(msg.is_remote_estop.data)),
-                        int(bool(msg.is_power_on.data)),
-                        int(bool(msg.is_shutting_down.data)),
-                        int(bool(msg.is_battery_unlock.data)),
-                        int(msg.work_time),
-                    )
-                elif kind == "sbus":
-                    self._sbus_seen = True
-                    self._sbus_sticks[:] = (float(msg.x1), float(msg.y1), float(msg.x2), float(msg.y2))
-                    self._sbus_buttons[:] = tuple(int(getattr(msg, f"button_{k}")) for k in "abcdefgh")
-                    self._sbus_event = int(msg.key_event_new)
-                elif kind == "joy":
-                    if not self._sbus_seen and len(msg.axes) >= 4:
-                        self._sbus_sticks[:] = [float(x) for x in msg.axes[:4]]
-                elif kind == "x86_temp":
-                    self._x86_temp_c = float(getattr(msg, "x86_temperature", float("nan")))
-                elif kind == "node_state":
-                    self._node_states[topic] = int(getattr(msg, "state", -1))
-                elif kind == "alarm":
-                    self._alarms.append(
-                        {
-                            "t_mono_ns": now_ns,
-                            "t_rel_s": round((now_ns - self.start_mono_ns) * 1e-9, 4),
-                            "ros_stamp_ns": ros_ns,
-                            "topic": topic,
-                            "node_name": str(getattr(msg, "node_name", "")),
-                            "error_code": int(getattr(msg, "error_code", 0)),
-                            "level": int(getattr(msg, "level", 0)),
-                            "description": str(getattr(msg, "description", "")),
-                        }
-                    )
-                    if len(self._alarms) > 200:
-                        self._alarms = self._alarms[-200:]
+                        )
+                        if len(self._alarms) > 200:
+                            self._alarms = self._alarms[-200:]
+                except Exception as exc:
+                    seen_errs = getattr(self, "_cb_error_topics", None)
+                    if seen_errs is None:
+                        seen_errs = set()
+                        self._cb_error_topics = seen_errs
+                    if topic not in seen_errs:
+                        seen_errs.add(topic)
+                        try:
+                            self.node.get_logger().warn(f"[Telemetry] Ignoring callback error on {topic}: {exc}")
+                        except Exception:
+                            pass
 
         return _cb
 

@@ -190,3 +190,110 @@ def enforce_wire_float32_torque_limit(
                     break
                 t_new = np.nextafter(t_new, np.float32(0.0))
             tau_d_motor[idx] = float(t_new)
+
+
+def estimate_total_electrical_power_w(
+    tau: np.ndarray,
+    q_dot_a: np.ndarray,
+    ct_scale: np.ndarray | None = None,
+    winding_resistance_ohm: np.ndarray | None = None,
+    efficiency: float = 0.85,
+    idle_power_w: float = 168.0,
+) -> tuple[float, float, float]:
+    """Estimate instantaneous total DC bus power `(P_total, a_copper, b_mech)` in watts.
+
+    Model:
+        P_total(tau) = idle_power_w + b_mech + a_copper
+        b_mech       = sum(max(0, tau_i * q_dot_i)) / efficiency
+        a_copper     = sum((tau_i / ct_scale_i)^2 * R_i)    [optional, 0 if R_i omitted]
+    """
+    tau_arr = np.asarray(tau, dtype=np.float64)
+    dq_arr = np.asarray(q_dot_a, dtype=np.float64)
+    b_mech = float(np.sum(np.maximum(0.0, tau_arr * dq_arr))) / float(efficiency)
+    if winding_resistance_ohm is not None and ct_scale is not None:
+        r_arr = np.asarray(winding_resistance_ohm, dtype=np.float64)
+        ct_arr = np.asarray(ct_scale, dtype=np.float64)
+        currents = tau_arr / ct_arr
+        a_copper = float(np.sum((currents * currents) * r_arr))
+    else:
+        a_copper = 0.0
+    return float(idle_power_w) + a_copper + b_mech, a_copper, b_mech
+
+
+def clamp_pd_target_by_total_power(
+    q_d: np.ndarray,
+    q_a: np.ndarray,
+    q_dot_a: np.ndarray,
+    kp: np.ndarray,
+    kd: np.ndarray,
+    peak_power_w: float = 2700.0,
+    idle_power_w: float = 168.0,
+    efficiency: float = 0.85,
+    ct_scale: np.ndarray | None = None,
+    winding_resistance_ohm: np.ndarray | None = None,
+    q_dot_d: np.ndarray | None = None,
+    tau_d: np.ndarray | None = None,
+) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
+    """Direction-preserving whole-body electrical power cap (opt-in).
+
+    Scales all joint torques by one shared scalar `alpha in (0, 1]` whenever the
+    estimated DC bus power exceeds `peak_power_w`, preserving inter-joint torque
+    ratios. When within budget, `q_d` and `tau_d` are returned unchanged.
+
+    Returns:
+        `(q_d_safe, tau_d_safe, alpha, p_before_w, p_after_w, clipped)`
+    """
+    q_d_arr = np.asarray(q_d, dtype=np.float64)
+    q_a_arr = np.asarray(q_a, dtype=np.float64)
+    dq_a_arr = np.asarray(q_dot_a, dtype=np.float64)
+    kp_arr = np.asarray(kp, dtype=np.float64)
+    kd_arr = np.asarray(kd, dtype=np.float64)
+    dq_d_arr = np.zeros_like(q_d_arr) if q_dot_d is None else np.asarray(q_dot_d, dtype=np.float64)
+    tau_d_arr = np.zeros_like(q_d_arr) if tau_d is None else np.asarray(tau_d, dtype=np.float64)
+
+    peak_w = float(peak_power_w)
+    idle_w = float(idle_power_w)
+    eff = float(efficiency)
+    budget_w = peak_w - idle_w
+    if not (np.isfinite(peak_w) and np.isfinite(idle_w) and np.isfinite(eff) and eff > 0.0 and eff <= 1.0 and budget_w > 0.0):
+        raise ValueError(f"Invalid total power limit params: peak={peak_w}, idle={idle_w}, eff={eff}")
+
+    damping_term = kd_arr * (dq_d_arr - dq_a_arr)
+    tau_raw = kp_arr * (q_d_arr - q_a_arr) + damping_term + tau_d_arr
+    p_before, a_cu, b_mech = estimate_total_electrical_power_w(
+        tau_raw, dq_a_arr, ct_scale=ct_scale,
+        winding_resistance_ohm=winding_resistance_ohm,
+        efficiency=eff, idle_power_w=idle_w,
+    )
+    if p_before <= peak_w:
+        return q_d_arr.copy(), tau_d_arr.copy(), 1.0, p_before, p_before, False
+
+    # Solve a * alpha^2 + b * alpha = budget_w using cancellation-free root.
+    if a_cu > 1e-12:
+        disc = max(0.0, b_mech * b_mech + 4.0 * a_cu * budget_w)
+        alpha = (2.0 * budget_w) / (b_mech + float(np.sqrt(disc)))
+    elif b_mech > 1e-12:
+        alpha = budget_w / b_mech
+    else:
+        alpha = 1.0
+    alpha = float(np.clip(alpha * (1.0 - 1e-6), 0.0, 1.0))
+
+    tau_safe = alpha * tau_raw
+    q_d_safe = q_d_arr.copy()
+    tau_d_safe = tau_d_arr.copy()
+    pos_ctrl = kp_arr > 1e-8
+    if np.any(pos_ctrl):
+        q_d_safe[pos_ctrl] = (
+            q_a_arr[pos_ctrl]
+            + (tau_safe[pos_ctrl] - damping_term[pos_ctrl] - tau_d_arr[pos_ctrl]) / kp_arr[pos_ctrl]
+        )
+    tor_ctrl = ~pos_ctrl
+    if np.any(tor_ctrl):
+        tau_d_safe[tor_ctrl] = tau_safe[tor_ctrl] - damping_term[tor_ctrl]
+
+    p_after, _, _ = estimate_total_electrical_power_w(
+        tau_safe, dq_a_arr, ct_scale=ct_scale,
+        winding_resistance_ohm=winding_resistance_ohm,
+        efficiency=eff, idle_power_w=idle_w,
+    )
+    return q_d_safe, tau_d_safe, alpha, p_before, p_after, True

@@ -42,6 +42,10 @@ class FSMStateZero(FSMState):
             self.interp_step_ = 0.00002
             self.interp_max_ = 0.9
         self.zero_positions = np.zeros(self.motor_num_)
+        self.start_q_ = self.zero_positions_.copy()
+        self.elapsed_s_ = 0.0
+        self.use_cosine_ramp_ = False
+        self.duration_s_ = float(policy_config.get("duration_s", 0.0) or 0.0)
         cfg_path=getattr(robot_data,'config_file_','')
         cfg=yaml.safe_load(open(cfg_path)) if cfg_path else {}
         if cfg.get('sdk_a_hardware',False):
@@ -52,10 +56,19 @@ class FSMStateZero(FSMState):
             self.zero_positions_height_=self.zero_positions_.copy()
             self.kp_pos_=np.array(contract['kp'])
             self.kd_pos_=np.array(contract['kd'])
+            self.use_cosine_ramp_ = True
+            self.duration_s_ = float((cfg.get('sdk_a') or {}).get('zero_duration_s', 2.5))
+        elif self.duration_s_ > 0.0:
+            self.use_cosine_ramp_ = True
 
     def on_enter(self):
         print("[FSMStateZero] Enter zero state")
         self.q_factor_ = 0.0
+        self.elapsed_s_ = 0.0
+        if self.robot_data_ is not None:
+            qa = self.robot_data_.q_a_s_[-self.motor_num_:]
+            qd = self.robot_data_.q_d_s_[-self.motor_num_:]
+            self.start_q_ = (qa if np.any(qa) else qd).astype(float).copy()
 
     def run(self, flag: ControlFlag):
         if self.robot_data_ is None:
@@ -65,7 +78,13 @@ class FSMStateZero(FSMState):
             self.zero_positions = self.zero_positions_height_
         else:
             self.zero_positions = self.zero_positions_
-        if self.q_factor_ < self.interp_max_:
+        if self.use_cosine_ramp_ and self.duration_s_ > 0.0:
+            u = min(self.elapsed_s_ / self.duration_s_, 1.0)
+            blend = 0.5 * (1.0 - np.cos(np.pi * u))
+            pos_cmd = (1.0 - blend) * self.start_q_ + blend * self.zero_positions
+            dt = float(self.robot_data_.control_dt_ or 0.02)
+            self.elapsed_s_ += dt
+        elif self.q_factor_ < self.interp_max_:
             pos_cmd = (1.0 - self.q_factor_) * q_est + self.q_factor_ * self.zero_positions
             self.q_factor_ = min(self.q_factor_ + self.interp_step_, self.interp_max_)
         else:
@@ -99,5 +118,7 @@ class FSMStateZero(FSMState):
             return FSMStateName.BEYONDZERO
         elif flag.fsm_state_command == "gotoLIONZERO":
             return FSMStateName.LIONZERO
+        elif flag.fsm_state_command == "gotoPASSIVE":
+            return FSMStateName.PASSIVE
         else:
             return None  # 无状态转换
