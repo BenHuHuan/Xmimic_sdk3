@@ -170,6 +170,7 @@ class RobotInterfaceImpl(RobotInterface):
         self.power_limit_idle_w = 168.0
         self.power_limit_efficiency = 0.85
         self.power_limit_winding_r: np.ndarray | None = None
+        self.power_limit_ct_scale: np.ndarray | None = None
         self.power_limit_states: set[FSMStateName] = set()
         self.last_power_limit_stats: Dict[str, Any] = {}
 
@@ -307,8 +308,39 @@ class RobotInterfaceImpl(RobotInterface):
                 self.power_limit_winding_r = r_arr
         else:
             self.power_limit_winding_r = None
+        pct_raw = pl_cfg.get('power_ct_scale')
+        if pct_raw is not None:
+            pct_arr = np.asarray(pct_raw, dtype=np.float64)
+            if pct_arr.shape != (self.id_map.whole_motor_nums,) or not np.isfinite(pct_arr).all() or np.any(pct_arr <= 0.0):
+                raise ValueError("power_limit.power_ct_scale must be 29 positive finite floats")
+            self.power_limit_ct_scale = pct_arr
+        else:
+            self.power_limit_ct_scale = None
         pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'DEXAMP'])
         self.power_limit_states = {state_map[name] for name in pl_state_names if name in state_map}
+        pl_env = os.environ.get('XMIGCS_POWER_LIMIT')
+        if pl_env is not None and pl_env.strip() != '':
+            pl_env_text = pl_env.strip().lower()
+            if pl_env_text in ('off', '0', 'false', 'no', 'disable', 'disabled'):
+                self.power_limit_enabled = False
+                pl_source = 'cli'
+            else:
+                pl_env_w = float(pl_env_text)
+                if not math.isfinite(pl_env_w) or pl_env_w <= 0.0:
+                    raise ValueError(f"XMIGCS_POWER_LIMIT must be finite > 0 or 'off', got {pl_env!r}")
+                self.power_limit_enabled = True
+                self.power_limit_peak_w = pl_env_w
+                pl_source = 'cli'
+        else:
+            pl_source = 'yaml'
+        r_disp = 'None' if self.power_limit_winding_r is None else f"{float(np.mean(self.power_limit_winding_r)):.4g} ohm"
+        ct_src = 'custom' if self.power_limit_ct_scale is not None else 'yaml'
+        print(
+            f"[power_limit] {'ON' if self.power_limit_enabled else 'OFF'} "
+            f"(peak={self.power_limit_peak_w:.1f} W, idle={self.power_limit_idle_w:.1f} W, "
+            f"eff={self.power_limit_efficiency:.2f}, R={r_disp}, ct={ct_src}, source={pl_source})",
+            flush=True,
+        )
 
         self.depth_cfg = interface_config.get('depth', {})
         self.depth_type = self.depth_cfg.get('type', 'disable')
@@ -1087,7 +1119,7 @@ class RobotInterfaceImpl(RobotInterface):
                 peak_power_w=self.power_limit_peak_w,
                 idle_power_w=self.power_limit_idle_w,
                 efficiency=self.power_limit_efficiency,
-                ct_scale=self.ct_scale if self.power_limit_winding_r is not None else None,
+                ct_scale=(self.power_limit_ct_scale if self.power_limit_ct_scale is not None else self.ct_scale) if self.power_limit_winding_r is not None else None,
                 winding_resistance_ohm=self.power_limit_winding_r,
                 q_dot_d=rd.q_dot_d_p_[tail],
                 tau_d=rd.tau_d_p_[tail],

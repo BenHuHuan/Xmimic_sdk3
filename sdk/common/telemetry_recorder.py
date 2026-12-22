@@ -545,6 +545,7 @@ class RobotTelemetryRecorder:
         fsm_ms: float = 0.0,
         policy_infer_ms: float = 0.0,
         control_mode: int = -1,
+        power_limit_stats: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Capture one timestamp-synchronized frame across ALL sensors and optional control targets.
 
@@ -653,6 +654,7 @@ class RobotTelemetryRecorder:
             "fsm_ms": float(fsm_ms),
             "policy_infer_ms": float(policy_infer_ms),
             "control_mode": int(control_mode),
+            "power_limit_stats": dict(power_limit_stats) if power_limit_stats else {},
         }
 
         if self.enable_recording and not self._stopped:
@@ -758,8 +760,27 @@ class RobotTelemetryRecorder:
                 "is_remote_estop",
                 "is_power_on",
                 "battery_v",
+                "battery_a",
                 "battery_pct",
                 "bus_volt_v",
+                "branch_leg_a_a",
+                "branch_leg_b_a",
+                "branch_arm_a_a",
+                "branch_arm_b_a",
+                "branch_waist_a",
+                "branch_head_a",
+                "top1_curr_id",
+                "top1_curr_a",
+                "top1_curr_rpm",
+                "top2_curr_id",
+                "top2_curr_a",
+                "top2_curr_rpm",
+                "pl_active",
+                "pl_clipped",
+                "pl_alpha",
+                "pl_p_before_w",
+                "pl_p_after_w",
+                "pl_peak_w",
                 "x86_temp_c",
             ]
         )
@@ -787,6 +808,38 @@ class RobotTelemetryRecorder:
         def _nanmax(a: np.ndarray) -> float:
             v = a[np.isfinite(a)]
             return float(np.max(v)) if v.size else float("nan")
+
+        def _fmt_f(val: float, digits: int = 2) -> str:
+            return f"{val:.{digits}f}" if math.isfinite(val) else ""
+
+        def _fmt_pl(pl_dict: Dict[str, Any], key: str, digits: int = 1) -> str:
+            raw = pl_dict.get(key)
+            if raw is None:
+                return ""
+            val = float(raw)
+            return f"{val:.{digits}f}" if math.isfinite(val) else ""
+
+        finite_curr_idx = np.flatnonzero(np.isfinite(curr))
+        if finite_curr_idx.size > 0:
+            order = finite_curr_idx[np.argsort(-np.abs(curr[finite_curr_idx]))]
+            i1 = int(order[0])
+            top1_id, top1_a, top1_rpm = str(MOTOR_CATALOG[i1][0]), _fmt_f(float(curr[i1]), 2), _fmt_f(float(rpm[i1]), 1)
+            if order.size > 1:
+                i2 = int(order[1])
+                top2_id, top2_a, top2_rpm = str(MOTOR_CATALOG[i2][0]), _fmt_f(float(curr[i2]), 2), _fmt_f(float(rpm[i2]), 1)
+            else:
+                top2_id, top2_a, top2_rpm = "", "", ""
+        else:
+            top1_id = top1_a = top1_rpm = top2_id = top2_a = top2_rpm = ""
+
+        pb = f["power_board"]
+        pl = f.get("power_limit_stats") or {}
+        pl_active = "1" if pl.get("active") else "0"
+        pl_clipped = "1" if pl.get("clipped") else "0"
+        pl_alpha = _fmt_pl(pl, "alpha", 4)
+        pl_p_before = _fmt_pl(pl, "p_before_w", 1)
+        pl_p_after = _fmt_pl(pl, "p_after_w", 1)
+        pl_peak = _fmt_pl(pl, "peak_power_w", 1)
 
         self._csv_writer.writerow(
             [
@@ -826,26 +879,52 @@ class RobotTelemetryRecorder:
                 int(pk[1]),
                 int(pk[2]),
                 f"{f['battery'][0]:.2f}" if math.isfinite(f["battery"][0]) else "",
+                _fmt_f(float(f["battery"][1]), 2),
                 f"{f['battery'][2]:.1f}" if math.isfinite(f["battery"][2]) else "",
-                f"{f['power_board'][0]:.2f}" if math.isfinite(f["power_board"][0]) else "",
+                f"{pb[0]:.2f}" if math.isfinite(pb[0]) else "",
+                _fmt_f(float(pb[6]), 2),
+                _fmt_f(float(pb[7]), 2),
+                _fmt_f(float(pb[8]), 2),
+                _fmt_f(float(pb[9]), 2),
+                _fmt_f(float(pb[10]), 2),
+                _fmt_f(float(pb[11]), 2),
+                top1_id,
+                top1_a,
+                top1_rpm,
+                top2_id,
+                top2_a,
+                top2_rpm,
+                pl_active,
+                pl_clipped,
+                pl_alpha,
+                pl_p_before,
+                pl_p_after,
+                pl_peak,
                 f"{f['x86_temp_c']:.2f}" if math.isfinite(f["x86_temp_c"]) else "",
             ]
         )
 
     def _writer_loop(self) -> None:
         last_flush = time.monotonic()
+        dirty = False
         while not self._stop_ev.is_set() or not self._queue.empty():
             try:
                 frame = self._queue.get(timeout=0.1)
             except queue.Empty:
+                if dirty and self._csv_file is not None and time.monotonic() - last_flush >= 0.2:
+                    self._csv_file.flush()
+                    last_flush = time.monotonic()
+                    dirty = False
                 continue
             self._records.append(frame)
             self._write_csv_row(frame)
             self._recorded_ticks += 1
+            dirty = True
             now = time.monotonic()
-            if now - last_flush >= 2.0 and self._csv_file is not None:
+            if now - last_flush >= 0.2 and self._csv_file is not None:
                 self._csv_file.flush()
                 last_flush = now
+                dirty = False
 
     def snapshot_summary(self) -> Dict[str, Any]:
         """Return a structured summary of current live telemetry & topic health."""

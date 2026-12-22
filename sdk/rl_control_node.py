@@ -335,6 +335,7 @@ class XMIGCSControlNode(Node):
                         fsm_ms=fsm_ms,
                         policy_infer_ms=pol_ms,
                         control_mode=cmode,
+                        power_limit_stats=getattr(self.robot_interface, 'last_power_limit_stats', None),
                     )
                 except Exception:
                     pass

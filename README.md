@@ -99,6 +99,7 @@ bash scripts/setup_mujoco4_dev.sh    # Optional: builds default MuJoCo 4.0 (.ven
 ./xrobot3 deploy --host USER@ROBOT           # Option B: rsync + install.sh on robot
 ./xrobot3 body --host USER@ROBOT             # Start onboard body_control (1 kHz PD driver)
 ./xrobot3 run --host USER@ROBOT              # Attach interactive SDK control over SSH
+./xrobot3 run --host USER@ROBOT --power-limit 3000   # Optional: launch with calibrated 3000 W power cap
 ./xrobot3 body --host USER@ROBOT --stop      # Stop body_control cleanly when done
 ```
 
@@ -137,7 +138,7 @@ Xmimic SDK3 follows a **Data-First Architecture**: every run of `rl_control_node
 
 | Run Type | Default Files Saved (`output/<run>/`) | Key Signals Included |
 | :--- | :--- | :--- |
-| **Control / Hardware / Probe** | `synced_telemetry.npz`<br>`synced_summary.csv`<br>`meta.json` | 31 motors (`pos`, `vel`, `rpm`, `curr`, `temp`, `mos`, `err`), IMU (`quat`, `euler`, `gyro`, `acc`), parallel ankles, SLAM pose, 6-branch power board, SBUS, per-topic `age_ms` & raw `ros_stamp_ns`, SDK commands (`fsm_state_name`, `cmd_q_d_s`, `cmd_tau_d_p`, `policy_infer_ms`) |
+| **Control / Hardware / Probe** | `synced_telemetry.npz`<br>`synced_summary.csv` *(58 cols, `0.2 s` flush)*<br>`meta.json` | 31 motors (`pos`, `vel`, `rpm`, `curr`, `temp`, `mos`, `err`), IMU (`quat`, `euler`, `gyro`, `acc`), parallel ankles, SLAM pose, 6-branch power board (`branch_*_a`, `battery_a`), per-tick `top1`/`top2` peak-current motors, power-limiter state (`pl_active`, `pl_clipped`, `pl_alpha`, `pl_p_before_w`, `pl_p_after_w`, `pl_peak_w`), SBUS, per-topic `age_ms` & raw `ros_stamp_ns`, SDK commands (`fsm_state_name`, `cmd_q_d_s`, `cmd_tau_d_p`, `policy_infer_ms`) |
 | **ScaleBFM HIL Simulation** | `hil_telemetry.npz`<br>`hil_summary.csv`<br>`hil_summary.json` | `t_s`, `q_obs_29`, `qd_obs_29`, `q_des_29`, `tau_cmd_29`, `ankle_parallel_cmd_4`, `pelvis_quat_wxyz`, `tilt_deg`, `policy_step_ms`, `ankle_us`, `joint_names_29` |
 
 ```python
@@ -197,26 +198,47 @@ python3 scripts/build_scalebfm_engine.py --onnx sdk/policy/scalebfm/policy.onnx 
 
 ---
 
+## Whole-Body Power Limiter & Hardware Validation
+
+Xmimic SDK3 provides an **opt-in direction-preserving whole-body electrical power limiter** (`sdk/common/torque_limiter.py`, `sdk/common/robot_interface.py`) calibrated on physical Tiangong 3 hardware to prevent BMS overcurrent trips during high-effort ground recovery while leaving policy observations (`ct_scale`) untouched (`power_limit.enabled: false` and `torque_limit_scale: 1.0` by default in YAML).
+
+- **Launch-Time CLI Override**: Pass `--power-limit <watts|off>` to `./xrobot3 run` or `./xrobot3 remote` (automatically forwarded over SSH via `XMIGCS_POWER_LIMIT`).
+- **Decoupled `power_ct_scale` Calibration**: Optional 29-joint `power_limit.power_ct_scale` (`R = 0.12 Ω`, `idle = 168 W`, `eff = 0.85`) is used **only** for copper-loss estimation and never alters observation `ct_scale`.
+- **Crash-Resilient 58-Column Blackbox (`0.2 s` Flush)**: `synced_summary.csv` logs `battery_a`, all 6 power-board branch currents, per-tick `top1`/`top2` highest-current motors, and `pl_*` limiter telemetry (`alpha`, `p_before_w`, `p_after_w`, `peak_w`) flushed every `0.2 s`.
+
+### Tiangong 3 Supine Stand-Up Hardware Evidence (`20 Hz` / `50 ms` `power_board` Logs)
+
+| Run | Limiter Model | Software Cap | Measured 50 ms Peak | Peak / Cap | Max L-Leg | Hardware Outcome |
+| :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| **1** | Uncalibrated (`R=0.04`, YAML `ct_scale`) | `2,000 W` | **`3,209.2 W`** (`-62.29 A @ 51.52 V`) | `1.605×` | `45.15 A` | Whole-battery BMS overcurrent cutout ❌ |
+| **2** | Uncalibrated (`R=0.04`, YAML `ct_scale`) | `1,500 W` | **`2,106.9 W`** (`-41.63 A @ 50.61 V`) | `1.405×` | `20.10 A` | No trip; insufficient torque to stand up |
+| **3** | **Calibrated** (`R=0.12`, `power_ct_scale`) | `2,700 W` | **`2,344.1 W`** (`-47.25 A @ 49.61 V`) | `0.868×` | `30.15 A` | No trip; conservative (`-356 W`), stopped at `17.1°` tilt |
+| **4** | **Calibrated** (`R=0.12`, `power_ct_scale`) | **`3,000 W`** | **`2,583.8 W`** (`-52.86 A @ 48.88 V`) | **`0.861×`** | `42.70 A` | **Full stand-up (`3.17 s`) + `203.5 s` steady standing (`2.72°` tilt, `218 W` mean, `0` clips) ✅** |
+
+See [docs/POWER_LIMIT_HARDWARE_VALIDATION.md](docs/POWER_LIMIT_HARDWARE_VALIDATION.md) for the full 29-joint `power_ct_scale` table, power estimator math, and black-box CSV schema.
+
+---
+
 ## CLI & Terminal Reference
 
 ### Unified CLI (`./xrobot3`)
 
 | Command | Purpose |
 | :--- | :--- |
-| `./xrobot3 run` | Launch sim (`--interface lo`), ScaleBFM HIL (`--profile scalebfm --hil auto`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`) |
+| `./xrobot3 run` | Launch sim (`--interface lo`), ScaleBFM HIL (`--profile scalebfm --hil auto`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`); supports `--power-limit <W\|off>` |
 | `./xrobot3 check` | Verify Python env, ROS 2 msgs, torque limiter, and 29-DoF ONNX / `deploy.json` / URDF contracts |
 | `./xrobot3 diagnose` | Inspect ROS 2, GPU power/thermals, DDS NICs, MuJoCo, and optional RaiSim (`--json`, `--strict-raisim`) |
 | `./xrobot3 interfaces` | List local IPv4 interfaces for FastRTPS DDS |
 | `./xrobot3 sync` | Update SDK from `main` with progress bar (`--reinstall`, `--tarball`, `--dry-run`) |
 | `./xrobot3 deploy` / `upload` | Sync workspace to robot via `rsync` (`deploy` also runs `install.sh`) |
-| `./xrobot3 body` / `remote` | Start/stop onboard `body_control` (`--stop`) or attach SSH control session |
+| `./xrobot3 body` / `remote` | Start/stop onboard `body_control` (`--stop`) or attach SSH control session (`remote` supports `--power-limit <W\|off>`) |
 
 ### Interactive FSM Terminal Commands
 
 | Command | Action |
 | :--- | :--- |
-| `STOP` / `ZERO` / `FIX` | Hold current posture (`STOP`, startup default), move to zero (`ZERO`), or 2 s smooth standing (`FIX`) |
-| `SDK-A` / `FILTER` / `REF` | Run SDK-A policy (starts on safe `STAND` `50..240` slice); configure EMA smoothing or reference slice |
+| `STOP` / `ZERO` / `FIX` / `PASSIVE` | Hold current posture (`STOP`, startup default), cosine ramp to zero (`ZERO`), 2 s smooth standing (`FIX`), or two-stage smooth stow + damping fade (`PASSIVE`) |
+| `SDK-A` / `FILTER` / `REF` | Run SDK-A policy (starts on quiet static `STAND` frame `184`); configure EMA smoothing or reference slice |
 | `WALK` / `VEL vx vy [wz]` | Run `DEXAMP` velocity locomotion policy and set target velocity (`m/s`, `rad/s`) |
 | `SCALEBFM` | Enter parallel ScaleBFM teleop state (when launched with `--profile scalebfm`) |
 | `HANG ON\|OFF\|UP\|DOWN\|STRONGER\|WEAKER` | *(Sim only)* Virtual elastic torso suspension |
@@ -303,6 +325,7 @@ Run the full pre-merge verification suite before deploying changes:
 ./xrobot3 diagnose
 python3 scripts/check_scalebfm_decoupling.py      # 6/6 decoupling, ankle parity, PICO & FSM L1/L2/L3 tests
 source env.sh && python3 scripts/check_onboard_terminal.py
+source env.sh && python3 scripts/check_power_limit_cli.py
 .venv-mj4/bin/python scripts/check_sim_suspension.py
 .venv-mj4/bin/python scripts/check_raisim_backend.py
 ./xrobot3 run --interface lo --headless --seconds 5

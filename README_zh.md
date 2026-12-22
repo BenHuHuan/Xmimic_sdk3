@@ -99,6 +99,7 @@ bash scripts/setup_mujoco4_dev.sh    # 可选：构建默认 MuJoCo 4.0 (.venv-m
 ./xrobot3 deploy --host USER@ROBOT           # 方式 B：rsync 同步代码并在机载端执行 install.sh
 ./xrobot3 body --host USER@ROBOT             # 启动机载 body_control（1 kHz 底层驱动）
 ./xrobot3 run --host USER@ROBOT              # 通过 SSH 启动机载 SDK 交互控制
+./xrobot3 run --host USER@ROBOT --power-limit 3000   # 可选：启动时覆盖为校准 3000 W 整机功率限幅
 ./xrobot3 body --host USER@ROBOT --stop      # 任务结束后安全停止 body_control
 ```
 
@@ -137,7 +138,7 @@ Xmimic SDK3 坚持 **数据优先（Data-First）设计**：无论运行 `rl_con
 
 | 任务类型 | 默认落盘文件（`output/<run>/`） | 记录的核心同步字段 |
 | :--- | :--- | :--- |
-| **主控 / 真机 / 只读探针** | `synced_telemetry.npz`<br>`synced_summary.csv`<br>`meta.json` | 31 电机全量（`pos / vel / rpm / curr / temp / mos / err`）、IMU（四元数/欧拉角/角速度/加速度）、并联踝串联态、SLAM 位姿、6 支路电源板、SBUS、各通道 `age_ms` 与原始 `ros_stamp_ns`、SDK 控制目标（`fsm_state_name / cmd_q_d_s / cmd_tau_d_p / policy_infer_ms`） |
+| **主控 / 真机 / 只读探针** | `synced_telemetry.npz`<br>`synced_summary.csv` *（58 列，`0.2 s` 落盘）*<br>`meta.json` | 31 电机全量（`pos / vel / rpm / curr / temp / mos / err`）、IMU（四元数/欧拉角/角速度/加速度）、并联踝串联态、SLAM 位姿、6 支路电源板（`branch_*_a`、`battery_a`）、逐帧 `top1`/`top2` 电流峰值电机、功率限幅黑匣子（`pl_active / pl_clipped / pl_alpha / pl_p_before_w / pl_p_after_w / pl_peak_w`）、SBUS、各通道 `age_ms` 与原始 `ros_stamp_ns`、SDK 控制目标（`fsm_state_name / cmd_q_d_s / cmd_tau_d_p / policy_infer_ms`） |
 | **ScaleBFM HIL 仿真** | `hil_telemetry.npz`<br>`hil_summary.csv`<br>`hil_summary.json` | `t_s`、`q_obs_29`、`qd_obs_29`、`q_des_29`、`tau_cmd_29`、`ankle_parallel_cmd_4`、`pelvis_quat_wxyz`、`tilt_deg`、`policy_step_ms`、`ankle_us`、`joint_names_29` |
 
 ```python
@@ -197,26 +198,47 @@ python3 scripts/build_scalebfm_engine.py --onnx sdk/policy/scalebfm/policy.onnx 
 
 ---
 
+## 整机功率限幅与真机标定验证
+
+Xmimic SDK3 内置**可选（opt-in）方向保持型整机功率限幅器**（`sdk/common/torque_limiter.py`、`sdk/common/robot_interface.py`），已完成天工 3 真机实测标定，可在高动态起身阶段防止电池 BMS 过流保护断电；YAML 默认严格保持 `power_limit.enabled: false` 与 `torque_limit_scale: 1.0`，且策略观测使用的 `ct_scale` 零改动。
+
+- **CLI 启动级覆盖**：在 `./xrobot3 run` 或 `./xrobot3 remote` 传入 `--power-limit <瓦数|off>`，自动通过 SSH 透传并设置 `XMIGCS_POWER_LIMIT`，无需改写配置文件。
+- **解耦标定 `power_ct_scale`**：可选 29 关节 `power_limit.power_ct_scale`（配 `R = 0.12 Ω`、`idle = 168 W`、`eff = 0.85`）**仅用于铜损功率估算**，绝不污染策略观测 `ct_scale`。
+- **防断电 58 列黑匣子（`0.2 s` 刷盘）**：`synced_summary.csv` 新增 `battery_a`、6 路电源板支路电流、每帧电流 Top-2 电机 ID/电流/转速及 `pl_*` 功率限幅状态，刷盘周期由 `2.0 s` 缩短至 `0.2 s`。
+
+### 天工 3 仰卧起身真机实测对照（`20 Hz` / `50 ms` 电源板底层日志）
+
+| 实验 | 功率估算模型 | 软件限幅 | 实测 50 ms 峰值功率 | 实测 / 限幅 | 左腿单路峰 | 真机结果 |
+| :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Run 1** | 未标定（`R=0.04` + YAML `ct_scale`） | `2,000 W` | **`3,209.2 W`**（`-62.29 A @ 51.52 V`） | `1.605×` | `45.15 A` | 主电池 BMS 过流保护断电 ❌ |
+| **Run 2** | 未标定（`R=0.04` + YAML `ct_scale`） | `1,500 W` | **`2,106.9 W`**（`-41.63 A @ 50.61 V`） | `1.405×` | `20.10 A` | 未断电；力矩被砍过深未站起 |
+| **Run 3** | **标定模型**（`R=0.12` + `power_ct_scale`） | `2,700 W` | **`2,344.1 W`**（`-47.25 A @ 49.61 V`） | `0.868×` | `30.15 A` | 未断电；保守余量 `-356 W`，停在倾角 `17.1°` |
+| **Run 4** | **标定模型**（`R=0.12` + `power_ct_scale`） | **`3,000 W`** | **`2,583.8 W`**（`-52.86 A @ 48.88 V`） | **`0.861×`** | `42.70 A` | **完整起身（`3.17 s`）+ 稳态连续站立 `203.5 s`（倾角 `2.72°`、均功 `218 W`、`0` 限幅）✅** |
+
+完整 29 关节 `power_ct_scale` 参数、公式与 58 列黑匣子字段说明见 [docs/POWER_LIMIT_HARDWARE_VALIDATION.md](docs/POWER_LIMIT_HARDWARE_VALIDATION.md)。
+
+---
+
 ## CLI 与交互指令参考
 
 ### 统一入口 CLI（`./xrobot3`）
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `./xrobot3 run` | 启动本地仿真（`--interface lo`）、ScaleBFM 自动 HIL（`--profile scalebfm --hil auto`）、有线 Offboard（`--interface NIC`）或机载 SSH（`--host USER@ROBOT`） |
+| `./xrobot3 run` | 启动本地仿真（`--interface lo`）、ScaleBFM 自动 HIL（`--profile scalebfm --hil auto`）、有线 Offboard（`--interface NIC`）或机载 SSH（`--host USER@ROBOT`）；支持 `--power-limit <W\|off>` |
 | `./xrobot3 check` | 校验 Python 环境、ROS 2 消息、力矩限幅器及 29 关节 ONNX / `deploy.json` / URDF 契约 |
 | `./xrobot3 diagnose` | 检查 ROS 2、GPU 功耗温度、DDS 网卡、默认 MuJoCo 与可选 RaiSim 就绪态（`--json`、`--strict-raisim`） |
 | `./xrobot3 interfaces` | 列出本机可用 IPv4 DDS 网卡 |
 | `./xrobot3 sync` | 从 `main` 带进度条拉取最新 SDK（`--reinstall`、`--tarball`、`--dry-run`） |
 | `./xrobot3 deploy` / `upload` | 通过 `rsync` 同步代码到机器人（`deploy` 会同步执行 `install.sh`） |
-| `./xrobot3 body` / `remote` | 远程启停机载 `body_control`（`--stop`）或连接机载交互控制台 |
+| `./xrobot3 body` / `remote` | 远程启停机载 `body_control`（`--stop`）或连接机载交互控制台（`remote` 支持 `--power-limit <W\|off>`） |
 
 ### 交互式状态机终端指令
 
 | 指令 | 说明 |
 | :--- | :--- |
-| `STOP` / `ZERO` / `FIX` | 当前姿态 PD 保持（启动默认 `STOP`）、平滑归零（`ZERO`）、2 秒平滑站立保持（`FIX`） |
-| `SDK-A` / `FILTER` / `REF` | 启动 SDK-A 策略（默认安全 `STAND` `50..240` 切片）；调节 EMA 滤波或参考轨迹切片 |
+| `STOP` / `ZERO` / `FIX` / `PASSIVE` | 当前姿态 PD 保持（启动默认 `STOP`）、余弦平滑归零（`ZERO`）、2 秒平滑站立（`FIX`）、两阶段平滑收臂与阻尼卸载（`PASSIVE`） |
+| `SDK-A` / `FILTER` / `REF` | 启动 SDK-A 策略（默认最静稳 `STAND` 单帧 `184`）；调节 EMA 滤波或参考轨迹切片 |
 | `WALK` / `VEL vx vy [wz]` | 启动 `DEXAMP` 速度行走策略并设置目标线/角速度（`m/s`、`rad/s`） |
 | `SCALEBFM` | 切入并行 ScaleBFM 遥操作状态（需使用 `--profile scalebfm` 启动） |
 | `HANG ON\|OFF\|UP\|DOWN\|STRONGER\|WEAKER` | *（仅仿真）* 控制虚拟弹性躯干吊绳 |
@@ -303,6 +325,7 @@ Xrobot3/
 ./xrobot3 diagnose
 python3 scripts/check_scalebfm_decoupling.py      # 6/6 解耦、并联踝精度、PICO 与 FSM L1/L2/L3 回归
 source env.sh && python3 scripts/check_onboard_terminal.py
+source env.sh && python3 scripts/check_power_limit_cli.py
 .venv-mj4/bin/python scripts/check_sim_suspension.py
 .venv-mj4/bin/python scripts/check_raisim_backend.py
 ./xrobot3 run --interface lo --headless --seconds 5
