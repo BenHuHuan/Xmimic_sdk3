@@ -1,5 +1,6 @@
 """Dex29 MULTIAMP: one YAML selects a compatible ONNX and all state parameters."""
 
+import math
 import time
 from pathlib import Path
 
@@ -93,9 +94,17 @@ class FSMStateMULTIAMP(FSMState):
                 "MULTIAMP requires normalization and action clipping inside ONNX"
             )
         self.dt = float(cfg["dt"])
-        self.decimation = cfg["control"]["decimation"]
-        if not np.isclose(self.dt * self.decimation, 0.02):
+        self.decimation = int(cfg["control"]["decimation"])
+        policy_period = self.dt * self.decimation
+        if not np.isclose(policy_period, 0.02):
             raise ValueError("MULTIAMP requires 50Hz inference")
+        control_dt = getattr(robot_data, "control_dt_", None)
+        if control_dt is not None and math.isfinite(control_dt) and control_dt > 0:
+            ratio = policy_period / float(control_dt)
+            eff_decimation = int(round(ratio))
+            if eff_decimation >= 1 and math.isclose(eff_decimation * float(control_dt), policy_period, rel_tol=1e-6, abs_tol=1e-9):
+                self.dt = float(control_dt)
+                self.decimation = eff_decimation
         self.clock = TickDecimator(self.decimation, self.dt, robot_data.control_dt_)
         self.torque_limit_enabled = cfg["control"]["torque_limit_enabled"]
         if not isinstance(self.torque_limit_enabled, bool):
@@ -104,18 +113,40 @@ class FSMStateMULTIAMP(FSMState):
             np.any(self.kp <= 0) or np.any(self.torque_limits <= 0)
         ):
             raise ValueError("MULTIAMP torque limiting requires positive kp and torque_limits")
-        # Hold the unbounded, warm-started target between policy ticks.
+        # Hold the unbounded, warm-started target and gains between policy ticks.
         self._position_target = np.zeros(self.motor_num, dtype=np.float64)
-        self.warm_start_time = float(cfg["control"]["warm_start_time"])
-        if not np.isfinite(self.warm_start_time) or self.warm_start_time < 0:
+        self._active_kp = self.kp.astype(np.float64).copy()
+        self._active_kd = self.kd.astype(np.float64).copy()
+        cfg_path = getattr(robot_data, "config_file_", "") or ""
+        app_cfg = yaml.safe_load(Path(cfg_path).read_text()) if (cfg_path and Path(cfg_path).is_file()) else {}
+        self._sdk_a_only = bool(app_cfg.get("sdk_a_only", False))
+        ma_override = dict(app_cfg.get("multi_amp") or {})
+        default_warm = 0.30 if self._sdk_a_only else float(cfg["control"]["warm_start_time"])
+        default_upper_warm = 0.80 if self._sdk_a_only else default_warm
+        self.warm_start_time = float(ma_override.get("warm_start_time", default_warm))
+        self.upper_warm_start_time = float(ma_override.get("upper_warm_start_time", max(self.warm_start_time, default_upper_warm)))
+        if (
+            not np.isfinite(self.warm_start_time) or self.warm_start_time < 0
+            or not np.isfinite(self.upper_warm_start_time) or self.upper_warm_start_time < 0
+        ):
             raise ValueError("MULTIAMP warm_start_time must be finite and nonnegative")
         # Match WALKDEPTH: ramp on policy inference ticks, not main-loop ticks.
+        period_s = self.dt * self.decimation
         self._warm_start_steps = (
-            max(1, int(self.warm_start_time / (self.dt * self.decimation)))
+            max(1, int(round(self.warm_start_time / period_s)))
             if self.warm_start_time > 0 else 0
         )
+        self._upper_warm_start_steps = (
+            max(1, int(round(self.upper_warm_start_time / period_s)))
+            if self.upper_warm_start_time > 0 else 0
+        )
+        self._max_warm_start_steps = max(self._warm_start_steps, self._upper_warm_start_steps)
+        # Motor indices 0..11 are legs (need fast balance handoff); 12..28 are waist + arms (slow cosine stow).
+        self._is_leg_mask = self.policy_to_motor < 12
         self._warmup_inference_counter = 0
-        self._warm_start_pose = np.zeros(self.motor_num, dtype=np.float32)
+        self._warm_start_pose = np.zeros(self.motor_num, dtype=np.float64)
+        self._warm_start_kp = self.kp.astype(np.float64).copy()
+        self._warm_start_kd = self.kd.astype(np.float64).copy()
         self.mode_codes = cfg["mode"]["codes"]
         if self.mode_codes != {"walk": [0, 1], "prone": [1, 0]}:
             raise ValueError("Invalid MULTIAMP mode codes")
@@ -158,11 +189,22 @@ class FSMStateMULTIAMP(FSMState):
     def on_enter(self):
         self.clock.reset()
         self._warmup_inference_counter = 0
-        if self._warm_start_steps:
-            # Snapshot serial feedback in policy order; never use ZERO or the crawl offset.
-            self._warm_start_pose[:] = self._vector(
-                self.robot_data_.get_joint_pos()
-            )[self.policy_to_motor]
+        if self._max_warm_start_steps:
+            # Snapshot serial feedback in policy order; fallback to q_d when q_a is all-zero.
+            qa = np.asarray(self.robot_data_.get_joint_pos(), dtype=np.float64)
+            qd = np.asarray(self.robot_data_.get_serial_joint_pos_desired(), dtype=np.float64)
+            self._warm_start_pose[:] = (qa if np.any(qa) else qd)[self.policy_to_motor]
+            prev_kp = np.asarray(self.robot_data_.joint_kp_s_[: self.motor_num], dtype=np.float64)[self.policy_to_motor]
+            prev_kd = np.asarray(self.robot_data_.joint_kd_s_[: self.motor_num], dtype=np.float64)[self.policy_to_motor]
+            target_kp = self.kp.astype(np.float64)
+            target_kd = self.kd.astype(np.float64)
+            self._warm_start_kp[:] = np.where(np.isfinite(prev_kp) & (prev_kp > 0.0), prev_kp, target_kp)
+            self._warm_start_kd[:] = np.where(np.isfinite(prev_kd) & (prev_kd > 0.0), prev_kd, target_kd)
+            self._active_kp[:] = self._warm_start_kp
+            self._active_kd[:] = self._warm_start_kd
+        else:
+            self._active_kp[:] = self.kp
+            self._active_kd[:] = self.kd
         self.history.fill(0)
         self.previous_action.fill(0)
         self.action.fill(0)
@@ -173,9 +215,16 @@ class FSMStateMULTIAMP(FSMState):
         # Entry also starts the window, so a double-click cannot enter then
         # immediately switch mode. Rejected requests never extend this window.
         self._last_mode_change_ns = time.monotonic_ns()
-        print(f"[MULTIAMP] enter: {self.mode}")
+        print(
+            f"[MULTIAMP] enter: {self.mode} "
+            f"(cosine warm-start: legs={self.warm_start_time:.2f}s/{self._warm_start_steps}t, "
+            f"upper={self.upper_warm_start_time:.2f}s/{self._upper_warm_start_steps}t)"
+        )
 
     def on_reselect(self, flag):
+        if self._sdk_a_only:
+            # In sdk_a_only mode, re-issuing WALK must keep standing/walking instead of toggling prone crawl.
+            return False
         now = time.monotonic_ns()
         if now - self._last_mode_change_ns < self.mode_switch_cooldown_ns:
             return False  # Drop the event; never defer it until the window ends.
@@ -216,9 +265,9 @@ class FSMStateMULTIAMP(FSMState):
         dq = np.asarray(rd.get_joint_vel(), dtype=np.float64)[self.policy_to_motor]
         if not np.isfinite(q).all() or not np.isfinite(dq).all():
             raise FloatingPointError("Invalid MULTIAMP torque-limit feedback")
-        damping = self.kd.astype(np.float64) * dq
-        lower = q + (damping - self.torque_limits) / self.kp
-        upper = q + (damping + self.torque_limits) / self.kp
+        damping = self._active_kd * dq
+        lower = q + (damping - self.torque_limits) / self._active_kp
+        upper = q + (damping + self.torque_limits) / self._active_kp
         return np.clip(q_target, lower, upper)
 
     def run(self, flag):
@@ -240,11 +289,20 @@ class FSMStateMULTIAMP(FSMState):
             self.action[:] = result[
                 0
             ]  # Graph includes normalization and clip exactly once.
-            q_target = self.offset + self.scale * self.action
-            if self._warmup_inference_counter < self._warm_start_steps:
+            q_target = (self.offset + self.scale * self.action).astype(np.float64)
+            if self._warmup_inference_counter < self._max_warm_start_steps:
                 self._warmup_inference_counter += 1
-                blend = self._warmup_inference_counter / float(self._warm_start_steps)
+                u_leg = min(1.0, self._warmup_inference_counter / float(self._warm_start_steps)) if self._warm_start_steps > 0 else 1.0
+                u_up = min(1.0, self._warmup_inference_counter / float(self._upper_warm_start_steps)) if self._upper_warm_start_steps > 0 else 1.0
+                b_leg = 0.5 * (1.0 - math.cos(math.pi * u_leg))
+                b_up = 0.5 * (1.0 - math.cos(math.pi * u_up))
+                blend = np.where(self._is_leg_mask, b_leg, b_up)
                 q_target = (1.0 - blend) * self._warm_start_pose + blend * q_target
+                self._active_kp[:] = (1.0 - blend) * self._warm_start_kp + blend * self.kp
+                self._active_kd[:] = (1.0 - blend) * self._warm_start_kd + blend * self.kd
+            else:
+                self._active_kp[:] = self.kp
+                self._active_kd[:] = self.kd
             self._position_target[:] = q_target
             # Preserve the trained previous-action observation (network output).
             self.previous_action[:] = self.action
@@ -260,8 +318,8 @@ class FSMStateMULTIAMP(FSMState):
         rd.q_d_s_[base + self.policy_to_motor] = q_target
         rd.q_dot_d_s_[base:] = 0
         rd.tau_d_s_[base:] = 0
-        rd.joint_kp_s_[self.policy_to_motor] = self.kp
-        rd.joint_kd_s_[self.policy_to_motor] = self.kd
+        rd.joint_kp_s_[self.policy_to_motor] = self._active_kp
+        rd.joint_kd_s_[self.policy_to_motor] = self._active_kd
 
     def on_exit(self):
         print("[MULTIAMP] exit")
@@ -272,6 +330,10 @@ class FSMStateMULTIAMP(FSMState):
             'gotoDEXDELTA': FSMStateName.DEXDELTA,
             "gotoSTOP": FSMStateName.STOP,
             "gotoZERO": FSMStateName.ZERO,
+            "gotoFIX": FSMStateName.FIX,
+            "gotoPASSIVE": FSMStateName.PASSIVE,
+            "gotoSDK_A": FSMStateName.SDK_A,
+            "gotoSCALEBFM": FSMStateName.SCALEBFM,
             # 'gotoDEXBLINDAMP': FSMStateName.DEXBLINDAMP,
             'gotoDEXAMP': FSMStateName.DEXAMP,
             "gotoWALKAMP": FSMStateName.WALKAMP,

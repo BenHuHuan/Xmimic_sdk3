@@ -185,6 +185,7 @@ class FSMStatePassive(FSMState):
             "gotoZERO": FSMStateName.ZERO,
             "gotoFIX": FSMStateName.FIX,
             "gotoSDK_A": FSMStateName.SDK_A,
+            "gotoMULTIAMP": FSMStateName.MULTIAMP,
             "gotoDEXAMP": FSMStateName.DEXAMP,
             "gotoPASSIVE": FSMStateName.PASSIVE,
         }.get(flag.fsm_state_command)

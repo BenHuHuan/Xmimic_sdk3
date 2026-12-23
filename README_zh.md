@@ -38,7 +38,7 @@
 
 | 模块 | 核心特性 | 主要代码入口 |
 | :--- | :--- | :--- |
-| **统一五态安全 FSM** | `STOP / ZERO / FIX / SDK-A / WALK (DEXAMP)`，`50 Hz` 策略 + `1 kHz` 底层 PD，集成力矩限幅器与 `JitterMonitor v3` 伤机级抖动监测 | `sdk/FSM/`、`sdk/common/torque_limiter.py` |
+| **统一六态安全 FSM** | `STOP / ZERO / PASSIVE`（两段式余弦慢收臂 + 卸刚度）/ `FIX`（`2.5 s` 余弦自然垂臂站立）/ `SDK-A`（`v3 54k` `7,074` 帧）/ `WALK`（`MULTIAMP v17_40700`，分体 `0.30 s / 0.80 s` 余弦平滑交接），`50 Hz` 策略 + `1 kHz` 底层 PD，支持 `--torque-limit-scale` 与标定 `--power-limit` | `sdk/FSM/`、`sdk/common/torque_limiter.py` |
 | **原生并联踝解算器** | 跨架构 C++17 闭链并联踝正逆解（Jetson AGX Thor `aarch64` 实测 **`5.30 µs`**，较 NumPy 快 `29.6×`），含 `±50 Nm` 电机对限幅与自动 NumPy 兜底 | `sdk/common/parallel_ankle.py`、`sdk/common/sptlib_cpp/` |
 | **数据优先科研遥测** | 每次任务**默认自动落盘** 50 Hz 单调时钟同步的 `.npz + .csv + meta.json`，内置零依赖二次加工库（`load_telemetry_run`）及解耦 Web / 终端前端 | `sdk/common/telemetry_recorder.py`、`telemetry_dataset.py` |
 | **并行 ScaleBFM 与自动 HIL** | 零侵入并行配置（`--profile scalebfm`），PICO + 双脚环遥操作，L1/L2/L3 安全降级，Thor TensorRT FP16（`1.003 ms / 941 Hz`），有线/Wi-Fi 只读自动 HIL | `sdk/policy/scalebfm/`、`scripts/scalebfm_hil_sim.py` |
@@ -82,12 +82,15 @@ bash scripts/setup_mujoco4_dev.sh    # 可选：构建默认 MuJoCo 4.0 (.venv-m
 ./xrobot3 diagnose                   # 全面检查 ROS 2、GPU 功耗、DDS 网卡、MuJoCo 与 RaiSim
 ```
 
-### 2. 启动本地仿真
+### 2. 启动本地 / 真机回传仿真（`--interface lo`）
+
+`./xrobot3 run --interface lo` **默认强制校验真机 `body_control` 实时回传**（`:8766` 的 `/leg/status` 与 `/imu/status` 必须 `health=ok` 且 `< 2 s`），直接用真机当前姿态初始化 MuJoCo 4.0，并**全程运行真机同款 `FuncSPTrans` 并联踝解算器**（`ROS_LOCALHOST_ONLY=1`，不向真机发任何电机指令）：
 
 ```bash
-./xrobot3 run --interface lo                                 # 默认交互式 3D MuJoCo 4.0 仿真
-./xrobot3 run --interface lo --headless --seconds 5          # 5 秒无头冒烟测试
-./xrobot3 run --interface lo --mujoco-version 3.3.7          # 无 .venv-mj4 时切回 3.3.7
+./xrobot3 run --interface lo --power-limit 3000 --torque-limit-scale 0.95  # 真机 body_control 回传 + 真机并联踝 MuJoCo 4.0（默认）
+./xrobot3 run --interface lo --hil off                                     # 纯离线 MuJoCo 4.0 仿真（不连真机时显式指定）
+./xrobot3 run --interface lo --hil off --headless --seconds 5              # 5 秒纯离线无头冒烟测试
+./xrobot3 run --interface lo --mujoco-version 3.3.7                        # 无 .venv-mj4 时切回 3.3.7
 ```
 
 ### 3. 真机部署与控制
@@ -98,8 +101,7 @@ bash scripts/setup_mujoco4_dev.sh    # 可选：构建默认 MuJoCo 4.0 (.venv-m
 
 ./xrobot3 deploy --host USER@ROBOT           # 方式 B：rsync 同步代码并在机载端执行 install.sh
 ./xrobot3 body --host USER@ROBOT             # 启动机载 body_control（1 kHz 底层驱动）
-./xrobot3 run --host USER@ROBOT              # 通过 SSH 启动机载 SDK 交互控制
-./xrobot3 run --host USER@ROBOT --power-limit 3000   # 可选：启动时覆盖为校准 3000 W 整机功率限幅
+./xrobot3 remote --host USER@ROBOT --power-limit 3000 --torque-limit-scale 0.95  # 机载 SDK（3 kW 功率上限 + 0.95 倍力矩）
 ./xrobot3 body --host USER@ROBOT --stop      # 任务结束后安全停止 body_control
 ```
 
@@ -202,7 +204,7 @@ python3 scripts/build_scalebfm_engine.py --onnx sdk/policy/scalebfm/policy.onnx 
 
 Xmimic SDK3 内置**可选（opt-in）方向保持型整机功率限幅器**（`sdk/common/torque_limiter.py`、`sdk/common/robot_interface.py`），已完成天工 3 真机实测标定，可在高动态起身阶段防止电池 BMS 过流保护断电；YAML 默认严格保持 `power_limit.enabled: false` 与 `torque_limit_scale: 1.0`，且策略观测使用的 `ct_scale` 零改动。
 
-- **CLI 启动级覆盖**：在 `./xrobot3 run` 或 `./xrobot3 remote` 传入 `--power-limit <瓦数|off>`，自动通过 SSH 透传并设置 `XMIGCS_POWER_LIMIT`，无需改写配置文件。
+- **CLI 启动级覆盖**：在 `./xrobot3 run` 或 `./xrobot3 remote` 传入 `--power-limit <瓦数|off>` 与 `--torque-limit-scale <0..1.0>`（`--torque-scale`），自动通过 SSH 透传并设置 `XMIGCS_POWER_LIMIT` 与 `XMIGCS_TORQUE_LIMIT_SCALE`，无需改写配置文件。
 - **解耦标定 `power_ct_scale`**：可选 29 关节 `power_limit.power_ct_scale`（配 `R = 0.12 Ω`、`idle = 168 W`、`eff = 0.85`）**仅用于铜损功率估算**，绝不污染策略观测 `ct_scale`。
 - **防断电 58 列黑匣子（`0.2 s` 刷盘）**：`synced_summary.csv` 新增 `battery_a`、6 路电源板支路电流、每帧电流 Top-2 电机 ID/电流/转速及 `pl_*` 功率限幅状态，刷盘周期由 `2.0 s` 缩短至 `0.2 s`。
 
@@ -214,6 +216,7 @@ Xmimic SDK3 内置**可选（opt-in）方向保持型整机功率限幅器**（`
 | **Run 2** | 未标定（`R=0.04` + YAML `ct_scale`） | `1,500 W` | **`2,106.9 W`**（`-41.63 A @ 50.61 V`） | `1.405×` | `20.10 A` | 未断电；力矩被砍过深未站起 |
 | **Run 3** | **标定模型**（`R=0.12` + `power_ct_scale`） | `2,700 W` | **`2,344.1 W`**（`-47.25 A @ 49.61 V`） | `0.868×` | `30.15 A` | 未断电；保守余量 `-356 W`，停在倾角 `17.1°` |
 | **Run 4** | **标定模型**（`R=0.12` + `power_ct_scale`） | **`3,000 W`** | **`2,583.8 W`**（`-52.86 A @ 48.88 V`） | **`0.861×`** | `42.70 A` | **完整起身（`3.17 s`）+ 稳态连续站立 `203.5 s`（倾角 `2.72°`、均功 `218 W`、`0` 限幅）✅** |
+| **Run 5 (`v3 54k`)** | **硬件对齐新模型** + **标定模型**（`0.95× τ`） | **`3,000 W`** | **`P_est = 2,545 W`**（折算母线 ~`2,200 W`；BMS `1,020 W`） | **`0.848×`（`0` 截断）** | `12.2 A` | **完整起身 + 稳态连续站立 `92.0 s`（BMS `238 W` / 估算 `206.6 W`、倾角抖动 `0.04°`、`0/6,470` 限幅）✅** |
 
 完整 29 关节 `power_ct_scale` 参数、公式与 58 列黑匣子字段说明见 [docs/POWER_LIMIT_HARDWARE_VALIDATION.md](docs/POWER_LIMIT_HARDWARE_VALIDATION.md)。
 
@@ -237,9 +240,10 @@ Xmimic SDK3 内置**可选（opt-in）方向保持型整机功率限幅器**（`
 
 | 指令 | 说明 |
 | :--- | :--- |
-| `STOP` / `ZERO` / `FIX` / `PASSIVE` | 当前姿态 PD 保持（启动默认 `STOP`）、余弦平滑归零（`ZERO`）、2 秒平滑站立（`FIX`）、两阶段平滑收臂与阻尼卸载（`PASSIVE`） |
-| `SDK-A` / `FILTER` / `REF` | 启动 SDK-A 策略（默认最静稳 `STAND` 单帧 `184`）；调节 EMA 滤波或参考轨迹切片 |
-| `WALK` / `VEL vx vy [wz]` | 启动 `DEXAMP` 速度行走策略并设置目标线/角速度（`m/s`、`rad/s`） |
+| `STOP` / `ZERO` / `PASSIVE` | 当前姿态 PD 保持（启动默认 `STOP`）、余弦平滑归零（`ZERO`）、两段式余弦缓放（`PASSIVE`：`2.5 s` 自然收拢 + `1.2 s` 卸刚度） |
+| `FIX`（`STAND`） | `2.5 s` 余弦位置 + `kp/kd` 同步插帧到对称自然垂臂站姿（`±17.2°`，与 `PASSIVE` 收拢目标一致） |
+| `SDK-A` / `FILTER` / `REF` | 启动纯 `SDK-A` 策略（`v3 54k`，`7,074` 帧；默认 `STAND 184`，`DANCE 750..930`，`FULL 0..7073`）；调节 EMA 滤波或参考切片 |
+| `WALK` / `VEL vx vy [wz]` | 启动 `MULTIAMP`（`composed_mlp_v17_hh_40700.onnx`，`50 Hz`）速度行走策略，含分体余弦交接（腿 `0.30 s` / 腰臂 `0.80 s`）与防误切匍匐保护 |
 | `SCALEBFM` | 切入并行 ScaleBFM 遥操作状态（需使用 `--profile scalebfm` 启动） |
 | `HANG ON\|OFF\|UP\|DOWN\|STRONGER\|WEAKER` | *（仅仿真）* 控制虚拟弹性躯干吊绳 |
 
@@ -305,9 +309,10 @@ Xrobot3/
 │   ├── teleop/                              # XRoboToolkit PICO + 双脚环 + Direct-SE3 / Mink-IK
 │   └── policy/
 │       ├── scalebfm/                        # ScaleBFM 并行状态机、TRT/ORT 后端、HIL 与示例轨迹
-│       ├── sdk_a_to/                        # SDK-A 策略、deploy.json、JitterMonitor 与 RaiSim 桥
-│       ├── dex_amp/                         # DEXAMP 速度行走策略
-│       └── fix/                             # 站立姿态 PD 目标
+│       ├── sdk_a_to/                        # SDK-A v3 54k 策略（7,074 帧）、deploy.json、JitterMonitor 与 RaiSim 桥
+│       ├── multi_amp/                       # MULTIAMP（v17_40700）默认 WALK 行走策略（分体余弦预热）
+│       ├── passive/                         # 两段式余弦慢收臂 + 卸刚度 PASSIVE 状态
+│       └── fix/                             # 对称自然垂臂站立 PD 目标（2.5 s 余弦插帧）
 ├── xmujoco/ & assets/                       # 天工 3 MuJoCo 渲染视图、DDS 桥与 MJCF/STL 模型
 └── docs/assets/                             # README 实拍示例图
 ```

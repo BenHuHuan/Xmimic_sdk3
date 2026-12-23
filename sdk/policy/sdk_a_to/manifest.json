@@ -1,19 +1,21 @@
 {
-  "checkpoint": "/media/huan/本地磁盘/stable_mimic/artifacts/tiangong3_sdk_A_TO17_xmimic_reg_29618_20261112/model_29618.pt",
-  "checkpoint_sha256": "fc6b2dbe99c14ce3799281f72b12fda75b2a9e8442914781392f96f0fc3be9b1",
+  "checkpoint": "/data/HUAN/to17_hw2700w_standprefix_20261222/runs/to17_50k_hw2700w_v3_delay10_standprefix_qs_2gpu/model_53999.pt",
+  "checkpoint_sha256": "1bc3b39f46ba4d56da4dbf74e2e0570dae1721474b419bb423dfaa1511d3ad29",
   "scene": "assets/model29/sdk_a_scene.xml",
   "scene_sha256": "6ac7be01a4d01350d21fadedf30cbd75c7e6e8f448d0e0a9472e83fba00e9249",
-  "contract": "deploy.json",
-  "contract_sha256": "2c815375238d285e4c6297e3d3ef2bb0e9c64b78b9b69d133544325dad07a902",
-  "reference": "reference.npz",
-  "reference_sha256": "37cc55b6d7f9c55d93203421bff8f596cfda4a05600312dc3275e9ffa2b6544f",
-  "onnx_sha256": "96acfc178f0918b243fc6a13017aeb42875dfbc7fa6d311f7a1fb8bdc8819906",
+  "contract": "/data/HUAN/to17_hw2700w_standprefix_20261222/export_54k_v3_xrobot3/deploy.json",
+  "contract_sha256": "916e5c436ff3514d6fc3977a16fab854b656fd1b49716f3ed62ee56fac892944",
+  "reference": "/data/HUAN/to17_hw2700w_standprefix_20261222/export_54k_v3_xrobot3/reference.npz",
+  "reference_sha256": "7aeabaeea5d7f80defe73e7af295f789f7b41a19a7e4100607d7885e37ee3f7a",
+  "onnx_sha256": "d1f96d53a0e0191df51dc4ffc76c1a24d495808368fbf27163cb04446a169cb9",
   "model": {
     "robot": "tiangong3_v2_29_head_fixed",
-    "iteration": 29618,
+    "iteration": 53999,
     "structure": {
       "version": 1,
       "routing": "output_blend",
+      "entropy_reduction": "sum",
+      "entropy_coef": 0.005,
       "controller_state": [],
       "history": "actual_executed_action",
       "policy_dt": 0.02,
@@ -22,7 +24,7 @@
     "training": {
       "variant": "A",
       "scene": "6ac7be01a4d01350d21fadedf30cbd75c7e6e8f448d0e0a9472e83fba00e9249",
-      "contract": "2c815375238d285e4c6297e3d3ef2bb0e9c64b78b9b69d133544325dad07a902",
+      "contract": "916e5c436ff3514d6fc3977a16fab854b656fd1b49716f3ed62ee56fac892944",
       "training_compute": {
         "timestep": 0.002,
         "integrator": "implicitfast",
@@ -39,10 +41,10 @@
       "bank": null
     }
   },
-  "onnx_parity_max_abs_error": 2.384185791015625e-06,
-  "independent_fk_max_abs_error": 6.499109803659309e-07,
+  "onnx_parity_max_abs_error": 2.1457672119140625e-06,
+  "independent_fk_max_abs_error": 5.272147790558179e-07,
   "policy_dt": 0.02,
-  "history": "4x221; oldest first; reset backfill; executed_action feedback",
+  "history": "4x221; oldest first; reset backfill; raw_action feedback",
   "imu_mount_quat": [
     -2.5990304871330907e-06,
     -0.7075651326180634,
@@ -50,7 +52,176 @@
     2.595660486501456e-06
   ],
   "input": "pelvis quaternion wxyz, pelvis-local gyro, joint q/dq; no contact/root-height/velocity truth",
-  "hardware_safety": null,
+  "hardware_safety": {
+    "version": "tiangong3_hardware_safety_v1",
+    "settings_sha256": "a9040e219e595ba424e8b80356cc9dd1c0d64f534989a1ba9357f96bb17e5acf",
+    "source_contract_sha256": "b65b2791625cc98f68c5ce6aac8f45b8c2249a8aae955993560f95390b900757",
+    "actuator_torque_ratio": 0.9,
+    "hard_torque_ratio": 0.9,
+    "envelope_enabled": false,
+    "effective_actuator_effort_nm": [
+      211.5,
+      211.5,
+      135.0,
+      360.0,
+      49.5,
+      49.5,
+      211.5,
+      211.5,
+      135.0,
+      360.0,
+      49.5,
+      49.5,
+      81.9,
+      81.9,
+      81.9,
+      81.0,
+      81.0,
+      45.0,
+      45.0,
+      36.0,
+      36.0,
+      36.0,
+      81.0,
+      81.0,
+      45.0,
+      45.0,
+      36.0,
+      36.0,
+      36.0
+    ],
+    "effective_hard_envelope_nm": [
+      211.5,
+      211.5,
+      135.0,
+      360.0,
+      49.5,
+      49.5,
+      211.5,
+      211.5,
+      135.0,
+      360.0,
+      49.5,
+      49.5,
+      81.9,
+      81.9,
+      81.9,
+      81.0,
+      81.0,
+      45.0,
+      45.0,
+      36.0,
+      36.0,
+      36.0,
+      81.0,
+      81.0,
+      45.0,
+      45.0,
+      36.0,
+      36.0,
+      36.0
+    ],
+    "power_limit": {
+      "enabled": true,
+      "mode": "fixed",
+      "peak_power_w": 2700.0,
+      "idle_power_w": 168.0,
+      "efficiency": 0.85,
+      "ct_scale": [
+        2.1,
+        2.1,
+        2.2,
+        3.5,
+        2.6,
+        2.6,
+        2.1,
+        2.1,
+        2.2,
+        3.5,
+        2.6,
+        2.6,
+        3.207,
+        2.38,
+        2.38,
+        3.207,
+        2.28,
+        2.4,
+        2.4,
+        3.35,
+        2.3,
+        2.3,
+        3.207,
+        2.28,
+        2.4,
+        2.4,
+        3.35,
+        2.3,
+        2.3
+      ],
+      "winding_resistance_ohm": 0.1,
+      "winding_resistance_min_ohm": 0.085,
+      "winding_resistance_max_ohm": 0.115,
+      "safety_margin": "1e-06",
+      "pre_clamp_torque": true,
+      "apply_hard_envelope": true,
+      "export_in_onnx": false,
+      "barrier_mode": "two_stage",
+      "ref_span": 0.1,
+      "over_limit_slope": 6.0,
+      "tail_slope": 6.0,
+      "tail_knee_u": 4.0,
+      "max_cost": 80.0,
+      "warmup_iters": 0,
+      "warmup_start_scale": 1.0,
+      "recovery_allowance": {
+        "enabled": true,
+        "command_name": "motion",
+        "pre_soft_ratio": 1.15,
+        "pre_span": 0.25,
+        "pre_over_limit_slope": 2.0,
+        "p50ms_soft_ratio": 0.96,
+        "p50ms_span": 0.1,
+        "p50ms_over_limit_slope": 3.0
+      },
+      "alarm": {
+        "warn_w": 2430.0,
+        "alarm_w": 2700.0,
+        "critical_w": 3000.0,
+        "sustained_ms": 100.0
+      }
+    },
+    "rewards": {
+      "pd_torque_limit_margin": {
+        "soft_ratio": 0.8,
+        "weight": -0.5
+      },
+      "pd_torque_l2_normalized": {
+        "weight": 0.0
+      },
+      "target_workspace_limits": {
+        "weight": 0.0
+      },
+      "joint_vel_limit_margin": {
+        "soft_ratio": 0.9,
+        "weight": 0.0
+      },
+      "total_power_limit_margin": {
+        "soft_ratio": 0.9,
+        "ref_span": 0.1,
+        "weight": -4.0
+      },
+      "total_power_50ms_margin": {
+        "soft_ratio": 0.9,
+        "ref_span": 0.1,
+        "weight": -4.0
+      },
+      "total_power_copper_l2": {
+        "weight": -0.3
+      }
+    },
+    "kp_kd_unchanged": true
+  },
   "hardware_safety_onnx_verification": null,
-  "hardware_validated": false
+  "hardware_validated": false,
+  "num_ref_frames": 7074
 }

@@ -30,10 +30,11 @@ class _DummySDKA(FSMStateSDKA):
 
 
 def main() -> None:
-    # 1. Detect reference length on existing 6574-frame ONNX
+    # 1. Detect reference length on bundled ONNX (matches manifest num_ref_frames)
     onnx_path = ROOT / "sdk/policy/sdk_a_to/policy.onnx"
     meta = json.loads((ROOT / "sdk/policy/sdk_a_to/manifest.json").read_text())
-    assert detect_onnx_num_ref_frames(onnx_path, meta) == 6574
+    expected_frames = int(meta.get("num_ref_frames", 6574))
+    assert detect_onnx_num_ref_frames(onnx_path, meta) == expected_frames
 
     # 2. Detect reference length on a 7074-frame stand_prefix ONNX
     with tempfile.TemporaryDirectory() as td:
@@ -77,7 +78,8 @@ def main() -> None:
     assert np.isclose(q[0], q[6]) and np.isclose(q[3], q[9]) and np.isclose(q[4], q[10])
     assert np.isclose(q[1], -q[7]) and np.isclose(q[2], -q[8]) and np.isclose(q[5], -q[11])
     assert np.isclose(q[15], q[22]) and np.isclose(q[16], -q[23]) and np.isclose(q[17], -q[24]) and np.isclose(q[18], q[25])
-    assert np.isclose(abs(q[16]), np.deg2rad(85.0), atol=1e-4)
+    # Natural arms-down standing pose (aligned with deploy.json offset / PASSIVE stow)
+    assert np.isclose(abs(q[16]), 0.3, atol=1e-4) and np.isclose(q[18], -0.3, atol=1e-4)
 
     hw_cfg = yaml.safe_load((ROOT / "sdk/config/sdk_a_hardware.yaml").read_text())
     limits = hw_cfg["robot_interface"]["joint_limits"]

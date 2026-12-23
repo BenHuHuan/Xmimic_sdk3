@@ -65,19 +65,19 @@ class RobotFSMImpl(RobotFSM):
         self.state_objects[self.current_state].on_enter()
 
     def ensure_walk(self):
-        if FSMStateName.DEXAMP in self.state_objects: return True
+        if FSMStateName.MULTIAMP in self.state_objects: return True
         from pathlib import Path
         import yaml
-        folder=Path(__file__).resolve().parents[1]/'policy/dex_amp'
-        cfg=yaml.safe_load((folder/'config/dex_amp.yaml').read_text())
+        folder=Path(__file__).resolve().parents[1]/'policy/multi_amp'
+        cfg=yaml.safe_load((folder/'config/multi_amp.yaml').read_text())
         weight=folder/'model'/cfg['model_path']
         if not weight.is_file():
-            print(f'WALK 未启用：缺少权重 {weight}；保持当前状态。',flush=True)
+            print(f'WALK (MULTIAMP) 未启用：缺少权重 {weight}；保持当前状态。',flush=True)
             return False
         try:
-            self.state_objects[FSMStateName.DEXAMP]=FSMStateDEXAMP(self.robot_data_)
+            self.state_objects[FSMStateName.MULTIAMP]=FSMStateMULTIAMP(self.robot_data_)
         except Exception as exc:
-            print(f'WALK 加载失败：{exc}；保持当前状态。',flush=True);return False
+            print(f'WALK (MULTIAMP) 加载失败：{exc}；保持当前状态。',flush=True);return False
         return True
 
     def _init_states(self):
@@ -85,10 +85,10 @@ class RobotFSMImpl(RobotFSM):
         self.state_objects[FSMStateName.STOP] = FSMStateStop(self.robot_data_)
         self.state_objects[FSMStateName.ZERO] = FSMStateZero(self.robot_data_)
         self.state_objects[FSMStateName.FIX] = FSMStateFix(self.robot_data_)
-        self.state_objects[FSMStateName.PASSIVE] = FSMStatePassive(self.robot_data_)
         if self.config.get("enable_scalebfm", False):
             from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
             self.state_objects[FSMStateName.SCALEBFM] = FSMStateScaleBFM(self.robot_data_)
+        self.state_objects[FSMStateName.PASSIVE] = FSMStatePassive(self.robot_data_)
         if self.config.get("sdk_a_only", False):
             self.state_objects[FSMStateName.SDK_A] = FSMStateSDKA(self.robot_data_)
             return
