@@ -69,6 +69,10 @@ class FSMStateSDKA(FSMState):
         self.ref_name=self.settings.get('ref_name','STAND')
         self.torque_limit_enabled=bool(self.settings.get('torque_limit_enabled',True))
         self.torque_limit_scale=float(self.settings.get('torque_limit_scale',1.0))
+        _tl_env=os.environ.get('XMIGCS_TORQUE_LIMIT_SCALE')
+        if _tl_env is not None and _tl_env.strip()!='':
+            self.torque_limit_enabled=True
+            self.torque_limit_scale=float(_tl_env.strip())
         if not np.isfinite(self.torque_limit_scale) or self.torque_limit_scale<=0.0 or (self.hardware and self.torque_limit_scale>1.0):
             raise ValueError(f'Invalid sdk_a.torque_limit_scale={self.torque_limit_scale}')
         self.torque_limits=self.effort*self.torque_limit_scale

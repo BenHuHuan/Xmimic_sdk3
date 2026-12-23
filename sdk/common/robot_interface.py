@@ -266,6 +266,22 @@ class RobotInterfaceImpl(RobotInterface):
         self.torque_limit_scale = float(
             interface_config.get('torque_limit_scale', 1.0)
         )
+        tl_env = os.environ.get('XMIGCS_TORQUE_LIMIT_SCALE')
+        if tl_env is not None and tl_env.strip() != '':
+            tl_env_val = float(tl_env.strip())
+            if not math.isfinite(tl_env_val) or tl_env_val <= 0.0:
+                raise ValueError(
+                    f"XMIGCS_TORQUE_LIMIT_SCALE must be finite > 0, got {tl_env!r}"
+                )
+            self.torque_limit_enabled = True
+            self.torque_limit_scale = tl_env_val
+            tl_source = 'cli'
+        else:
+            tl_source = 'yaml'
+        if not math.isfinite(self.torque_limit_scale) or self.torque_limit_scale <= 0.0:
+            raise ValueError(
+                f"torque_limit_scale must be finite > 0, got {self.torque_limit_scale}"
+            )
         if (not self.sim) and self.torque_limit_scale > 1.0:
             raise ValueError(
                 f"Hardware torque_limit_scale must be <= 1.0, got {self.torque_limit_scale}"
@@ -287,6 +303,11 @@ class RobotInterfaceImpl(RobotInterface):
             )
         else:
             self.effective_effort_limits = None
+        print(
+            f"[torque_limit] {'ON' if self.torque_limit_enabled else 'OFF'} "
+            f"(scale={self.torque_limit_scale:.4g}, source={tl_source})",
+            flush=True,
+        )
 
         # Opt-in whole-body electrical power limit (always False unless explicitly enabled in YAML).
         pl_cfg = interface_config.get('power_limit') or {}

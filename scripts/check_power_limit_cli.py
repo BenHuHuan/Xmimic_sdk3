@@ -19,10 +19,15 @@ sys.path.insert(0, str(ROOT / "sdk"))
 
 
 def check_yaml_defaults() -> None:
-    for rel in ("sdk/config/sdk_a_hardware.yaml", "sdk/config/sdk_a_sim.yaml"):
+    expected_scales = {
+        "sdk/config/sdk_a_hardware.yaml": 0.95,
+        "sdk/config/sdk_a_sim.yaml": 1.0,
+    }
+    for rel, exp_scale in expected_scales.items():
         cfg = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
         ri = cfg["robot_interface"]
-        assert ri["torque_limit_scale"] == 1.0, f"{rel}: torque_limit_scale must remain 1.0"
+        assert float(ri["torque_limit_scale"]) == exp_scale, f"{rel}: expected robot_interface.torque_limit_scale == {exp_scale}"
+        assert float(cfg["sdk_a"]["torque_limit_scale"]) == exp_scale, f"{rel}: expected sdk_a.torque_limit_scale == {exp_scale}"
         pl = ri["power_limit"]
         assert pl["enabled"] is False, f"{rel}: power_limit.enabled must remain False by default"
         assert float(pl["peak_power_w"]) == 3000.0, f"{rel}: expected calibrated preset 3000.0 W"
@@ -34,7 +39,7 @@ def check_yaml_defaults() -> None:
         obs_ct = np.asarray(ri["ct_scale"], dtype=np.float64)
         assert obs_ct.shape == (29,)
         assert not np.allclose(obs_ct, pct), f"{rel}: power_ct_scale should remain distinct from observation ct_scale"
-    print("PASS: YAML opt-in defaults and 29-DoF power_ct_scale calibration intact")
+    print("PASS: YAML opt-in defaults (hw torque_limit_scale=0.95, sim=1.0) and 29-DoF power_ct_scale calibration intact")
 
 
 def check_cli_power_limit() -> None:
@@ -78,7 +83,45 @@ def check_cli_power_limit() -> None:
             text=True,
         )
         assert res.returncode != 0, f"Expected rejection for --power-limit {bad!r}"
-    print("PASS: cli.py --power-limit parsing, banner & SSH forwarding verified")
+
+    # 5) --torque-limit-scale / --torque-scale SSH forwarding, banner & rejection
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "cli.py"), "run", "--host", "ubuntu@192.168.41.1", "--power-limit", "3000", "--torque-limit-scale", "0.95", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--torque-limit-scale 0.95" in res.stdout and "--power-limit 3000" in res.stdout, res.stdout
+
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "cli.py"), "remote", "--host", "ubuntu@192.168.41.1", "--torque-scale", "0.90", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--torque-limit-scale 0.9" in res.stdout, res.stdout
+
+    for extra, expect in (
+        (["--torque-limit-scale", "0.95"], "torque_scale: 0.95x (cli)"),
+        (["--torque-scale", "0.90"], "torque_scale: 0.9x (cli)"),
+        ([], "torque_scale: YAML"),
+    ):
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "cli.py"), "run", "--interface", "lo", "--mujoco-version", "3.3.7", "--headless", "--dry-run", *extra],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert expect in res.stdout, f"Expected {expect!r} in:\n{res.stdout}"
+
+    for bad in ("0", "-0.5", "1.05", "95", "nan", "inf", "abc"):
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "cli.py"), "remote", "--host", "ubuntu@192.168.41.1", "--torque-limit-scale", bad, "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0, f"Expected rejection for --torque-limit-scale {bad!r}"
+    print("PASS: cli.py --power-limit & --torque-limit-scale parsing, banner & SSH forwarding verified")
 
 
 def check_power_math_with_calibrated_ct() -> None:
@@ -131,20 +174,35 @@ def check_robot_interface_env_and_validation() -> None:
 
     cfg_path = str(ROOT / "sdk/config/sdk_a_hardware.yaml")
     orig_env = os.environ.get("XMIGCS_POWER_LIMIT")
+    orig_tl_env = os.environ.get("XMIGCS_TORQUE_LIMIT_SCALE")
     try:
         os.environ.pop("XMIGCS_POWER_LIMIT", None)
+        os.environ.pop("XMIGCS_TORQUE_LIMIT_SCALE", None)
         ri_yaml = RobotInterfaceImpl(RobotData(29, 35), cfg_path)
         ri_yaml.node = _DummyNode()
         ri_yaml.load_config()
         assert ri_yaml.power_limit_enabled is False
+        assert ri_yaml.torque_limit_enabled is True and abs(ri_yaml.torque_limit_scale - 0.95) < 1e-12
         assert ri_yaml.power_limit_ct_scale is not None and ri_yaml.power_limit_ct_scale.shape == (29,)
         assert not np.allclose(ri_yaml.ct_scale, ri_yaml.power_limit_ct_scale)
 
         os.environ["XMIGCS_POWER_LIMIT"] = "3000"
+        os.environ["XMIGCS_TORQUE_LIMIT_SCALE"] = "0.90"
         ri_on = RobotInterfaceImpl(RobotData(29, 35), cfg_path)
         ri_on.node = _DummyNode()
         ri_on.load_config()
         assert ri_on.power_limit_enabled is True and ri_on.power_limit_peak_w == 3000.0
+        assert ri_on.torque_limit_enabled is True and abs(ri_on.torque_limit_scale - 0.90) < 1e-12
+
+        os.environ["XMIGCS_TORQUE_LIMIT_SCALE"] = "1.05"
+        ri_bad_tl = RobotInterfaceImpl(RobotData(29, 35), cfg_path)
+        ri_bad_tl.node = _DummyNode()
+        try:
+            ri_bad_tl.load_config()
+            raise AssertionError("Expected ValueError for XMIGCS_TORQUE_LIMIT_SCALE=1.05 on hardware")
+        except ValueError:
+            pass
+        os.environ.pop("XMIGCS_TORQUE_LIMIT_SCALE", None)
 
         os.environ["XMIGCS_POWER_LIMIT"] = "off"
         ri_off = RobotInterfaceImpl(RobotData(29, 35), cfg_path)
@@ -174,7 +232,57 @@ def check_robot_interface_env_and_validation() -> None:
             os.environ.pop("XMIGCS_POWER_LIMIT", None)
         else:
             os.environ["XMIGCS_POWER_LIMIT"] = orig_env
-    print("PASS: RobotInterfaceImpl XMIGCS_POWER_LIMIT override & power_ct_scale validation verified")
+        if orig_tl_env is None:
+            os.environ.pop("XMIGCS_TORQUE_LIMIT_SCALE", None)
+        else:
+            os.environ["XMIGCS_TORQUE_LIMIT_SCALE"] = orig_tl_env
+    print("PASS: RobotInterfaceImpl XMIGCS_POWER_LIMIT & XMIGCS_TORQUE_LIMIT_SCALE overrides verified")
+
+
+def check_fsm_sdk_a_torque_scale_override() -> None:
+    try:
+        sys.path.insert(0, str(ROOT / "sdk/policy/sdk_a_to"))
+        from fsm_sdk_a import FSMStateSDKA
+    except ImportError as exc:
+        print(f"SKIP: FSMStateSDKA torque scale override check skipped ({exc})")
+        return
+
+    class _DummyRobotData:
+        def __init__(self) -> None:
+            self.config_file_ = str(ROOT / "sdk/config/sdk_a_hardware.yaml")
+            self.control_dt_ = 0.01
+            self.q_a_s_ = np.zeros(35, dtype=np.float64)
+            self.q_dot_a_s_ = np.zeros(35, dtype=np.float64)
+            self.q_d_s_ = np.zeros(35, dtype=np.float64)
+            self.q_dot_d_s_ = np.zeros(35, dtype=np.float64)
+            self.tau_d_s_ = np.zeros(35, dtype=np.float64)
+            self.joint_kp_s_ = np.zeros(29, dtype=np.float64)
+            self.joint_kd_s_ = np.zeros(29, dtype=np.float64)
+
+    orig_tl_env = os.environ.get("XMIGCS_TORQUE_LIMIT_SCALE")
+    try:
+        os.environ.pop("XMIGCS_TORQUE_LIMIT_SCALE", None)
+        fsm_def = FSMStateSDKA(_DummyRobotData())
+        assert abs(fsm_def.torque_limit_scale - 0.95) < 1e-12
+        assert np.allclose(fsm_def.torque_limits, fsm_def.effort * 0.95)
+
+        os.environ["XMIGCS_TORQUE_LIMIT_SCALE"] = "0.90"
+        fsm_90 = FSMStateSDKA(_DummyRobotData())
+        assert abs(fsm_90.torque_limit_scale - 0.90) < 1e-12
+        assert np.allclose(fsm_90.torque_limits, fsm_90.effort * 0.90)
+
+        os.environ["XMIGCS_TORQUE_LIMIT_SCALE"] = "1.05"
+        try:
+            FSMStateSDKA(_DummyRobotData())
+            raise AssertionError("Expected ValueError for XMIGCS_TORQUE_LIMIT_SCALE=1.05 on hardware")
+        except ValueError:
+            pass
+    finally:
+        if orig_tl_env is None:
+            os.environ.pop("XMIGCS_TORQUE_LIMIT_SCALE", None)
+        else:
+            os.environ["XMIGCS_TORQUE_LIMIT_SCALE"] = orig_tl_env
+    print("PASS: FSMStateSDKA YAML default (0.95) & XMIGCS_TORQUE_LIMIT_SCALE override verified")
 
 
 def check_telemetry_58col_csv() -> None:
@@ -263,5 +371,6 @@ if __name__ == "__main__":
     check_cli_power_limit()
     check_power_math_with_calibrated_ct()
     check_robot_interface_env_and_validation()
+    check_fsm_sdk_a_torque_scale_override()
     check_telemetry_58col_csv()
     print("ALL POWER-LIMIT & BLACKBOX TELEMETRY CHECKS PASSED")

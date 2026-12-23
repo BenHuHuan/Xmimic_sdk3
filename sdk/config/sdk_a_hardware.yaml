@@ -49,9 +49,9 @@ websocket:
 robot_interface:
   clip_actions: false
   torque_limit_enabled: true
-  torque_limit_scale: 1.0
+  torque_limit_scale: 0.95
   # Opt-in whole-body peak power limit (disabled by default; override at launch via
-  # `./xrobot3 run --power-limit 3000` or `--power-limit off`).
+  # `./xrobot3 run --power-limit 3000 --torque-limit-scale 0.95` or `--power-limit off`).
   # Calibrated on Tiangong 3 hardware (2026-12-22): with R=0.12 ohm and `power_ct_scale`
   # below (used ONLY for copper-loss power estimation; policy observation `ct_scale` is
   # untouched), 3000 W software cap yields ~2584 W measured 50 ms DC-bus peak.
@@ -321,7 +321,7 @@ sdk_a:
     be applied here.
   imu_input_frame: sdk_body_euler
   torque_limit_enabled: true
-  torque_limit_scale: 1.0
+  torque_limit_scale: 0.95
   action_filter_enabled: false
   action_filter_alpha: 0.35
   ref_name: STAND

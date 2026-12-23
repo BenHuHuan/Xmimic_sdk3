@@ -99,7 +99,7 @@ bash scripts/setup_mujoco4_dev.sh    # Optional: builds default MuJoCo 4.0 (.ven
 ./xrobot3 deploy --host USER@ROBOT           # Option B: rsync + install.sh on robot
 ./xrobot3 body --host USER@ROBOT             # Start onboard body_control (1 kHz PD driver)
 ./xrobot3 run --host USER@ROBOT              # Attach interactive SDK control over SSH
-./xrobot3 run --host USER@ROBOT --power-limit 3000   # Optional: launch with calibrated 3000 W power cap
+./xrobot3 run --host USER@ROBOT --power-limit 3000 --torque-limit-scale 0.95   # Optional: calibrated 3000 W cap & torque scale override
 ./xrobot3 body --host USER@ROBOT --stop      # Stop body_control cleanly when done
 ```
 
@@ -200,9 +200,9 @@ python3 scripts/build_scalebfm_engine.py --onnx sdk/policy/scalebfm/policy.onnx 
 
 ## Whole-Body Power Limiter & Hardware Validation
 
-Xmimic SDK3 provides an **opt-in direction-preserving whole-body electrical power limiter** (`sdk/common/torque_limiter.py`, `sdk/common/robot_interface.py`) calibrated on physical Tiangong 3 hardware to prevent BMS overcurrent trips during high-effort ground recovery while leaving policy observations (`ct_scale`) untouched (`power_limit.enabled: false` and `torque_limit_scale: 1.0` by default in YAML).
+Xmimic SDK3 provides an **opt-in direction-preserving whole-body electrical power limiter** (`sdk/common/torque_limiter.py`, `sdk/common/robot_interface.py`) calibrated on physical Tiangong 3 hardware to prevent BMS overcurrent trips during high-effort ground recovery while leaving policy observations (`ct_scale`) untouched (`power_limit.enabled: false` by default; `torque_limit_scale: 0.95` on hardware / `1.0` in simulation).
 
-- **Launch-Time CLI Override**: Pass `--power-limit <watts|off>` to `./xrobot3 run` or `./xrobot3 remote` (automatically forwarded over SSH via `XMIGCS_POWER_LIMIT`).
+- **Launch-Time CLI Overrides**: Pass `--power-limit <watts|off>` and/or `--torque-limit-scale <scale>` (alias `--torque-scale`, validated in `(0, 1.0]`, e.g. `0.95`) to `./xrobot3 run` or `./xrobot3 remote` (automatically forwarded over SSH via `XMIGCS_POWER_LIMIT` and `XMIGCS_TORQUE_LIMIT_SCALE` across `RobotInterfaceImpl`, `FSMStateSDKA`, and `FSMStateScaleBFM`).
 - **Decoupled `power_ct_scale` Calibration**: Optional 29-joint `power_limit.power_ct_scale` (`R = 0.12 Ω`, `idle = 168 W`, `eff = 0.85`) is used **only** for copper-loss estimation and never alters observation `ct_scale`.
 - **Crash-Resilient 58-Column Blackbox (`0.2 s` Flush)**: `synced_summary.csv` logs `battery_a`, all 6 power-board branch currents, per-tick `top1`/`top2` highest-current motors, and `pl_*` limiter telemetry (`alpha`, `p_before_w`, `p_after_w`, `peak_w`) flushed every `0.2 s`.
 
@@ -225,13 +225,13 @@ See [docs/POWER_LIMIT_HARDWARE_VALIDATION.md](docs/POWER_LIMIT_HARDWARE_VALIDATI
 
 | Command | Purpose |
 | :--- | :--- |
-| `./xrobot3 run` | Launch sim (`--interface lo`), ScaleBFM HIL (`--profile scalebfm --hil auto`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`); supports `--power-limit <W\|off>` |
+| `./xrobot3 run` | Launch sim (`--interface lo`), ScaleBFM HIL (`--profile scalebfm --hil auto`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`); supports `--power-limit <W\|off>` and `--torque-limit-scale <0..1>` (`--torque-scale`) |
 | `./xrobot3 check` | Verify Python env, ROS 2 msgs, torque limiter, and 29-DoF ONNX / `deploy.json` / URDF contracts |
 | `./xrobot3 diagnose` | Inspect ROS 2, GPU power/thermals, DDS NICs, MuJoCo, and optional RaiSim (`--json`, `--strict-raisim`) |
 | `./xrobot3 interfaces` | List local IPv4 interfaces for FastRTPS DDS |
 | `./xrobot3 sync` | Update SDK from `main` with progress bar (`--reinstall`, `--tarball`, `--dry-run`) |
 | `./xrobot3 deploy` / `upload` | Sync workspace to robot via `rsync` (`deploy` also runs `install.sh`) |
-| `./xrobot3 body` / `remote` | Start/stop onboard `body_control` (`--stop`) or attach SSH control session (`remote` supports `--power-limit <W\|off>`) |
+| `./xrobot3 body` / `remote` | Start/stop onboard `body_control` (`--stop`) or attach SSH control session (`remote` supports `--power-limit <W\|off>` and `--torque-limit-scale <0..1>`) |
 
 ### Interactive FSM Terminal Commands
 

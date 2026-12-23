@@ -270,6 +270,7 @@ r.add_argument('--onnx',default=None,help='Optional ScaleBFM ONNX policy path ov
 r.add_argument('--dashboard',action='store_true',help='Launch optional read-only web telemetry dashboard (HTTP + SSE live charts)')
 r.add_argument('--dashboard-port',type=int,default=8766,help='Port for optional web telemetry dashboard (default: 8766)')
 r.add_argument('--power-limit',default=None,help='Override whole-body power limit in watts (e.g. 3000) or off to disable; omit to use YAML config')
+r.add_argument('--torque-limit-scale','--torque-scale',dest='torque_limit_scale',default=None,help='Override per-joint torque limit scale in (0, 1.0] (e.g. 0.95); omit to use YAML config')
 r.add_argument('--mujoco-version',choices=['4.0','3.3.7','dev','stable'],default='4.0',help='MuJoCo version when --physics mujoco: 4.0/dev (.venv-mj4, default) or 3.3.7/stable (.venv)')
 r.add_argument('--raisim-renderer',choices=['rayrai','tcp'],default='rayrai',help='RaiSim visualizer when --physics raisim: rayrai (default) or tcp (RaisimServer)')
 r.add_argument('--host',help='SSH alias or user@robot IP: run the SDK on the onboard computer')
@@ -283,6 +284,7 @@ for name in ['upload','deploy','remote','body']:
   q.add_argument('--stop',action='store_true',help='Stop running body_control process')
  if name=='remote':
   q.add_argument('--power-limit',default=None,help='Override whole-body power limit in watts (e.g. 3000) or off to disable; omit to use YAML config')
+  q.add_argument('--torque-limit-scale','--torque-scale',dest='torque_limit_scale',default=None,help='Override per-joint torque limit scale in (0, 1.0] (e.g. 0.95); omit to use YAML config')
 sub.add_parser('check',help='Verify Python environment, ROS 2 messages, and ONNX/deploy contracts')
 dg=sub.add_parser('diagnose',aliases=['dignose'],help='Inspect environment, GPU, DDS network, MuJoCo, and optional RaiSim readiness')
 dg.add_argument('--json',action='store_true',help='Print diagnostics as JSON')
@@ -305,7 +307,16 @@ def _norm_power_limit(raw):
  if not (watts>0 and watts!=float('inf') and watts==watts):
   p.error(f'Invalid --power-limit {raw!r}: watts must be finite and > 0')
  return str(int(watts)) if watts.is_integer() else str(watts)
+def _norm_torque_limit_scale(raw):
+ if raw is None:return None
+ text=str(raw).strip()
+ try:scale=float(text)
+ except ValueError:p.error(f'Invalid --torque-limit-scale {raw!r}: expected float in (0, 1.0] (e.g. 0.95)')
+ if not (0.0<scale<=1.0 and scale!=float('inf') and scale==scale):
+  p.error(f'Invalid --torque-limit-scale {raw!r}: scale must be finite in (0, 1.0] (e.g. 0.95)')
+ return f'{scale:g}'
 pl_override=_norm_power_limit(getattr(a,'power_limit',None))
+tls_override=_norm_torque_limit_scale(getattr(a,'torque_limit_scale',None))
 if a.cmd=='sync':
  run_sdk_sync(remote=a.remote,branch=a.branch,repo=a.repo,reinstall=a.reinstall,tarball=a.tarball,dry_run=a.dry_run)
  sys.exit()
@@ -378,6 +389,7 @@ if a.cmd in ('upload','deploy','remote','body') or (a.cmd=='run' and a.host):
    if a.profile!='sdk_a':remote_args+=['--profile',a.profile]
    if a.dashboard:remote_args+=['--dashboard','--dashboard-port',str(a.dashboard_port)]
   if pl_override is not None:remote_args+=['--power-limit',pl_override]
+  if tls_override is not None:remote_args+=['--torque-limit-scale',tls_override]
   command='cd '+shlex.quote(a.path)+' && exec '+shlex.join(remote_args)
   ssh_command=['ssh','-t',*ssh_opts,a.host,command]
   if getattr(a,'dry_run',False):print('Command:',shlex.join(ssh_command))
@@ -415,6 +427,8 @@ if getattr(a,'dashboard',False):
  env['XMIGCS_DASHBOARD']='1';env['XMIGCS_DASHBOARD_PORT']=str(a.dashboard_port)
 if pl_override is not None:
  env['XMIGCS_POWER_LIMIT']=pl_override
+if tls_override is not None:
+ env['XMIGCS_TORQUE_LIMIT_SCALE']=tls_override
 if a.target=='sim':
  if a.profile.startswith('scalebfm') and a.hil!='off':
   sys.path.insert(0,str(ROOT/'sdk'))
@@ -494,7 +508,8 @@ if a.interface:
  env['ROS_LOCALHOST_ONLY']='1' if a.target=='sim' and a.interface=='lo' else '0'
 _fsm_banner='STOP / ZERO / FIX / SDK-A / WALK / SCALEBFM' if a.profile.startswith('scalebfm') else 'STOP / ZERO / FIX / SDK-A / WALK'
 _pl_banner=(f'OFF (cli)' if pl_override=='off' else f'ON {pl_override} W (cli)') if pl_override is not None else 'YAML'
-print('Endpoint:',a.target,'interface:',a.interface,'peer:',a.robot_ip,'| power_limit:',_pl_banner,'| FSM:',_fsm_banner,flush=True)
+_tl_banner=(f'{tls_override}x (cli)' if tls_override is not None else 'YAML')
+print('Endpoint:',a.target,'interface:',a.interface,'peer:',a.robot_ip,'| torque_scale:',_tl_banner,'| power_limit:',_pl_banner,'| FSM:',_fsm_banner,flush=True)
 if a.dry_run:
  extra=(f" config: {env['XMIGCS_CONFIG']}" if a.profile!='sdk_a' else '')
  print('Command:',shlex.join(command),'domain:',env['ROS_DOMAIN_ID']+extra,flush=True)
