@@ -294,7 +294,7 @@ class RobotInterfaceImpl(RobotInterface):
             )
         tl_state_names = interface_config.get(
             'torque_limit_states',
-            ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP'],
+            ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP', 'SCALEBFM'],
         )
         state_map = FSMStateName.__members__
         self.torque_limit_states = {
@@ -343,7 +343,7 @@ class RobotInterfaceImpl(RobotInterface):
             self.power_limit_ct_scale = pct_arr
         else:
             self.power_limit_ct_scale = None
-        pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP'])
+        pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP', 'SCALEBFM'])
         self.power_limit_states = {state_map[name] for name in pl_state_names if name in state_map}
         pl_env = os.environ.get('XMIGCS_POWER_LIMIT')
         if pl_env is not None and pl_env.strip() != '':

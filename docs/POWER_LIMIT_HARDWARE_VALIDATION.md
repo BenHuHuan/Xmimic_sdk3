@@ -35,11 +35,14 @@ When $P_{\text{total}}(\tau) > P_{\text{peak}}$, all 29 joint torques are scaled
 | :--- | :---: | :--- |
 | Left Leg (`hip_p, hip_r, hip_y, knee, ankle_p, ankle_r`) | `0..5` | `2.1, 2.1, 2.2, 3.5, 2.6, 2.6` |
 | Right Leg (`hip_p, hip_r, hip_y, knee, ankle_p, ankle_r`) | `6..11` | `2.1, 2.1, 2.2, 3.5, 2.6, 2.6` |
-| Waist (`roll, pitch, yaw`) | `12..14` | `3.207, 2.38, 2.38` |
+| Waist (`yaw, roll, pitch` = CAN `33, 32, 31`) | `12..14` | `3.207, 2.38, 2.38` |
 | Left Arm (`sh_p, sh_r, sh_y, elbow, wr_y, wr_p, wr_r`) | `15..21` | `3.207, 2.28, 2.4, 2.4, 3.35, 2.3, 2.3` |
 | Right Arm (`sh_p, sh_r, sh_y, elbow, wr_y, wr_p, wr_r`) | `22..28` | `3.207, 2.28, 2.4, 2.4, 3.35, 2.3, 2.3` |
 
-Additional calibrated scalar parameters (shared across `sdk_a_hardware.yaml` and `sdk_a_sim.yaml`, with `enabled: false` by default):
+> **Hardware verification (`libdevices_manager.so` `MotorParamLimit::GetMotorCur2TorRatio` on Tiangong 3 EVT2, 2026-12-23):**
+> On the physical robot (`config_tg3.0_evt2_newgateway.yaml`), `CAN 33` (`waist_yaw`, idx `12`) uses motor type `51` (factory `3.20 Nm/A`), whereas `CAN 32` (`waist_roll`, idx `13`) and `CAN 31` (`waist_pitch`, idx `14`) use motor type `34` (factory `2.44 Nm/A`, same actuator family as `hip_yaw`). Thus `[3.207, 2.38, 2.38]` matches the SDK joint index order `(yaw, roll, pitch)` directly (within `0.2%–2.5%` of factory `cur2tor`).
+
+Additional calibrated scalar parameters (shared across `sdk_a_hardware.yaml`, `sdk_a_sim.yaml`, and all four `scalebfm_*.yaml` configs, with `enabled: false` by default and `SCALEBFM` included in default `power_limit.states`):
 - `idle_power_w: 168.0` (measured hardware `STOP` idle: `168.2 W`)
 - `efficiency: 0.85`
 - `winding_resistance_ohm: 0.12`
@@ -71,7 +74,7 @@ All 50 ms peak measurements below are parsed directly from the onboard 20 Hz hig
 
 ### CLI Override (`--power-limit`)
 
-Power limiting stays **`enabled: false`** in committed YAML defaults (`sdk_a_hardware.yaml` and `sdk_a_sim.yaml`) and `torque_limit_scale` stays **`1.0`**. Operators can activate or override the cap per run without editing YAML files:
+Power limiting stays **`enabled: false`** in committed YAML defaults (`sdk_a_hardware.yaml`, `sdk_a_sim.yaml`, and `scalebfm_{thor_onboard,thor_companion,orin,sim}.yaml`) and `torque_limit_scale` stays **`1.0`**. Operators can activate or override the cap per run without editing YAML files:
 
 ```bash
 # Onboard SSH control with calibrated 3000 W cap
@@ -97,3 +100,6 @@ At startup, `RobotInterfaceImpl` prints an unambiguous diagnostic line:
 - **Battery & 6-branch currents (7 cols):** `battery_a`, `branch_leg_a_a`, `branch_leg_b_a`, `branch_arm_a_a`, `branch_arm_b_a`, `branch_waist_a`, `branch_head_a`
 - **Top-2 peak-current motors per tick (6 cols):** `top1_curr_id`, `top1_curr_a`, `top1_curr_rpm`, `top2_curr_id`, `top2_curr_a`, `top2_curr_rpm`
 - **Power-limiter state per tick (6 cols):** `pl_active`, `pl_clipped`, `pl_alpha`, `pl_p_before_w`, `pl_p_after_w`, `pl_peak_w`
+
+> **Sampling-rate note (`synced_summary.csv` vs. 20 Hz `power_board` glog):**
+> On Tiangong 3 (`FW 00.25 / HW 10.00`), the ROS 2 topics `/power/board/status` and `/power/battery/status` publish at **`~1 Hz`** (and `leg_a_volt` / `leg_b_volt` report `NaN`), whereas `/home/ubuntu/logs/glogs/power_board/power_board_*.log` logs event-driven branch currents at **`20 Hz` (`50 ms`)**. Consequently, `synced_summary.csv` is accurate for steady-state power, motor-level currents, and 50 Hz `pl_*` diagnostics, but can alias short `< 0.5 s` transient bus spikes (e.g., `1,449 W` CSV vs. `2,344 W` 20 Hz glog in Run 3). Always use the 20 Hz `power_board` glog as ground truth for peak DC-bus current validation.
