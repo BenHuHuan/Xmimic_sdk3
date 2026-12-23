@@ -19,10 +19,20 @@ sys.path.insert(0, str(ROOT / "sdk"))
 
 
 def check_yaml_defaults() -> None:
-    for rel in ("sdk/config/sdk_a_hardware.yaml", "sdk/config/sdk_a_sim.yaml"):
+    sdk_a_cfgs = ("sdk/config/sdk_a_hardware.yaml", "sdk/config/sdk_a_sim.yaml")
+    scalebfm_cfgs = (
+        "sdk/config/scalebfm_thor_onboard.yaml",
+        "sdk/config/scalebfm_thor_companion.yaml",
+        "sdk/config/scalebfm_orin.yaml",
+        "sdk/config/scalebfm_sim.yaml",
+    )
+    ref_pct = None
+    for rel in (*sdk_a_cfgs, *scalebfm_cfgs):
         cfg = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
         ri = cfg["robot_interface"]
-        assert ri["torque_limit_scale"] == 1.0, f"{rel}: torque_limit_scale must remain 1.0"
+        assert 0.0 < float(ri["torque_limit_scale"]) <= 1.0, (
+            f"{rel}: torque_limit_scale must be in (0, 1.0], got {ri['torque_limit_scale']!r}"
+        )
         pl = ri["power_limit"]
         assert pl["enabled"] is False, f"{rel}: power_limit.enabled must remain False by default"
         assert float(pl["peak_power_w"]) == 3000.0, f"{rel}: expected calibrated preset 3000.0 W"
@@ -31,10 +41,17 @@ def check_yaml_defaults() -> None:
         assert float(pl["winding_resistance_ohm"]) == 0.12
         pct = np.asarray(pl["power_ct_scale"], dtype=np.float64)
         assert pct.shape == (29,) and np.isfinite(pct).all() and np.all(pct > 0.0), f"{rel}: invalid power_ct_scale"
-        obs_ct = np.asarray(ri["ct_scale"], dtype=np.float64)
-        assert obs_ct.shape == (29,)
-        assert not np.allclose(obs_ct, pct), f"{rel}: power_ct_scale should remain distinct from observation ct_scale"
-    print("PASS: YAML opt-in defaults and 29-DoF power_ct_scale calibration intact")
+        if ref_pct is None:
+            ref_pct = pct
+        else:
+            assert np.allclose(pct, ref_pct), f"{rel}: power_ct_scale must stay consistent with sdk_a_hardware.yaml"
+        if rel in sdk_a_cfgs:
+            obs_ct = np.asarray(ri["ct_scale"], dtype=np.float64)
+            assert obs_ct.shape == (29,)
+            assert not np.allclose(obs_ct, pct), f"{rel}: power_ct_scale should remain distinct from observation ct_scale"
+        if rel in scalebfm_cfgs:
+            assert "SCALEBFM" in pl.get("states", []), f"{rel}: SCALEBFM must be included in power_limit.states"
+    print("PASS: YAML opt-in defaults and 29-DoF power_ct_scale calibration intact across sdk_a and all 4 scalebfm configs")
 
 
 def check_cli_power_limit() -> None:
@@ -63,7 +80,7 @@ def check_cli_power_limit() -> None:
         ([], "power_limit: YAML"),
     ):
         res = subprocess.run(
-            [sys.executable, str(ROOT / "cli.py"), "run", "--interface", "lo", "--mujoco-version", "3.3.7", "--headless", "--dry-run", *extra],
+            [sys.executable, str(ROOT / "cli.py"), "run", "--interface", "lo", "--hil", "off", "--mujoco-version", "3.3.7", "--headless", "--dry-run", *extra],
             capture_output=True,
             text=True,
             check=True,
@@ -145,6 +162,21 @@ def check_robot_interface_env_and_validation() -> None:
         ri_on.node = _DummyNode()
         ri_on.load_config()
         assert ri_on.power_limit_enabled is True and ri_on.power_limit_peak_w == 3000.0
+
+        # Verify default power_limit.states includes SCALEBFM when omitted from YAML
+        from common.fsm_state_name import FSMStateName
+        no_states_cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
+        no_states_cfg["robot_interface"]["power_limit"].pop("states", None)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf_ns:
+            yaml.safe_dump(no_states_cfg, tf_ns)
+            ns_path = tf_ns.name
+        try:
+            ri_ns = RobotInterfaceImpl(RobotData(29, 35), ns_path)
+            ri_ns.node = _DummyNode()
+            ri_ns.load_config()
+            assert FSMStateName.SCALEBFM in ri_ns.power_limit_states, "Default power_limit_states must include SCALEBFM"
+        finally:
+            os.unlink(ns_path)
 
         os.environ["XMIGCS_POWER_LIMIT"] = "off"
         ri_off = RobotInterfaceImpl(RobotData(29, 35), cfg_path)

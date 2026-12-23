@@ -15,6 +15,52 @@ robot_interface:
   clip_actions: false
   torque_limit_enabled: true
   torque_limit_scale: 1.0
+  # Opt-in whole-body peak power limit (disabled by default; matches hardware calibration).
+  # Override at launch via `./xrobot3 run --profile scalebfm --interface lo --power-limit 3000`.
+  power_limit:
+    enabled: false
+    peak_power_w: 3000.0
+    idle_power_w: 168.0
+    efficiency: 0.85
+    winding_resistance_ohm: 0.12
+    power_ct_scale:
+    - 2.1
+    - 2.1
+    - 2.2
+    - 3.5
+    - 2.6
+    - 2.6
+    - 2.1
+    - 2.1
+    - 2.2
+    - 3.5
+    - 2.6
+    - 2.6
+    - 3.207
+    - 2.38
+    - 2.38
+    - 3.207
+    - 2.28
+    - 2.4
+    - 2.4
+    - 3.35
+    - 2.3
+    - 2.3
+    - 3.207
+    - 2.28
+    - 2.4
+    - 2.4
+    - 3.35
+    - 2.3
+    - 2.3
+    states:
+    - SCALEBFM
+    - SDK_A
+    - FIX
+    - ZERO
+    - WALKAMP
+    - MULTIAMP
+    - DEXAMP
   torque_limit_states:
     - SCALEBFM
     - SDK_A
