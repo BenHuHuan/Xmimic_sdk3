@@ -38,7 +38,7 @@
 
 | Subsystem | Highlights | Key Entry / Module |
 | :--- | :--- | :--- |
-| **Unified 5-State Control FSM** | `STOP` / `ZERO` / `FIX` / `SDK-A` (tracking/recovery) / `WALK` (`DEXAMP`) at `50 Hz` policy + `1 kHz` PD, with simulation-aligned PD torque limiter & `JitterMonitor v3` | `sdk/FSM/`, `sdk/common/torque_limiter.py` |
+| **Unified 6-State Control FSM** | `STOP` / `ZERO` / `PASSIVE` (2-stage cosine stow+fade) / `FIX` (`2.5 s` cosine neutral stand) / `SDK-A` (`v3 54k`, `7,074` frames) / `WALK` (`MULTIAMP` `v17_40700`, split `0.30 s / 0.80 s` cosine handoff) at `50 Hz` policy + `1 kHz` PD, with `--torque-limit-scale` & calibrated `--power-limit` | `sdk/FSM/`, `sdk/common/torque_limiter.py` |
 | **Native Parallel Ankle Solver** | Cross-arch C++17 closed-loop parallel ankle FK/IK (`5.30 µs` on Jetson AGX Thor `aarch64`, `29.6×` faster than NumPy) with `±50 Nm` pair clamp & automatic NumPy fallback | `sdk/common/parallel_ankle.py`, `sdk/common/sptlib_cpp/` |
 | **Data-First Research Telemetry** | Every run auto-records 50 Hz monotonic-clock-synced `.npz` + `.csv` + `meta.json` by default; zero-dep Python loader (`load_telemetry_run`) + decoupled Web & Terminal viewers | `sdk/common/telemetry_recorder.py`, `telemetry_dataset.py` |
 | **Parallel ScaleBFM & Auto-HIL** | Zero-impact parallel module (`--profile scalebfm`), XRoboToolkit PICO + dual-ankle teleop, L1/L2/L3 safety, TensorRT FP16 (`1.003 ms` / `941 Hz` on Thor), wired/Wi-Fi read-only HIL | `sdk/policy/scalebfm/`, `scripts/scalebfm_hil_sim.py` |
@@ -82,12 +82,15 @@ bash scripts/setup_mujoco4_dev.sh    # Optional: builds default MuJoCo 4.0 (.ven
 ./xrobot3 diagnose                   # Inspect ROS 2, GPU power, DDS NICs, MuJoCo & optional RaiSim
 ```
 
-### 2. Launch Local Simulation
+### 2. Launch Local / Real-Telemetry HIL Simulation (`--interface lo`)
+
+By default, `./xrobot3 run --interface lo` verifies live read-only `body_control` telemetry (`:8766`, `/leg/status` & `/imu/status` fresh `< 2 s`), seeds MuJoCo 4.0 directly from the real robot's pose, and runs the **real `FuncSPTrans` parallel-ankle solver** end-to-end on localhost DDS (`ROS_LOCALHOST_ONLY=1`, zero commands sent to hardware):
 
 ```bash
-./xrobot3 run --interface lo                                 # Interactive 3D MuJoCo 4.0 (default)
-./xrobot3 run --interface lo --headless --seconds 5          # Fast 5s headless smoke test
-./xrobot3 run --interface lo --mujoco-version 3.3.7          # Fallback without .venv-mj4
+./xrobot3 run --interface lo --power-limit 3000 --torque-limit-scale 0.95  # Live body_control seed + real parallel-ankle MuJoCo 4.0 (default)
+./xrobot3 run --interface lo --hil off                                     # Pure offline MuJoCo 4.0 simulation (no robot connected)
+./xrobot3 run --interface lo --hil off --headless --seconds 5              # Fast 5s offline headless smoke test
+./xrobot3 run --interface lo --mujoco-version 3.3.7                        # Fallback without .venv-mj4
 ```
 
 ### 3. Real Robot Deployment & Control
@@ -98,8 +101,7 @@ bash scripts/setup_mujoco4_dev.sh    # Optional: builds default MuJoCo 4.0 (.ven
 
 ./xrobot3 deploy --host USER@ROBOT           # Option B: rsync + install.sh on robot
 ./xrobot3 body --host USER@ROBOT             # Start onboard body_control (1 kHz PD driver)
-./xrobot3 run --host USER@ROBOT              # Attach interactive SDK control over SSH
-./xrobot3 run --host USER@ROBOT --power-limit 3000   # Optional: launch with calibrated 3000 W power cap
+./xrobot3 remote --host USER@ROBOT --power-limit 3000 --torque-limit-scale 0.95  # Onboard SDK with 3 kW cap & 0.95x torque
 ./xrobot3 body --host USER@ROBOT --stop      # Stop body_control cleanly when done
 ```
 
@@ -202,7 +204,7 @@ python3 scripts/build_scalebfm_engine.py --onnx sdk/policy/scalebfm/policy.onnx 
 
 Xmimic SDK3 provides an **opt-in direction-preserving whole-body electrical power limiter** (`sdk/common/torque_limiter.py`, `sdk/common/robot_interface.py`) calibrated on physical Tiangong 3 hardware to prevent BMS overcurrent trips during high-effort ground recovery while leaving policy observations (`ct_scale`) untouched (`power_limit.enabled: false` and `torque_limit_scale: 1.0` by default in YAML).
 
-- **Launch-Time CLI Override**: Pass `--power-limit <watts|off>` to `./xrobot3 run` or `./xrobot3 remote` (automatically forwarded over SSH via `XMIGCS_POWER_LIMIT`).
+- **Launch-Time CLI Override**: Pass `--power-limit <watts|off>` and `--torque-limit-scale <0..1.0>` (`--torque-scale`) to `./xrobot3 run` or `./xrobot3 remote` (automatically forwarded over SSH via `XMIGCS_POWER_LIMIT` and `XMIGCS_TORQUE_LIMIT_SCALE`).
 - **Decoupled `power_ct_scale` Calibration**: Optional 29-joint `power_limit.power_ct_scale` (`R = 0.12 Ω`, `idle = 168 W`, `eff = 0.85`) is used **only** for copper-loss estimation and never alters observation `ct_scale`.
 - **Crash-Resilient 58-Column Blackbox (`0.2 s` Flush)**: `synced_summary.csv` logs `battery_a`, all 6 power-board branch currents, per-tick `top1`/`top2` highest-current motors, and `pl_*` limiter telemetry (`alpha`, `p_before_w`, `p_after_w`, `peak_w`) flushed every `0.2 s`.
 
@@ -214,6 +216,7 @@ Xmimic SDK3 provides an **opt-in direction-preserving whole-body electrical powe
 | **2** | Uncalibrated (`R=0.04`, YAML `ct_scale`) | `1,500 W` | **`2,106.9 W`** (`-41.63 A @ 50.61 V`) | `1.405×` | `20.10 A` | No trip; insufficient torque to stand up |
 | **3** | **Calibrated** (`R=0.12`, `power_ct_scale`) | `2,700 W` | **`2,344.1 W`** (`-47.25 A @ 49.61 V`) | `0.868×` | `30.15 A` | No trip; conservative (`-356 W`), stopped at `17.1°` tilt |
 | **4** | **Calibrated** (`R=0.12`, `power_ct_scale`) | **`3,000 W`** | **`2,583.8 W`** (`-52.86 A @ 48.88 V`) | **`0.861×`** | `42.70 A` | **Full stand-up (`3.17 s`) + `203.5 s` steady standing (`2.72°` tilt, `218 W` mean, `0` clips) ✅** |
+| **5 (`v3 54k`)** | **Hardware-Aligned Policy** + **Calibrated** (`0.95× τ`) | **`3,000 W`** | **`P_est = 2,545 W`** (~`2,200 W` bus; BMS `1,020 W`) | **`0.848×` (`0` clips)** | `12.2 A` | **Full stand-up + `92.0 s` steady standing (`238 W` BMS / `206.6 W` est, `0.04°` tilt std, `0/6,470` clips) ✅** |
 
 See [docs/POWER_LIMIT_HARDWARE_VALIDATION.md](docs/POWER_LIMIT_HARDWARE_VALIDATION.md) for the full 29-joint `power_ct_scale` table, power estimator math, and black-box CSV schema.
 
@@ -237,9 +240,10 @@ See [docs/POWER_LIMIT_HARDWARE_VALIDATION.md](docs/POWER_LIMIT_HARDWARE_VALIDATI
 
 | Command | Action |
 | :--- | :--- |
-| `STOP` / `ZERO` / `FIX` / `PASSIVE` | Hold current posture (`STOP`, startup default), cosine ramp to zero (`ZERO`), 2 s smooth standing (`FIX`), or two-stage smooth stow + damping fade (`PASSIVE`) |
-| `SDK-A` / `FILTER` / `REF` | Run SDK-A policy (starts on quiet static `STAND` frame `184`); configure EMA smoothing or reference slice |
-| `WALK` / `VEL vx vy [wz]` | Run `DEXAMP` velocity locomotion policy and set target velocity (`m/s`, `rad/s`) |
+| `STOP` / `ZERO` / `PASSIVE` | Hold current posture (`STOP`, startup default), smooth cosine `ZERO`, or 2-stage raised-cosine `PASSIVE` (`2.5 s` neutral stow + `1.2 s` gain fade) |
+| `FIX` (`STAND`) | `2.5 s` raised-cosine pose + `kp/kd` ramp to symmetric natural arms-down standing (`±17.2°`, aligned with `PASSIVE` stow) |
+| `SDK-A` / `FILTER` / `REF` | Run pure `SDK-A` (`v3 54k`, `7,074` frames; default `STAND` frame `184`, `DANCE` `750..930`, `FULL` `0..7073`); configure EMA smoothing or reference slice |
+| `WALK` / `VEL vx vy [wz]` | Run `MULTIAMP` (`composed_mlp_v17_hh_40700.onnx`, `50 Hz`) with split raised-cosine handoff (`0.30 s` legs / `0.80 s` waist & arms) and `sdk_a_only` prone-toggle lock |
 | `SCALEBFM` | Enter parallel ScaleBFM teleop state (when launched with `--profile scalebfm`) |
 | `HANG ON\|OFF\|UP\|DOWN\|STRONGER\|WEAKER` | *(Sim only)* Virtual elastic torso suspension |
 
@@ -305,9 +309,10 @@ Xrobot3/
 │   ├── teleop/                              # XRoboToolkit PICO + dual-ankle + Direct-SE3 / Mink-IK
 │   └── policy/
 │       ├── scalebfm/                        # Parallel ScaleBFM FSM, TRT/ORT backend, HIL sim & demo npz
-│       ├── sdk_a_to/                        # SDK-A ONNX, deploy.json, JitterMonitor & RaiSim bridge
-│       ├── dex_amp/                         # DEXAMP velocity locomotion policy
-│       └── fix/                             # Standing posture PD targets
+│       ├── sdk_a_to/                        # SDK-A v3 54k ONNX (7,074 frames), deploy.json, JitterMonitor & RaiSim bridge
+│       ├── multi_amp/                       # MULTIAMP (v17_40700) default WALK policy with split cosine warm-start
+│       ├── passive/                         # 2-stage raised-cosine stow + gain-fade PASSIVE state
+│       └── fix/                             # Symmetric neutral arms-down standing PD targets (2.5 s cosine ramp)
 ├── xmujoco/ & assets/                       # Tiangong 3 MuJoCo viewer, DDS bridge & MJCF/STL assets
 └── docs/assets/                             # README visual showcase screenshots
 ```

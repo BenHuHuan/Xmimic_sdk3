@@ -69,6 +69,10 @@ class FSMStateSDKA(FSMState):
         self.ref_name=self.settings.get('ref_name','STAND')
         self.torque_limit_enabled=bool(self.settings.get('torque_limit_enabled',True))
         self.torque_limit_scale=float(self.settings.get('torque_limit_scale',1.0))
+        _tl_env=os.environ.get('XMIGCS_TORQUE_LIMIT_SCALE')
+        if _tl_env is not None and _tl_env.strip()!='':
+            self.torque_limit_enabled=True
+            self.torque_limit_scale=float(_tl_env.strip())
         if not np.isfinite(self.torque_limit_scale) or self.torque_limit_scale<=0.0 or (self.hardware and self.torque_limit_scale>1.0):
             raise ValueError(f'Invalid sdk_a.torque_limit_scale={self.torque_limit_scale}')
         self.torque_limits=self.effort*self.torque_limit_scale
@@ -105,13 +109,60 @@ class FSMStateSDKA(FSMState):
         self.num_ref_frames=detect_onnx_num_ref_frames(self.onnx_path,self.meta)
         self._default_ref_stand=min(int(self.settings.get('ref_start',184)),self.num_ref_frames-1)
         self.session=ort.InferenceSession(str(self.onnx_path),opt,providers=['CPUExecutionProvider'])
-        bplus_dir=self.settings.get('bplus_bundle') or os.environ.get('XROBOT_BPLUS_BUNDLE')
-        bridge_dir=self.settings.get('ground_bridge_bundle') or os.environ.get('XROBOT_GROUND_BRIDGE_BUNDLE')
+        def _resolve_bundle(path_val):
+            if not path_val:
+                return None
+            p=Path(path_val)
+            if p.is_absolute() or p.exists():
+                return str(p)
+            for base in (root,root.parents[1],root.parents[2],root.parents[3]):
+                cand=base/p
+                if cand.exists():
+                    return str(cand)
+            return str(p)
+        bplus_dir=_resolve_bundle(self.settings.get('bplus_bundle') or os.environ.get('XROBOT_BPLUS_BUNDLE'))
+        bridge_dir=_resolve_bundle(self.settings.get('ground_bridge_bundle') or os.environ.get('XROBOT_GROUND_BRIDGE_BUNDLE'))
+        safefall_v2_dir=_resolve_bundle(self.settings.get('safefall_v2_bundle') or os.environ.get('XROBOT_SAFEFALL_V2_BUNDLE'))
+        safefall_dir=_resolve_bundle(self.settings.get('safefall_bundle') or os.environ.get('XROBOT_SAFEFALL_BUNDLE'))
+        if safefall_dir and (bplus_dir or bridge_dir or safefall_v2_dir):
+            raise ValueError('Choose standalone SafeFall or the B_PLUS/GroundBridge stack')
         if bridge_dir and not bplus_dir:
             raise ValueError('GroundBridge requires B_PLUS protection bundle')
+        if safefall_v2_dir and not bplus_dir:
+            raise ValueError('safefall_v2_bundle requires B_PLUS protection bundle')
         self.protection=None
         self.protection_telemetry=None
-        if bplus_dir:
+        self.standalone_safefall=bool(safefall_dir)
+        self.is_v2_protection=False
+        self.active_kp=self.kp.copy()
+        self.active_kd=self.kd.copy()
+        if safefall_dir:
+            if not cfg.get('sim',False):
+                raise ValueError('Standalone SafeFall currently requires the Xrobot3 simulation configuration')
+            manifest = json.loads((Path(safefall_dir) / 'manifest.json').read_text())
+            if 'protection_schedule' in manifest:
+                from safefall_scheduled_runtime import SafeFallRuntime
+            else:
+                from safefall_runtime import SafeFallRuntime
+            self.protection=SafeFallRuntime(safefall_dir,self.contract,self.meta['checkpoint_sha256'],
+                allow_diagnostic=bool(self.settings.get('safefall_allow_diagnostic',False)))
+        elif bplus_dir and safefall_v2_dir:
+            from protection_runtime_v2 import ProtectionStackV2Runtime
+            clamp_ankles=bool(self.settings.get('clamp_parallel_ankles',self.hardware))
+            ramp_steps=int(self.settings.get('handoff_ramp_steps',os.environ.get('XROBOT_HANDOFF_RAMP_STEPS',6)))
+            self.protection=ProtectionStackV2Runtime(
+                bplus_bundle=bplus_dir,
+                safefall_v2_bundle=safefall_v2_dir,
+                sdk_contract=self.contract,
+                ground_bridge_bundle=bridge_dir,
+                handoff_ramp_steps=ramp_steps,
+                clamp_parallel_ankles=clamp_ankles,
+            )
+            self.is_v2_protection=True
+            br_desc=(f"{Path(bridge_dir).name} (dec={self.protection.bridge.clock.decision}, trans={self.protection.bridge.clock.transition})"
+                     if self.protection.bridge is not None else "disabled")
+            print(f"[SDK-A] 4-component V2.2 Soft-PD protection stack ready: B_PLUS={Path(bplus_dir).name} | SafeFallV2={Path(safefall_v2_dir).name} (ramp={ramp_steps}) | GroundBridge={br_desc}",flush=True)
+        elif bplus_dir:
             from protection_runtime import ProtectionStackRuntime
             clamp_ankles=bool(self.settings.get('clamp_parallel_ankles',self.hardware))
             self.protection=ProtectionStackRuntime(
@@ -120,6 +171,9 @@ class FSMStateSDKA(FSMState):
                 ground_bridge_bundle=bridge_dir,
                 clamp_parallel_ankles=clamp_ankles,
             )
+            br_desc=(f"{Path(bridge_dir).name} (dec={self.protection.bridge.clock.decision}, trans={self.protection.bridge.clock.transition})"
+                     if self.protection.bridge is not None else "disabled")
+            print(f"[SDK-A] 4-component protection stack ready: B_PLUS={Path(bplus_dir).name} | GroundBridge={br_desc}",flush=True)
         self.on_enter()
     def set_action_filter(self,enabled=None,alpha=None):
         if alpha is not None:
@@ -178,21 +232,26 @@ class FSMStateSDKA(FSMState):
     def on_enter(self):
         self._inference_clock.reset()
         self.history=np.zeros((1,884),np.float32);self.raw=np.zeros((1,29),np.float32);self.reset=True
-        self.counter=0;self.phase=0;self.running=self.hardware;self.heading=np.array([[1,0,0,0]],np.float32);self.weights=np.array([1.,0.])
+        self.counter=0;self.phase=int(self.settings.get('reference_phase_offset',0));self.running=self.hardware;self.heading=np.array([[1,0,0,0]],np.float32);self.weights=np.array([1.,0.])
         ref_start=int(self.settings.get('ref_start',184))
         ref_end=int(self.settings.get('ref_end',184))
         if ref_start<0 or ref_end<ref_start or ref_end>=self.num_ref_frames:
             raise ValueError(f'Configured reference window {ref_start}..{ref_end} exceeds loaded policy length {self.num_ref_frames}')
+        span=ref_end-ref_start+1
+        if not 0<=self.phase<span:raise ValueError('reference_phase_offset outside selected reference window')
+        self.last_reference_index=-1
         qa=self.robot_data_.q_a_s_[6:]
         init_pose=np.asarray(qa if np.any(qa) else self.contract['offset'],dtype=np.float64).copy()
         self.unclamped_target=np.asarray(self.contract['offset'],dtype=np.float64).copy()
         self._filtered_target=init_pose
         self.output_raw=np.zeros(29,dtype=np.float32)
         self.target=init_pose.astype(np.float32)
-        self.robot_data_.joint_kp_s_[:]=self.kp;self.robot_data_.joint_kd_s_[:]=self.kd
+        self.active_kp=self.kp.copy();self.active_kd=self.kd.copy()
+        self.robot_data_.joint_kp_s_[:]=self.active_kp;self.robot_data_.joint_kd_s_[:]=self.active_kd
         self.torque_limit_telemetry=None
         if self.protection is not None:
-            self.protection.reset()
+            if self.standalone_safefall:self.protection.reset(previous_request=init_pose)
+            else:self.protection.reset()
             self.protection_telemetry=dict(self.protection.last_telemetry)
     def run(self,flag):
         d=self.robot_data_
@@ -220,6 +279,7 @@ class FSMStateSDKA(FSMState):
             ref_end=int(self.settings.get('ref_end',184))
             ref_span=max(1,ref_end-ref_start+1)
             ref_idx=ref_start+((self.phase+self.counter)%ref_span)
+            self.last_reference_index=ref_idx
             prev_executed_raw=self.raw[0].copy()
             feed=dict(sensors=sensors,history=self.history,previous_action=self.raw,
               reference_index=np.array([ref_idx],np.int64),heading=self.heading,reset=np.array([[self.reset]],bool))
@@ -227,17 +287,37 @@ class FSMStateSDKA(FSMState):
             if not all(np.isfinite(x).all() for x in (target,raw,hist,weights)):raise RuntimeError('SDK-A nonfinite output')
             if self.protection is not None and self.running:
                 pelvis_acc=np.asarray(getattr(d,'sdk_a_acc',np.array([0.,0.,9.81],np.float32)),dtype=np.float32)
-                exec_target,exec_raw,tele=self.protection.step(
-                    sensors_65=sensors[0],
-                    pelvis_acc_3=pelvis_acc,
-                    sdk_target_29=target[0],
-                    sdk_raw_29=raw[0],
-                    sdk_history_884=hist[0],
-                    previous_executed_raw_29=prev_executed_raw,
-                )
+                if self.is_v2_protection:
+                    exec_target,exec_raw,act_kp,act_kd,tele=self.protection.step(
+                        sensors_65=sensors[0],
+                        pelvis_acc_3=pelvis_acc,
+                        sdk_target_29=target[0],
+                        sdk_raw_29=raw[0],
+                        sdk_history_884=hist[0],
+                        previous_executed_raw_29=prev_executed_raw,
+                    )
+                    self.active_kp=np.asarray(act_kp,dtype=np.float64)
+                    self.active_kd=np.asarray(act_kd,dtype=np.float64)
+                else:
+                    exec_target,exec_raw,tele=self.protection.step(
+                        sensors_65=sensors[0],
+                        pelvis_acc_3=pelvis_acc,
+                        sdk_target_29=target[0],
+                        sdk_raw_29=raw[0],
+                        sdk_history_884=hist[0],
+                        previous_executed_raw_29=None if self.standalone_safefall else prev_executed_raw,
+                    )
+                    self.active_kp=self.kp.copy()
+                    self.active_kd=self.kd.copy()
                 target=exec_target[None]
                 raw=exec_raw[None]
                 self.protection_telemetry=tele
+                if self.standalone_safefall:
+                    self.protection_telemetry['host_action_filter_enabled']=self.action_filter_enabled
+                    self.protection_telemetry['host_torque_limit_enabled']=self.torque_limit_enabled
+            else:
+                self.active_kp=self.kp.copy()
+                self.active_kd=self.kd.copy()
             self.unclamped_target=np.asarray(target[0],dtype=np.float64).copy()
             self.weights=weights[0]
             self.output_raw=raw[0].copy()
@@ -250,13 +330,17 @@ class FSMStateSDKA(FSMState):
         else:
             self._filtered_target[:]=self.unclamped_target
             desired_target=self.unclamped_target
+        if self.standalone_safefall:
+            self.protection.record_request(desired_target)
+            if self.running and self.action_filter_enabled:
+                self.raw=((desired_target-np.asarray(self.contract['offset']))/np.asarray(self.contract['scale']))[None].astype(np.float32)
         if self.torque_limit_enabled:
             exec_q_d,_,tau_raw,tau_clip,clipped_mask=clamp_pd_target_by_torque(
                 q_d=desired_target,
                 q_a=d.q_a_s_[6:],
                 q_dot_a=d.q_dot_a_s_[6:],
-                kp=self.kp,
-                kd=self.kd,
+                kp=self.active_kp,
+                kd=self.active_kd,
                 effort_limit=self.torque_limits,
             )
             self.torque_limit_telemetry=dict(
@@ -270,8 +354,8 @@ class FSMStateSDKA(FSMState):
             exec_q_d=desired_target
             self.torque_limit_telemetry=dict(enabled=False,scale=self.torque_limit_scale,clipped_joints=0)
         d.q_d_s_[6:]=exec_q_d;d.q_dot_d_s_.fill(0);d.tau_d_s_.fill(0)
-        d.joint_kp_s_[:]=self.kp;d.joint_kd_s_[:]=self.kd
+        d.joint_kp_s_[:]=self.active_kp;d.joint_kd_s_[:]=self.active_kd
         self.target=np.asarray(exec_q_d,dtype=np.float32)
     def on_exit(self):pass
     def check_transition(self,flag):
-        return {'gotoDEXAMP':FSMStateName.DEXAMP,'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,'gotoPASSIVE':FSMStateName.PASSIVE}.get(flag.fsm_state_command,FSMStateName.SDK_A)
+        return {'gotoMULTIAMP':FSMStateName.MULTIAMP,'gotoDEXAMP':FSMStateName.DEXAMP,'gotoFIX':FSMStateName.FIX,'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,'gotoPASSIVE':FSMStateName.PASSIVE}.get(flag.fsm_state_command,FSMStateName.SDK_A)

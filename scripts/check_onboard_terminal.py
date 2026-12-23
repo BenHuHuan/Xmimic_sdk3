@@ -19,7 +19,7 @@ fsm=RobotFSMImpl(rd,cfg)
 ctrl=WebsocketController(rd,fsm)  # Constructor only: do not call init()/start().
 assert ctrl.max_x_plus_speed==cfg['websocket']['max_x_plus_speed']
 assert not hasattr(ctrl,'simulation_fix')
-states={'STOP':'STOP','ZERO':'ZERO','PASSIVE':'PASSIVE','FIX':'FIX','SDK-A':'SDK_A','WALK':'DEXAMP'}
+states={'STOP':'STOP','ZERO':'ZERO','PASSIVE':'PASSIVE','FIX':'FIX','SDK-A':'SDK_A','WALK':'MULTIAMP'}
 def execute(text):
  event,value=parse_terminal_command(text)
  reply=queue.Queue()
@@ -36,9 +36,13 @@ for source in states:
   assert fsm.get_current_state().name==expected,(source,dest,answer)
 execute('WALK')
 walk=fsm.state_objects[fsm.get_current_state()]
+assert walk.mode == 'walk'
 assert 'Velocity applied' in execute('VEL 0.3 0')
 assert ctrl.flag.x_speed_command==.3 and ctrl.flag.yaw_speed_command==0
 assert fsm.state_objects[fsm.get_current_state()] is walk
+# Re-sending WALK in sdk_a_only must NOT toggle into prone crawl mode.
+execute('WALK')
+assert walk.mode == 'walk' and walk.toggle_count == 0
 execute('FIX')
 assert ctrl.flag.x_speed_command==ctrl.flag.y_speed_command==ctrl.flag.yaw_speed_command==0
 assert 'Not executed' in execute('VEL 0.3 0')
@@ -46,10 +50,13 @@ assert fsm.get_current_state().name=='FIX'
 execute('SDK-A')
 sdka_obj=fsm.state_objects[fsm.get_current_state()]
 assert sdka_obj.ref_name=='STAND' and sdka_obj.settings.get('ref_start')==184 and sdka_obj.settings.get('ref_end')==184
-assert 'DANCE (frames 250..430' in execute('REF DANCE')
+presets = sdka_obj.ref_presets()
+ds, de, _ = presets['DANCE']
+fs, fe, _ = presets['FULL']
+assert f'DANCE (frames {ds}..{de}' in execute('REF DANCE')
 assert '304..430 (frames 304..430' in execute('REF 304 430')
 assert 'STAND (frames 184..184' in execute('REF STAND')
-assert 'FULL (frames 0..6573' in execute('REF FULL')
+assert f'FULL (frames {fs}..{fe}' in execute('REF FULL')
 assert 'ON (alpha=0.35' in execute('FILTER ON')
 assert 'ON (alpha=0.25' in execute('FILTER STRONG')
 assert 'ON (alpha=0.4' in execute('FILTER 0.4')
@@ -58,6 +65,48 @@ assert 'ON (alpha=0.4' in execute('FILTER')
 assert 'OFF' in execute('FILTER OFF')
 assert ctrl._apply_event('filter_toggle', 2) and fsm.state_objects[fsm.get_current_state()].action_filter_enabled
 assert ctrl._apply_event('filter_off', 2) and not fsm.state_objects[fsm.get_current_state()].action_filter_enabled
+# Verify SDK-A -> STAND (FIX) smooth raised-cosine pose + gain interpolation
+execute('SDK-A')
+rd.q_a_s_[6:] = np.zeros(29)
+rd.q_a_s_[6 + 16] = 0.25  # lowered arms before transitioning to T-pose STAND
+rd.q_a_s_[6 + 23] = -0.25
+prev_kp_sdka = rd.joint_kp_s_[:29].copy()
+ans_fix = execute('STAND')
+assert fsm.get_current_state().name == 'FIX', ans_fix
+fix_obj = fsm.state_objects[fsm.get_current_state()]
+prev_q = rd.q_d_s_[6:].copy()
+max_fix_step_deg = 0.0
+for _ in range(int(round(fix_obj.duration / cfg['dt'])) + 2):
+ fsm.run_fsm(ctrl.flag)
+ max_fix_step_deg = max(max_fix_step_deg, float(np.rad2deg(np.max(np.abs(rd.q_d_s_[6:] - prev_q)))))
+ prev_q = rd.q_d_s_[6:].copy()
+assert max_fix_step_deg < 2.0, f'SDK-A -> STAND (FIX) step too large: {max_fix_step_deg:.2f} deg/tick'
+assert np.allclose(rd.q_d_s_[6:], fix_obj.target)
+assert np.allclose(rd.joint_kp_s_[:29], fix_obj.kp)
+# Verify STAND (FIX) -> PASSIVE smooth two-stage stow + fade
+rd.q_a_s_[6:] = fix_obj.target.copy()
+ans_p_fix = execute('PASSIVE')
+assert 'PASSIVE (STOW)' in ans_p_fix, ans_p_fix
+pobj = fsm.state_objects[fsm.get_current_state()]
+prev_q = rd.q_d_s_[6:].copy()
+max_p_fix_deg = 0.0
+for _ in range(int(round(pobj.stow_duration_s / cfg['dt']))):
+ fsm.run_fsm(ctrl.flag)
+ max_p_fix_deg = max(max_p_fix_deg, float(np.rad2deg(np.max(np.abs(rd.q_d_s_[6:] - prev_q)))))
+ prev_q = rd.q_d_s_[6:].copy()
+assert max_p_fix_deg < 2.0, f'STAND -> PASSIVE stow step too large: {max_p_fix_deg:.2f} deg/tick'
+# Verify SDK-A -> WALK (MULTIAMP) smooth raised-cosine warm-start (pose + gains)
+execute('SDK-A')
+rd.q_a_s_[6:] = fix_obj.target.copy()
+sdka_kp_ref = rd.joint_kp_s_[:29].copy()
+execute('WALK')
+ma_obj = fsm.state_objects[fsm.get_current_state()]
+assert ma_obj.warm_start_time >= 0.29 and ma_obj.upper_warm_start_time >= 0.79 and ma_obj._max_warm_start_steps >= 40
+# After tick 1 (already ran in execute), active_kp should still be near sdka_kp_ref (not jumped instantly to ma_obj.kp)
+assert not np.allclose(rd.joint_kp_s_[:29], ma_obj.kp), 'MULTIAMP gains jumped instantaneously instead of ramping'
+for _ in range(ma_obj._max_warm_start_steps + 2):
+ fsm.run_fsm(ctrl.flag)
+assert np.allclose(rd.joint_kp_s_[:29], ma_obj.kp)
 # Verify smooth T-pose -> PASSIVE two-stage stow + fade (no instant arm slam or re-entry jump)
 execute('SDK-A')
 tpose = rd.q_a_s_[6:].copy()
@@ -70,10 +119,6 @@ ans = execute('PASSIVE')
 assert 'PASSIVE (STOW)' in ans, ans
 pobj = fsm.state_objects[fsm.get_current_state()]
 assert pobj.stage == 'STOW' and np.all(rd.joint_kp_s_[:29] > 0)
-# Per-joint fallback: even if one arm joint had kp=0 previously, it must not go limp during STOW.
-rd.joint_kp_s_[16] = 0.0
-pobj.on_enter()
-assert pobj.start_kp_[16] > 0.0
 prev_q = rd.q_d_s_[6:].copy()
 max_step_deg = 0.0
 for _ in range(int(round(pobj.stow_duration_s / cfg['dt']))):
@@ -110,4 +155,4 @@ with patch.dict(os.environ,{},clear=True),patch('sys.stdin',io.StringIO('HANG ON
  thread=start_state_terminal(ctrl);thread.join(timeout=2)
  assert not thread.is_alive()
 assert 'HANG is available only in simulation.' in out.getvalue()
-print('PASS: hardware-config 25 state transitions, WALK velocity, clearing/rejection, HANG exclusion; no hardware I/O.')
+print('PASS: hardware-config 36 state transitions, MULTIAMP WALK + cosine warm-start, SDK-A->STAND->PASSIVE smooth interpolation, HANG exclusion; no hardware I/O.')

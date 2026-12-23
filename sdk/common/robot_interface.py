@@ -237,6 +237,12 @@ class RobotInterfaceImpl(RobotInterface):
         self.debug = config.get('debug')
         # 机器人接口配置
         interface_config = config.get('robot_interface')
+        self.sim_parallel_ankle = bool(
+            interface_config.get('sim_parallel_ankle', False)
+            or os.environ.get('XMIGCS_SIM_PARALLEL_ANKLE', '').strip().lower() in ('1', 'true', 'yes', 'on')
+        )
+        if self.sim and self.sim_parallel_ankle:
+            print('[parallel_ankle] REAL FuncSPTrans parallel-ankle solver ACTIVE in sim', flush=True)
         # 是否限位
         self.clip_actions = interface_config.get('clip_actions')
         # 加载关节限位值
@@ -266,13 +272,29 @@ class RobotInterfaceImpl(RobotInterface):
         self.torque_limit_scale = float(
             interface_config.get('torque_limit_scale', 1.0)
         )
+        tl_env = os.environ.get('XMIGCS_TORQUE_LIMIT_SCALE')
+        if tl_env is not None and tl_env.strip() != '':
+            tl_env_val = float(tl_env.strip())
+            if not math.isfinite(tl_env_val) or tl_env_val <= 0.0:
+                raise ValueError(
+                    f"XMIGCS_TORQUE_LIMIT_SCALE must be finite > 0, got {tl_env!r}"
+                )
+            self.torque_limit_enabled = True
+            self.torque_limit_scale = tl_env_val
+            tl_source = 'cli'
+        else:
+            tl_source = 'yaml'
+        if not math.isfinite(self.torque_limit_scale) or self.torque_limit_scale <= 0.0:
+            raise ValueError(
+                f"torque_limit_scale must be finite > 0, got {self.torque_limit_scale}"
+            )
         if (not self.sim) and self.torque_limit_scale > 1.0:
             raise ValueError(
                 f"Hardware torque_limit_scale must be <= 1.0, got {self.torque_limit_scale}"
             )
         tl_state_names = interface_config.get(
             'torque_limit_states',
-            ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'DEXAMP'],
+            ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP'],
         )
         state_map = FSMStateName.__members__
         self.torque_limit_states = {
@@ -287,6 +309,11 @@ class RobotInterfaceImpl(RobotInterface):
             )
         else:
             self.effective_effort_limits = None
+        print(
+            f"[torque_limit] {'ON' if self.torque_limit_enabled else 'OFF'} "
+            f"(scale={self.torque_limit_scale:.4g}, source={tl_source})",
+            flush=True,
+        )
 
         # Opt-in whole-body electrical power limit (always False unless explicitly enabled in YAML).
         pl_cfg = interface_config.get('power_limit') or {}
@@ -316,7 +343,7 @@ class RobotInterfaceImpl(RobotInterface):
             self.power_limit_ct_scale = pct_arr
         else:
             self.power_limit_ct_scale = None
-        pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'DEXAMP'])
+        pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP'])
         self.power_limit_states = {state_map[name] for name in pl_state_names if name in state_map}
         pl_env = os.environ.get('XMIGCS_POWER_LIMIT')
         if pl_env is not None and pl_env.strip() != '':
@@ -885,8 +912,8 @@ class RobotInterfaceImpl(RobotInterface):
         np.copyto(self.robot_data_.q_dot_a_s_, self.robot_data_.q_dot_a_p_)
         np.copyto(self.robot_data_.tau_a_s_, self.robot_data_.tau_a_p_)
         # Only the ankle entries require parallel -> serial kinematics.
-        if not self.sim:
-            #真机
+        if (not self.sim) or self.sim_parallel_ankle:
+            #真机（或启用真机并联踝解算的 --interface lo 仿真）
             self.ankle_parallel_to_serial()
 
         # 更新robot_data 时间戳
@@ -966,6 +993,8 @@ class RobotInterfaceImpl(RobotInterface):
     def publish_motor_commands(self, flag: ControlFlag):
         # flag_fsm_command = flag.fsm_state_command
         current_state = self.current_state
+        # Read-only message identities for optional SDK control-chain telemetry.
+        self.last_motor_command_stamps_ns = {}
         # 发布腿部控制命令
         if self.legs_control_status == [] or current_state in self.legs_control_status:
             leg_msg = CmdMotorCtrl()
@@ -991,6 +1020,7 @@ class RobotInterfaceImpl(RobotInterface):
                     )
                 leg_msg.cmds.append(cmd)
             self.pub_leg_motor_cmd.publish(leg_msg)
+            self.last_motor_command_stamps_ns['leg'] = int(leg_msg.header.stamp.sec)*1000000000+int(leg_msg.header.stamp.nanosec)
 
         # 只在特定模式下控制腰部
         if current_state in self.waist_control_status:
@@ -1023,6 +1053,7 @@ class RobotInterfaceImpl(RobotInterface):
                 waist_msg.cmds.append(cmd)
             # print(f'waist_msg {waist_msg}')
             self.pub_waist_motor_cmd.publish(waist_msg)
+            self.last_motor_command_stamps_ns['waist'] = int(waist_msg.header.stamp.sec)*1000000000+int(waist_msg.header.stamp.nanosec)
 
         # 只在特定模式下控制手臂
         if current_state in self.arms_control_status:
@@ -1060,6 +1091,7 @@ class RobotInterfaceImpl(RobotInterface):
                 arm_msg.cmds.append(cmd)
             # print(f'arm_msg {arm_msg}')
             self.pub_arm_motor_cmd.publish(arm_msg)
+            self.last_motor_command_stamps_ns['arm'] = int(arm_msg.header.stamp.sec)*1000000000+int(arm_msg.header.stamp.nanosec)
 
     # @timing_decorator
     def send_motor_commands(self, flag: ControlFlag):
@@ -1137,8 +1169,8 @@ class RobotInterfaceImpl(RobotInterface):
         else:
             self.last_power_limit_stats = {"active": False}
 
-        if not self.sim:
-            #真机
+        if (not self.sim) or self.sim_parallel_ankle:
+            #真机（或启用真机并联踝解算的 --interface lo 仿真）
             self.ankle_serial_to_parallel()
         self.convert_to_motor_commands()
         self.publish_motor_commands(flag)

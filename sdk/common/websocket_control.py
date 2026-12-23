@@ -363,9 +363,9 @@ class WebsocketController:
     def complete_terminal_requests(self):
         pending=getattr(self,'_terminal_pending',[])
         self._terminal_pending=[]
-        targets={'fix':'FIX','stop':'STOP','passive':'PASSIVE','init_pose':'ZERO','run_policy':'SDK_A','scalebfm':'SCALEBFM','walk':'DEXAMP'}
+        targets={'fix':'FIX','stop':'STOP','passive':'PASSIVE','init_pose':'ZERO','run_policy':'SDK_A','scalebfm':'SCALEBFM','walk':'MULTIAMP'}
         state=self.fsm.get_current_state().name
-        label={'SDK_A':'SDK-A','DEXAMP':'WALK'}.get(state,state)
+        label={'SDK_A':'SDK-A','MULTIAMP':'WALK','DEXAMP':'WALK'}.get(state,state)
         for event,reply in pending:
             if event=='terminal_bfm_mode':
                 from FSM.fsm_base import FSMStateName
@@ -378,7 +378,7 @@ class WebsocketController:
                 pobj=self.fsm.state_objects.get(FSMStateName.PASSIVE)
                 pstage=getattr(pobj,'stage','PASSIVE')
                 reply.put(f'Current state: PASSIVE ({pstage})')
-            elif event=='terminal_vel' and state=='DEXAMP':
+            elif event=='terminal_vel' and state in ('MULTIAMP','DEXAMP'):
                 reply.put(f'Velocity applied: {self.flag.x_speed_command:g} {self.flag.y_speed_command:g} {self.flag.yaw_speed_command:g}')
             elif event=='terminal_ref':
                 from FSM.fsm_base import FSMStateName
@@ -447,7 +447,7 @@ class WebsocketController:
             # a value=2 right after value=1 of the same key is the release
             # half of a desktop press/release pair -> apply only once
             if name == 'terminal_vel':
-                if self.fsm.get_current_state().name != 'DEXAMP':
+                if self.fsm.get_current_state().name not in ('MULTIAMP','DEXAMP'):
                     print('VEL rejected: enter WALK first.',flush=True);return False
                 vx,vy,wz=value
                 clipped=(self._clamp_axis(vx,-self.max_x_minus_speed,self.max_x_plus_speed),
@@ -486,7 +486,7 @@ class WebsocketController:
                 if not self.fsm.ensure_walk(): return False
                 self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0
                 self.flag.enable=True
-                self.flag.fsm_state_command='gotoDEXAMP';self.flag.fsm_event_id+=1
+                self.flag.fsm_state_command='gotoMULTIAMP';self.flag.fsm_event_id+=1
                 return True
             if name in ('stop','passive','init_pose','run_policy'):
                 self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0
@@ -676,7 +676,7 @@ class WebsocketController:
     async def _handle_sdka_status(self, request):
         from FSM.fsm_base import FSMStateName
         state = self.fsm.get_current_state().name if self.fsm else "UNKNOWN"
-        label = {"SDK_A": "SDK-A", "DEXAMP": "WALK"}.get(state, state)
+        label = {"SDK_A": "SDK-A", "MULTIAMP": "WALK", "DEXAMP": "WALK"}.get(state, state)
         sdka = self.fsm.state_objects.get(FSMStateName.SDK_A) if self.fsm else None
         pobj = self.fsm.state_objects.get(FSMStateName.PASSIVE) if self.fsm else None
         payload = {
@@ -693,6 +693,7 @@ class WebsocketController:
             "filter_enabled": bool(getattr(sdka, "action_filter_enabled", False)) if sdka else False,
             "filter_alpha": float(getattr(sdka, "action_filter_alpha", 0.35)) if sdka else 0.35,
             "filter_cutoff_hz": sdka.action_filter_cutoff_hz() if (sdka and hasattr(sdka, "action_filter_cutoff_hz")) else None,
+            "protection": dict(getattr(sdka, "protection_telemetry", None) or {}) if (sdka and getattr(sdka, "protection", None) is not None) else None,
         }
         return self._cors(web.Response(text=json.dumps(payload), content_type="application/json"))
 

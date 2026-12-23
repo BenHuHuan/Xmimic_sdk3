@@ -163,6 +163,31 @@ def _build_ros_sim_class(node,meta,contract,args):
             node.create_subscription(String,'/xrobot3/sim_fix',lambda m:self.fix_requests.put(m.data),10)
             self.case_pub=node.create_publisher(String,'/sdk_a/case',10)
             self.mount=np.array([1.,0.,0.,0.] if args.standard_sdk else meta['imu_mount_quat']);self.mount_R=qrot(self.mount)
+            self.real_ankle=bool(getattr(args,'real_ankle',False))
+            self._ankle_idx=(4,5,10,11)
+            self._ankle_names=tuple(self.joint_names[i] for i in self._ankle_idx)
+            self._ankle_sp=None
+            if self.real_ankle:
+                from common.parallel_ankle import FuncSPTrans, guard_ankle_diamond
+                self._ankle_sp=FuncSPTrans()
+                self._guard_ankle_diamond=guard_ankle_diamond
+                print('[sim] Real parallel-ankle FuncSPTrans plant ENABLED (indices 4,5,10,11)',flush=True)
+        def _serial_to_parallel_ankle(self,q_s,dq_s,tau_s):
+            sp=self._ankle_sp
+            q_g=self._guard_ankle_diamond(np.asarray(q_s,dtype=np.float64))
+            dq_g=np.asarray(dq_s,dtype=np.float64)
+            tau_g=np.asarray(tau_s,dtype=np.float64)
+            sp.set_s_des(q_g,dq_g,tau_g)
+            sp.calc_joint_pos_ref()
+            ok,q_p,_,_=sp.get_p_des()
+            if not ok:return q_g,dq_g,tau_g
+            sp.set_p_est(q_p,np.zeros(4),np.zeros(4))
+            sp.calcFK();sp.calcIK()
+            sp.set_s_des(q_g,dq_g,tau_g)
+            sp.calc_joint_pos_ref();sp.calc_joint_tor_des()
+            ok,q_p,dq_p,tau_p=sp.get_p_des()
+            if not ok:return q_g,dq_g,tau_g
+            return np.asarray(q_p,dtype=np.float64),np.asarray(dq_p,dtype=np.float64),np.asarray(tau_p,dtype=np.float64)
         def _drain_raw_commands(self):
             with self.joint_cmd_lock:
                 while not self.raw_joint_commands.empty():
@@ -171,9 +196,16 @@ def _build_ros_sim_class(node,meta,contract,args):
                     self.last_raw_joint_commands[jn]={'pos':cmd.pos,'spd':cmd.spd,'tor':cmd.tor,'kp':cmd.kp,'kd':cmd.kd}
         def _pack_sensor_data(self,qpos,qvel,tau,pelvis_acc):
             self.cached_q=qpos[7:].copy();self.cached_v=qvel[6:].copy()
-            self.last_sensor_data=dict(joint_positions=dict(zip(self.joint_names,qpos[7:].astype(float))),
-                joint_velocities=dict(zip(self.joint_names,qvel[6:].astype(float))),
-                joint_torques=dict(zip(self.joint_names,tau.astype(float))),
+            q_pub=qpos[7:].astype(float).copy()
+            v_pub=qvel[6:].astype(float).copy()
+            t_pub=tau.astype(float).copy()
+            if self.real_ankle and self._ankle_sp is not None:
+                idx=list(self._ankle_idx)
+                q_p,dq_p,tau_p=self._serial_to_parallel_ankle(q_pub[idx],v_pub[idx],t_pub[idx])
+                q_pub[idx]=q_p;v_pub[idx]=dq_p;t_pub[idx]=tau_p
+            self.last_sensor_data=dict(joint_positions=dict(zip(self.joint_names,q_pub)),
+                joint_velocities=dict(zip(self.joint_names,v_pub)),
+                joint_torques=dict(zip(self.joint_names,t_pub)),
                 imu_orientation=qmul(qpos[3:7],self.mount),
                 imu_angular_velocity=self.mount_R.T@qvel[3:6],imu_linear_acceleration=self.mount_R.T@pelvis_acc)
         def publish(self):
@@ -238,6 +270,9 @@ def _simulator_raisim(args,node,RosSim,meta,contract,fixtures,cases,JitterMonito
             began=time.monotonic();deadline=began;last_pub=began
             nominal=contract['root_pos'][2];seconds=args.seconds or case['seconds']
             push_vector=np.zeros(3)
+            peak_forces=dict(head_N=0.0,hand_wrist_N=0.0,pelvis_N=0.0,torso_N=0.0,nonfoot_N=0.0)
+            dds_min_kp_ratio=1.0
+            owner_counts={}
             if case['kind']=='push':
                 angle=np.deg2rad(case['angle_deg']);direction=np.array([np.cos(angle),np.sin(angle),0.])
             for step in (itertools.count() if args.interactive else range(round(seconds/dt))):
@@ -329,7 +364,74 @@ def _simulator_mujoco(args,node,RosSim,meta,contract,fixtures,cases,JitterMonito
             d=self.data
             pelvis_acc=d.sensor(self.acc_sensor_id).data.astype(float) if self.acc_sensor_id>=0 else np.zeros(3)
             self._pack_sensor_data(d.qpos,d.qvel,d.actuator_force,pelvis_acc)
+        def set_motor_cmd(self):
+            if not (self.real_ankle and self._ankle_sp is not None):
+                return super().set_motor_cmd()
+            self._drain_raw_commands()
+            ankle_set=set(self._ankle_names)
+            for jn in self.joint_names:
+                if jn in ankle_set:continue
+                c=self.last_raw_joint_commands.get(jn)
+                if c is not None:
+                    self.calc_motor_cmd(jn,c['pos'],c['spd'],c['tor'],c['kp'],c['kd'])
+                    mi=self.motor_actuator_indices_map[f'motor_{jn}']
+                    if mi!=-1:self.data.ctrl[mi]=self.joint_commands[jn]
+            if all(jn in self.last_raw_joint_commands for jn in self._ankle_names):
+                idx=list(self._ankle_idx)
+                q_s=self.data.qpos[7+np.asarray(idx)]
+                dq_s=self.data.qvel[6+np.asarray(idx)]
+                q_p,dq_p,_=self._serial_to_parallel_ankle(q_s,dq_s,np.zeros(4))
+                tau_p=np.zeros(4,dtype=np.float64)
+                for k,jn in enumerate(self._ankle_names):
+                    c=self.last_raw_joint_commands[jn]
+                    tau_p[k]=float(c['kp'])*(float(c['pos'])-q_p[k])+float(c['kd'])*(float(c['spd'])-dq_p[k])+float(c['tor'])
+                sp=self._ankle_sp
+                sp.set_p_est(q_p,dq_p,tau_p)
+                sp.calcFK();sp.calcIK()
+                ok,_,_,tau_s=sp.get_s_state()
+                if ok and np.isfinite(tau_s).all():
+                    for k,jn in enumerate(self._ankle_names):
+                        mi=self.motor_actuator_indices_map[f'motor_{jn}']
+                        if mi!=-1:self.data.ctrl[mi]=float(tau_s[k])
     sim=AlignedSimulator();model=sim.model;d=sim.data
+    hil_bridge=None
+    if getattr(args,'hil_url',None):
+        from common.hil_telemetry_bridge import RealHardwareTelemetryBridge, detect_real_hardware_endpoint
+        from common.robot_data import RobotData
+        ep=detect_real_hardware_endpoint(explicit_url=args.hil_url,timeout=1.5)
+        if ep is not None:
+            hil_bridge=RealHardwareTelemetryBridge(ep,stream_hz=25.0)
+            hil_bridge.start()
+            rd_tmp=RobotData(29,35)
+            t0=time.monotonic()
+            seeded=False
+            while time.monotonic()-t0<2.0:
+                st=hil_bridge.populate_robot_data(rd_tmp)
+                if st is not None and np.any(rd_tmp.q_a_s_[6:]):
+                    q_seed=fixtures[cases[0].get('fixture_id',cases[0]['id'])+'_qpos'].copy()
+                    q_seed[0:2]=0.0
+                    q_seed[7:36]=rd_tmp.q_a_s_[6:]
+                    qw=rd_tmp.get_robot_quat()
+                    if np.isfinite(qw).all() and np.linalg.norm(qw)>1e-6:
+                        q_seed[3:7]=np.asarray(qw,dtype=np.float64)/np.linalg.norm(qw)
+                    # Place lowest collision geom cleanly above z=0
+                    d.qpos[:]=q_seed;d.qvel[:]=0.0;mujoco.mj_forward(model,d)
+                    min_z=min((float(d.geom_xpos[g,2])-float(model.geom_rbound[g])*0.35 for g in range(model.ngeom) if model.geom_bodyid[g]!=0 and (model.geom_contype[g]>0 or model.geom_conaffinity[g]>0)),default=0.0)
+                    if np.isfinite(min_z):q_seed[2]+=(0.015-min_z)
+                    if not isinstance(fixtures,dict):
+                        fixtures={k:fixtures[k] for k in fixtures.files}
+                    for c in cases:
+                        fid=c.get('fixture_id',c['id'])
+                        fixtures[fid+'_qpos']=q_seed.copy()
+                        fixtures[fid+'_qvel']=np.zeros_like(fixtures[fid+'_qvel'])
+                    seeded=True
+                    print(f"[HIL-LO] Seeded MuJoCo from live body_control @ {ep.url} ({ep.transport}, RTT={ep.latency_ms:.1f}ms, motors={ep.motor_count}, bat={ep.battery_pct}%, READ-ONLY)",flush=True)
+                    break
+                time.sleep(0.05)
+            if not seeded:
+                print(f"[HIL-LO] Warning: timed out waiting for body_control frame @ {ep.url}; using default fixture",flush=True)
+        else:
+            print(f"[HIL-LO] Warning: could not reach body_control @ {args.hil_url}; using default fixture",flush=True)
     thread=threading.Thread(target=spin,args=(node,),daemon=True);thread.start()
     viewer=None;render_bridge=None
     if args.interactive:
@@ -343,6 +445,13 @@ def _simulator_mujoco(args,node,RosSim,meta,contract,fixtures,cases,JitterMonito
     suspension_body=model.body('waist_pitch_link').id
     dt=float(model.opt.timestep);substeps=round(.02/dt)
     default_qdes=np.asarray(contract['offset'],dtype=np.float64)
+    nominal_kp=np.asarray(contract['kp'],dtype=np.float64)
+    head_bodies={model.body(b).id for b in ('head_yaw_link','head_pitch_link','imu_head_link','radar_head_link','camera_head_link') if any(model.body(i).name==b for i in range(model.nbody))}
+    hw_bodies={model.body(b).id for b in ('wrist_pitch_l_link','wrist_roll_l_link','left_tcp_link','wrist_pitch_r_link','wrist_roll_r_link','right_tcp_link') if any(model.body(i).name==b for i in range(model.nbody))}
+    pelvis_bodies={model.body(b).id for b in ('pelvis',) if any(model.body(i).name==b for i in range(model.nbody))}
+    torso_bodies={model.body(b).id for b in ('waist_yaw_link','waist_roll_link','waist_pitch_link','imu_waist_link','camera_body_front_link') if any(model.body(i).name==b for i in range(model.nbody))}
+    foot_bodies={model.body(b).id for b in ('ankle_roll_l_link','ankle_roll_r_link') if any(model.body(i).name==b for i in range(model.nbody))}
+    cf_buf=np.zeros(6,dtype=np.float64)
     jitter_monitor=JitterMonitor(sim.joint_names,contract['effort'],dt=dt,policy_dt=.02,kp=contract.get('kp'))
     try:
         for case in cases:
@@ -356,6 +465,9 @@ def _simulator_mujoco(args,node,RosSim,meta,contract,fixtures,cases,JitterMonito
             records=deque(maxlen=3000) if args.interactive else [];began=time.monotonic();deadline=began;last_pub=began
             nominal=contract['root_pos'][2];seconds=args.seconds or case['seconds']
             push_vector=np.zeros(3)
+            peak_forces=dict(head_N=0.0,hand_wrist_N=0.0,pelvis_N=0.0,torso_N=0.0,nonfoot_N=0.0)
+            dds_min_kp_ratio=1.0
+            owner_counts={}
             if case['kind']=='push':
                 angle=np.deg2rad(case['angle_deg']);direction=np.array([np.cos(angle),np.sin(angle),0.])
             for step in (itertools.count() if args.interactive else range(round(seconds/dt))):
@@ -402,10 +514,37 @@ def _simulator_mujoco(args,node,RosSim,meta,contract,fixtures,cases,JitterMonito
                     d.xfrc_applied[suspension_body,:3]+=suspension.force(d.xpos[suspension_body],velocity[3:])
                 mujoco.mj_step(model,d)
                 if not np.isfinite(d.qpos).all():raise RuntimeError('Nonfinite state '+case['id'])
+                if not args.interactive and d.ncon>0:
+                    sh=shw=sp=st=snf=0.0
+                    for ci in range(d.ncon):
+                        ct=d.contact[ci]
+                        b1=int(model.geom_bodyid[ct.geom1]);b2=int(model.geom_bodyid[ct.geom2])
+                        if b1==0 or b2==0:
+                            ob=b2 if b1==0 else b1
+                            if ob not in foot_bodies:
+                                mujoco.mj_contactForce(model,d,ci,cf_buf)
+                                fn=float(np.linalg.norm(cf_buf[:3]))
+                                snf+=fn
+                                if ob in head_bodies:sh+=fn
+                                elif ob in hw_bodies:shw+=fn
+                                elif ob in pelvis_bodies:sp+=fn
+                                elif ob in torso_bodies:st+=fn
+                    if sh>peak_forces['head_N']:peak_forces['head_N']=sh
+                    if shw>peak_forces['hand_wrist_N']:peak_forces['hand_wrist_N']=shw
+                    if sp>peak_forces['pelvis_N']:peak_forces['pelvis_N']=sp
+                    if st>peak_forces['torso_N']:peak_forces['torso_N']=st
+                    if snf>peak_forces['nonfoot_N']:peak_forces['nonfoot_N']=snf
                 q_des=np.array([float(sim.last_raw_joint_commands[n]['pos']) if n in sim.last_raw_joint_commands else float(default_qdes[i]) for i,n in enumerate(sim.joint_names)],dtype=np.float64)
                 jitter_monitor.update(d.qvel[6:],d.actuator_force,q_des=q_des)
                 if step%substeps==0:
                     tele=sim.telemetry
+                    if not args.interactive:
+                        prot_t=tele.get('protection') if isinstance(tele,dict) else None
+                        if isinstance(prot_t,dict) and 'owner' in prot_t:
+                            ow=str(prot_t['owner']);owner_counts[ow]=owner_counts.get(ow,0)+1
+                        if len(sim.last_raw_joint_commands)==29:
+                            kp_rx=np.array([float(sim.last_raw_joint_commands[n]['kp']) for n in sim.joint_names],dtype=np.float64)
+                            dds_min_kp_ratio=min(dds_min_kp_ratio,float(np.min(kp_rx/np.maximum(nominal_kp,1e-6))))
                     ground=False;maxforce=0.;penetration=0.
                     for ct in d.contact:
                         b=[int(model.geom_bodyid[ct.geom1]),int(model.geom_bodyid[ct.geom2])]
@@ -432,9 +571,11 @@ def _simulator_mujoco(args,node,RosSim,meta,contract,fixtures,cases,JitterMonito
                 elif remaining<-.1:deadline=time.monotonic()
             if args.interactive:return
             _write_case_result(dest,case,records,nominal,began,float(d.time),args,sim,
-                dict(dt=dt,solver=int(model.opt.solver),iterations=int(model.opt.iterations),ls_iterations=int(model.opt.ls_iterations)),
+                dict(dt=dt,solver=int(model.opt.solver),iterations=int(model.opt.iterations),ls_iterations=int(model.opt.ls_iterations),
+                     peak_ground_forces=peak_forces,dds_min_kp_ratio=float(dds_min_kp_ratio),protection_owner_ticks=owner_counts),
                 jitter_monitor,meta)
     finally:
+        if hil_bridge is not None:hil_bridge.stop()
         if viewer:viewer.close()
         if render_bridge:render_bridge.close()
         rclpy.shutdown();thread.join(timeout=2);node.destroy_node()
@@ -479,6 +620,8 @@ def main():
     p.add_argument('--standard-sdk',action='store_true',help='Run the same rl_control_node as hardware')
     p.add_argument('--physics',choices=['mujoco','raisim'],default='mujoco',help='Simulator physics engine backend')
     p.add_argument('--raisim-renderer',choices=['rayrai','tcp'],default='rayrai',help='Visualizer when --physics raisim')
+    p.add_argument('--real-ankle',action='store_true',help='Run real FuncSPTrans parallel-ankle plant & encoder loop in MuJoCo')
+    p.add_argument('--hil-url',default=None,help='Read-only body_control telemetry URL (e.g. http://192.168.41.1:8766) to seed MuJoCo pose')
     a=p.parse_args()
     if a.interactive:
         a.viewer=True;a.cases='normal_p0'

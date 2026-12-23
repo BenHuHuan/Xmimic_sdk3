@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
@@ -121,8 +122,12 @@ class FSMStateScaleBFM(FSMState):
 
         self.torque_limit_enabled = bool(self.settings.get("torque_limit_enabled", True))
         self.torque_limit_scale = float(self.settings.get("torque_limit_scale", 1.0))
-        if self.hardware and self.torque_limit_scale > 1.0:
-            raise ValueError(f"Hardware torque_limit_scale must be <= 1.0, got {self.torque_limit_scale}")
+        _tl_env = os.environ.get("XMIGCS_TORQUE_LIMIT_SCALE")
+        if _tl_env is not None and _tl_env.strip() != "":
+            self.torque_limit_enabled = True
+            self.torque_limit_scale = float(_tl_env.strip())
+        if not np.isfinite(self.torque_limit_scale) or self.torque_limit_scale <= 0.0 or (self.hardware and self.torque_limit_scale > 1.0):
+            raise ValueError(f"Hardware torque_limit_scale must be finite in (0, 1.0], got {self.torque_limit_scale}")
         self.torque_limits = self.effort * self.torque_limit_scale
 
         self.action_filter_enabled = bool(self.settings.get("action_filter_enabled", False))
@@ -573,5 +578,6 @@ class FSMStateScaleBFM(FSMState):
             "gotoZERO": FSMStateName.ZERO,
             "gotoFIX": FSMStateName.FIX,
             "gotoSDK_A": FSMStateName.SDK_A,
+            "gotoMULTIAMP": FSMStateName.MULTIAMP,
             "gotoDEXAMP": FSMStateName.DEXAMP,
         }.get(getattr(flag, "fsm_state_command", ""), FSMStateName.SCALEBFM)
