@@ -125,7 +125,26 @@ def check_power_math_with_calibrated_ct() -> None:
     assert clipped and 0.0 < alpha < 1.0
     assert p_before > 3000.0 and p_after <= 3000.0 + 1e-3
     assert np.isfinite(q_new).all() and np.isfinite(tau_new).all()
-    print(f"PASS: calibrated power cap verified (p_before={p_before:.1f}W -> p_after={p_after:.1f}W, alpha={alpha:.4f})")
+
+    # Verify per-branch-first isolation: arm spike > 20 A clamps ONLY arm, NEVER cuts leg support!
+    q_a_br = np.zeros(29)
+    dq_br = np.zeros(29)
+    q_d_br = np.zeros(29)
+    kp_br = np.full(29, 300.0)
+    kd_br = np.full(29, 15.0)
+    q_d_br[3] = 0.30   # left knee 90 Nm steady support
+    q_d_br[18] = 0.70  # left elbow 120 Nm @ 6 rad/s (~24 A > 20 A LA cap, < 3000 W total)
+    dq_br[18] = 6.0
+    br_limits = {"left_leg": 40.0, "right_leg": 40.0, "waist": 24.0, "left_arm": 20.0, "right_arm": 20.0}
+    q_br_safe, _, alpha_br, p_br_bef, p_br_aft, cl_br = clamp_pd_target_by_total_power(
+        q_d=q_d_br, q_a=q_a_br, q_dot_a=dq_br, kp=kp_br, kd=kd_br,
+        peak_power_w=3000.0, idle_power_w=168.0, efficiency=0.85,
+        ct_scale=pct, winding_resistance_ohm=r_arr,
+        branch_current_limits_a=br_limits, bus_voltage_v=48.0,
+    )
+    assert cl_br and 0.0 < alpha_br < 0.95 and p_br_bef < 3000.0 and p_br_aft < p_br_bef
+    assert np.isclose(q_br_safe[3], q_d_br[3], atol=1e-9), "Arm branch spike must NOT cut leg support torque!"
+    print(f"PASS: calibrated power & per-branch cap verified (p_before={p_before:.1f}W -> p_after={p_after:.1f}W, alpha={alpha:.4f}, br_alpha={alpha_br:.4f})")
 
 
 def check_robot_interface_env_and_validation() -> None:

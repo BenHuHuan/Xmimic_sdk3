@@ -220,6 +220,15 @@ def estimate_total_electrical_power_w(
     return float(idle_power_w) + a_copper + b_mech, a_copper, b_mech
 
 
+DEFAULT_BRANCH_GROUPS_29DOF: dict[str, tuple[int, ...]] = {
+    "left_leg": (0, 1, 2, 3, 4, 5),
+    "right_leg": (6, 7, 8, 9, 10, 11),
+    "waist": (12, 13, 14),
+    "left_arm": (15, 16, 17, 18, 19, 20, 21),
+    "right_arm": (22, 23, 24, 25, 26, 27, 28),
+}
+
+
 def clamp_pd_target_by_total_power(
     q_d: np.ndarray,
     q_a: np.ndarray,
@@ -233,12 +242,17 @@ def clamp_pd_target_by_total_power(
     winding_resistance_ohm: np.ndarray | None = None,
     q_dot_d: np.ndarray | None = None,
     tau_d: np.ndarray | None = None,
+    branch_current_limits_a: dict[str, float] | None = None,
+    bus_voltage_v: float = 48.0,
 ) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
-    """Direction-preserving whole-body electrical power cap (opt-in).
+    """Per-branch-first + whole-body electrical power cap (opt-in, 1:1 aligned with MLAB4_Fast v11).
 
-    Scales all joint torques by one shared scalar `alpha in (0, 1]` whenever the
-    estimated DC bus power exceeds `peak_power_w`, preserving inter-joint torque
-    ratios. When within budget, `q_d` and `tau_d` are returned unchanged.
+    1. When `branch_current_limits_a` is provided (e.g. `{'left_leg': 40.0, 'right_leg': 40.0, ...}`
+       at nominal `bus_voltage_v=48.0 V`), scales each overflowing power-board branch independently
+       first so an arm/waist transient never cuts leg support torques.
+    2. Then checks whole-body DC bus power and scales all joints uniformly by one shared scalar
+       `alpha_tot in (0, 1]` whenever total power exceeds `peak_power_w`.
+    When within all budgets, `q_d` and `tau_d` are returned unchanged.
 
     Returns:
         `(q_d_safe, tau_d_safe, alpha, p_before_w, p_after_w, clipped)`
@@ -260,25 +274,76 @@ def clamp_pd_target_by_total_power(
 
     damping_term = kd_arr * (dq_d_arr - dq_a_arr)
     tau_raw = kp_arr * (q_d_arr - q_a_arr) + damping_term + tau_d_arr
-    p_before, a_cu, b_mech = estimate_total_electrical_power_w(
+    p_before, a_cu_init, b_mech_init = estimate_total_electrical_power_w(
         tau_raw, dq_a_arr, ct_scale=ct_scale,
         winding_resistance_ohm=winding_resistance_ohm,
         efficiency=eff, idle_power_w=idle_w,
     )
-    if p_before <= peak_w:
+
+    # Stage A (optional): isolate per-branch DC bus overcurrent before whole-body projection.
+    br_clipped = False
+    br_alpha_min = 1.0
+    tau_br = tau_raw.copy()
+    if branch_current_limits_a:
+        v_bus = float(bus_voltage_v)
+        if not (np.isfinite(v_bus) and v_bus > 0.0):
+            raise ValueError(f"Invalid bus_voltage_v={bus_voltage_v!r}")
+        r_arr = np.asarray(winding_resistance_ohm, dtype=np.float64) if winding_resistance_ohm is not None else None
+        ct_arr = np.asarray(ct_scale, dtype=np.float64) if ct_scale is not None else None
+        for bname, lim_a in branch_current_limits_a.items():
+            idxs = DEFAULT_BRANCH_GROUPS_29DOF.get(str(bname))
+            if idxs is None:
+                raise ValueError(f"Unknown power branch {bname!r}; expected one of {sorted(DEFAULT_BRANCH_GROUPS_29DOF)}")
+            lim_f = float(lim_a)
+            if not (np.isfinite(lim_f) and lim_f > 0.0):
+                raise ValueError(f"Invalid branch_current_limits_a[{bname!r}]={lim_a!r}")
+            idx_arr = np.asarray(idxs, dtype=np.int64)
+            br_cap_w = lim_f * v_bus
+            b_m = float(np.sum(np.maximum(0.0, tau_raw[idx_arr] * dq_a_arr[idx_arr]))) / eff
+            if r_arr is not None and ct_arr is not None:
+                c_b = tau_raw[idx_arr] / ct_arr[idx_arr]
+                a_b = float(np.sum((c_b * c_b) * r_arr[idx_arr]))
+            else:
+                a_b = 0.0
+            if a_b + b_m > br_cap_w:
+                if a_b > 1e-12:
+                    disc_b = max(0.0, b_m * b_m + 4.0 * a_b * br_cap_w)
+                    alpha_b = (2.0 * br_cap_w) / (b_m + float(np.sqrt(disc_b)))
+                elif b_m > 1e-12:
+                    alpha_b = br_cap_w / b_m
+                else:
+                    alpha_b = 1.0
+                alpha_b = float(np.clip(alpha_b * (1.0 - 1e-6), 0.0, 1.0))
+                tau_br[idx_arr] *= alpha_b
+                br_clipped = True
+                br_alpha_min = min(br_alpha_min, alpha_b)
+
+    if br_clipped:
+        p_mid, a_cu, b_mech = estimate_total_electrical_power_w(
+            tau_br, dq_a_arr, ct_scale=ct_scale,
+            winding_resistance_ohm=winding_resistance_ohm,
+            efficiency=eff, idle_power_w=idle_w,
+        )
+    else:
+        p_mid, a_cu, b_mech = p_before, a_cu_init, b_mech_init
+
+    # Stage B: uniform whole-body BMS projection if total power still exceeds peak_power_w.
+    if p_mid <= peak_w and not br_clipped:
         return q_d_arr.copy(), tau_d_arr.copy(), 1.0, p_before, p_before, False
 
-    # Solve a * alpha^2 + b * alpha = budget_w using cancellation-free root.
-    if a_cu > 1e-12:
-        disc = max(0.0, b_mech * b_mech + 4.0 * a_cu * budget_w)
-        alpha = (2.0 * budget_w) / (b_mech + float(np.sqrt(disc)))
-    elif b_mech > 1e-12:
-        alpha = budget_w / b_mech
+    if p_mid > peak_w:
+        if a_cu > 1e-12:
+            disc = max(0.0, b_mech * b_mech + 4.0 * a_cu * budget_w)
+            alpha_tot = (2.0 * budget_w) / (b_mech + float(np.sqrt(disc)))
+        elif b_mech > 1e-12:
+            alpha_tot = budget_w / b_mech
+        else:
+            alpha_tot = 1.0
+        alpha_tot = float(np.clip(alpha_tot * (1.0 - 1e-6), 0.0, 1.0))
     else:
-        alpha = 1.0
-    alpha = float(np.clip(alpha * (1.0 - 1e-6), 0.0, 1.0))
+        alpha_tot = 1.0
 
-    tau_safe = alpha * tau_raw
+    tau_safe = alpha_tot * tau_br
     q_d_safe = q_d_arr.copy()
     tau_d_safe = tau_d_arr.copy()
     pos_ctrl = kp_arr > 1e-8
@@ -296,4 +361,4 @@ def clamp_pd_target_by_total_power(
         winding_resistance_ohm=winding_resistance_ohm,
         efficiency=eff, idle_power_w=idle_w,
     )
-    return q_d_safe, tau_d_safe, alpha, p_before, p_after, True
+    return q_d_safe, tau_d_safe, float(alpha_tot * br_alpha_min), p_before, p_after, True

@@ -171,6 +171,8 @@ class RobotInterfaceImpl(RobotInterface):
         self.power_limit_efficiency = 0.85
         self.power_limit_winding_r: np.ndarray | None = None
         self.power_limit_ct_scale: np.ndarray | None = None
+        self.power_limit_branch_limits_a: dict[str, float] | None = None
+        self.power_limit_bus_volt_v: float = 48.0
         self.power_limit_states: set[FSMStateName] = set()
         self.last_power_limit_stats: Dict[str, Any] = {}
 
@@ -343,6 +345,14 @@ class RobotInterfaceImpl(RobotInterface):
             self.power_limit_ct_scale = pct_arr
         else:
             self.power_limit_ct_scale = None
+        br_raw = pl_cfg.get('branch_current_limits_a')
+        if br_raw is not None:
+            if not isinstance(br_raw, dict) or len(br_raw) == 0:
+                raise ValueError("power_limit.branch_current_limits_a must be a non-empty mapping")
+            self.power_limit_branch_limits_a = {str(k): float(v) for k, v in br_raw.items()}
+        else:
+            self.power_limit_branch_limits_a = None
+        self.power_limit_bus_volt_v = float(pl_cfg.get('bus_voltage_v', 48.0))
         pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP', 'SCALEBFM'])
         self.power_limit_states = {state_map[name] for name in pl_state_names if name in state_map}
         pl_env = os.environ.get('XMIGCS_POWER_LIMIT')
@@ -1119,6 +1129,8 @@ class RobotInterfaceImpl(RobotInterface):
                 effort_limit=self.effective_effort_limits,
                 q_dot_d=rd.q_dot_d_p_[tail],
                 tau_d=rd.tau_d_p_[tail],
+                branch_current_limits_a=self.power_limit_branch_limits_a,
+                bus_voltage_v=self.power_limit_bus_volt_v,
             )
             rd.q_d_p_[tail] = q_d_safe
             rd.tau_d_p_[tail] = tau_d_safe
@@ -1155,6 +1167,8 @@ class RobotInterfaceImpl(RobotInterface):
                 winding_resistance_ohm=self.power_limit_winding_r,
                 q_dot_d=rd.q_dot_d_p_[tail],
                 tau_d=rd.tau_d_p_[tail],
+                branch_current_limits_a=self.power_limit_branch_limits_a,
+                bus_voltage_v=self.power_limit_bus_volt_v,
             )
             rd.q_d_p_[tail] = q_d_p_new
             rd.tau_d_p_[tail] = tau_d_p_new
