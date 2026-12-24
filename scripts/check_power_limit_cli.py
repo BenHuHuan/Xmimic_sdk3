@@ -314,7 +314,7 @@ def check_telemetry_58col_csv() -> None:
             cols = reader.fieldnames or []
             rows = list(reader)
 
-        assert len(cols) == 58, f"Expected 58 CSV columns, got {len(cols)}"
+        assert len(cols) == 67, f"Expected 67 CSV columns (58 base + 9 sidecar/PICO), got {len(cols)}"
         assert len(rows) == 2
         r0, r1 = rows[0], rows[1]
         assert r0["battery_a"] == "-52.86"
@@ -325,7 +325,153 @@ def check_telemetry_58col_csv() -> None:
         assert r0["pl_active"] == "1" and r0["pl_clipped"] == "1"
         assert r0["pl_alpha"] == "0.5699" and r0["pl_p_before_w"] == "6962.3" and r0["pl_p_after_w"] == "3000.0" and r0["pl_peak_w"] == "3000.0"
         assert r1["pl_active"] == "0" and r1["pl_clipped"] == "0" and r1["pl_alpha"] == ""
-    print("PASS: 58-column blackbox synced_summary.csv & 0.2s flush verified")
+    print("PASS: 67-column blackbox synced_summary.csv & 0.2s flush verified")
+
+
+def check_zero_overhead_sidecar_chunks_and_replay() -> None:
+    import json
+    import urllib.request
+    from common.telemetry_sidecar import MAX_PACKET_BYTES, TelemetrySidecarRX, TelemetrySidecarTX, pack_sidecar_frame, unpack_sidecar_frame
+    from common.telemetry_recorder import RobotTelemetryRecorder, merge_telemetry_chunks
+    from common.telemetry_dashboard import OfflineReplayRecorder, TelemetryDashboardServer
+
+    # 1. Verify binary UDP sidecar size <= 1,280 B (< 1,472 B IPv4 Ethernet MTU) & round-trip parity
+    assert MAX_PACKET_BYTES <= 1280, f"Sidecar packet exceeds Ethernet MTU budget: {MAX_PACKET_BYTES} B"
+    ret_pos = np.arange(14 * 3, dtype=np.float32).reshape(14, 3) * 0.01
+    ret_quat = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+    raw_pos = ret_pos + 0.1
+    raw_quat = ret_quat.copy()
+    vmask = np.ones(14, dtype=bool)
+    vmask[3] = False
+    t_m = time.monotonic_ns()
+    t_w = time.time_ns()
+    pkt = pack_sidecar_frame(
+        tick_seq=7,
+        ctrl_t_mono_ns=t_m,
+        ctrl_t_wall_ns=t_w,
+        fsm_state_name="SCALEBFM",
+        fsm_state_id=9,
+        fsm_ms=1.45,
+        policy_infer_ms=1.02,
+        control_mode=7,
+        cmd_q_d_s=np.linspace(-0.5, 0.5, 29, dtype=np.float32),
+        cmd_q_d_p=np.linspace(-0.4, 0.4, 29, dtype=np.float32),
+        cmd_tau_d_p=np.linspace(-10.0, 10.0, 29, dtype=np.float32),
+        power_limit_stats={
+            "active": True,
+            "clipped": True,
+            "alpha": 0.82,
+            "branch_alpha": 0.91,
+            "p_before_w": 3600.0,
+            "p_after_w": 3000.0,
+            "peak_power_w": 3000.0,
+            "branch_currents_a": {"left_leg": 32.0, "right_leg": 29.0, "waist": 5.0, "left_arm": 4.0, "right_arm": 3.5},
+        },
+        pico_state={
+            "connected": True,
+            "teleop_paused": False,
+            "blend_mode": "enter_live",
+            "blend_u": 0.5,
+            "pico_t_mono_ns": t_m - 4_000_000,
+            "pico_t_wall_ns": t_w - 4_000_000,
+            "pico_age_ms": 4.0,
+            "retarget_ms": 0.66,
+            "ref_pelvis_z": 0.94,
+            "right_a_seq": 3,
+            "valid_mask": vmask,
+            "ret_pos_w": ret_pos,
+            "ret_quat_wxyz": ret_quat,
+            "raw_pos": raw_pos,
+            "raw_quat_wxyz": raw_quat,
+        },
+    )
+    assert len(pkt) <= 1280, f"Packed full PICO sidecar frame too large: {len(pkt)} B"
+    dec = unpack_sidecar_frame(pkt)
+    assert dec is not None and dec["tick_seq"] == 7 and dec["fsm_state_name"] == "SCALEBFM"
+    assert dec["ctrl_t_mono_ns"] == t_m and dec["ctrl_t_wall_ns"] == t_w
+    assert np.allclose(dec["pico_state"]["ret_pos_w"], ret_pos, atol=1e-5)
+    assert dec["pico_state"]["right_a_seq"] == 3 and dec["pico_state"]["valid_mask"][3] is np.bool_(False)
+
+    # 2. Verify live loopback UDP TX -> tick-locked RX -> headless chunked recorder -> crash recovery -> OfflineReplay UI
+    rx = TelemetrySidecarRX(host="127.0.0.1", port=0)
+    rx_port = rx.start()
+    tx = TelemetrySidecarTX(target=f"127.0.0.1:{rx_port}")
+    try:
+        class _DummyLogger:
+            def debug(self, *_a, **_k): pass
+            def info(self, *_a, **_k): pass
+            def warn(self, *_a, **_k): pass
+            def warning(self, *_a, **_k): pass
+            def error(self, *_a, **_k): pass
+
+        class _DummyNode:
+            def get_logger(self): return _DummyLogger()
+            def get_publishers_info_by_topic(self, _t): return []
+            def get_topic_names_and_types(self): return []
+            def create_subscription(self, *_a, **_k): return None
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "chunk_run"
+            rec = RobotTelemetryRecorder(
+                node=_DummyNode(),
+                out_dir=run_dir,
+                enable_recording=True,
+                enable_dashboard=False,  # headless fast path: skips _recent_frames!
+                chunk_frames=3,          # force multiple crash-safe NPZ chunks
+                mode="test_outproc",
+            )
+            with rec._lock:
+                rec._motor_seen[:] = True
+                rec._motor_pos[:] = 0.2
+                rec._motor_curr[:] = 4.5
+                rec._imu_seen = True
+            for k in range(7):
+                tx.emit(
+                    ctrl_t_mono_ns=time.monotonic_ns(),
+                    ctrl_t_wall_ns=time.time_ns(),
+                    fsm_state_name="SCALEBFM",
+                    fsm_state_id=9,
+                    fsm_ms=1.1,
+                    policy_infer_ms=0.95,
+                    control_mode=7,
+                    cmd_q_d_s=np.full(29, 0.1 * k, dtype=np.float32),
+                    cmd_q_d_p=np.full(29, 0.1 * k, dtype=np.float32),
+                    cmd_tau_d_p=np.full(29, 2.0, dtype=np.float32),
+                    pico_state={"connected": True, "teleop_paused": False, "pico_t_mono_ns": time.monotonic_ns(), "pico_age_ms": 3.2, "retarget_ms": 0.65, "ref_pelvis_z": 0.95, "right_a_seq": 1, "valid_mask": vmask, "ret_pos_w": ret_pos, "ret_quat_wxyz": ret_quat, "raw_pos": raw_pos, "raw_quat_wxyz": raw_quat},
+                )
+                sc = rx.wait_next(timeout_s=0.5)
+                assert sc is not None, f"Tick-locked RX missed packet {k}"
+                rec.record_sync_tick(sidecar=sc)
+            assert len(rec.get_recent_history(10)) == 0, "Headless mode (enable_dashboard=False) should skip UI ring buffer!"
+            time.sleep(0.25)
+            assert (run_dir / "chunks").is_dir() and len(list((run_dir / "chunks").glob("part_*.npz"))) >= 2, "Expected crash-safe chunks on disk before stop()!"
+            rec.stop()
+            assert (run_dir / "synced_telemetry.npz").is_file()
+            with np.load(run_dir / "synced_telemetry.npz", allow_pickle=True) as z:
+                assert len(z["t_mono_ns"]) == 7
+                assert np.all(z["ctrl_tick_seq"] >= 1)
+                assert float(np.nanmax(np.abs(z["ctrl_skew_ms"]))) < 20.0
+                assert z["pico_ret_pos_w"].shape == (7, 14, 3)
+                assert z["pico_raw_pos"].shape == (7, 14, 3)
+                assert z["cmd_q_d_s"].shape == (7, 29)
+
+            # 3. Verify OfflineReplayRecorder + WandB/TB smoothing controls in served HTML
+            replay = OfflineReplayRecorder(run_dir)
+            assert replay.total_frames == 7
+            srv = TelemetryDashboardServer(replay, host="127.0.0.1", port=0)
+            url = srv.start()
+            try:
+                no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                html = no_proxy.open(f"{url}/", timeout=2.0).read().decode("utf-8")
+                assert "smoothSlider" in html and "despikeHampel" in html and "rawToggle" in html
+                snap = json.loads(no_proxy.open(f"{url}/api/snapshot", timeout=2.0).read().decode("utf-8"))
+                assert snap["snapshot"]["is_replay"] is True and len(snap["history"]) == 7
+            finally:
+                srv.stop()
+    finally:
+        tx.close()
+        rx.stop()
+    print("PASS: zero-overhead UDP sidecar (<=1280B), tick-locked PICO alignment, crash-safe chunks & WandB replay UI verified")
 
 
 if __name__ == "__main__":
@@ -334,4 +480,5 @@ if __name__ == "__main__":
     check_power_math_with_calibrated_ct()
     check_robot_interface_env_and_validation()
     check_telemetry_58col_csv()
+    check_zero_overhead_sidecar_chunks_and_replay()
     print("ALL POWER-LIMIT & BLACKBOX TELEMETRY CHECKS PASSED")

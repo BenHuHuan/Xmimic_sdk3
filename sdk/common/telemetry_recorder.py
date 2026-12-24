@@ -228,12 +228,16 @@ class RobotTelemetryRecorder:
         *,
         out_dir: Optional[Path | str] = None,
         enable_recording: bool = True,
+        enable_dashboard: bool = False,
+        chunk_frames: int = 250,
         mode: str = "readonly_probe",
         max_queue: int = 2048,
     ) -> None:
         self.node = node
         self.mode = str(mode)
         self.enable_recording = bool(enable_recording)
+        self.enable_dashboard = bool(enable_dashboard)
+        self.chunk_frames = max(0, int(chunk_frames))
         self.out_dir = Path(out_dir) if out_dir else default_telemetry_dir(prefix=mode)
         self.start_mono_ns = time.monotonic_ns()
         self.start_wall_ns = time.time_ns()
@@ -313,6 +317,10 @@ class RobotTelemetryRecorder:
         self._stop_ev = threading.Event()
         self._writer_thread: Optional[threading.Thread] = None
         self._records: List[Dict[str, Any]] = []
+        self._chunk_files: List[Path] = []
+        self._chunk_idx: int = 0
+        self._last_ctrl_summary: Optional[Dict[str, Any]] = None
+        self._last_pico_summary: Optional[Dict[str, Any]] = None
         self._recent_lock = threading.Lock()
         self._recent_frames: List[Dict[str, Any]] = []
         self._recent_seq: int = 0
@@ -546,14 +554,44 @@ class RobotTelemetryRecorder:
         policy_infer_ms: float = 0.0,
         control_mode: int = -1,
         power_limit_stats: Optional[Dict[str, Any]] = None,
+        sidecar: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Capture one timestamp-synchronized frame across ALL sensors and optional control targets.
+        """Capture one timestamp-synchronized frame across ALL sensors, commands & PICO teleop.
 
-        Designed to run in <0.05 ms on the 50 Hz control thread (all disk I/O is offloaded).
+        When `enable_dashboard=False` (default headless blackbox mode), skips constructing the
+        UI plot dictionary to minimize CPU/GC load.
         """
         t_mono_ns = time.monotonic_ns()
         t_wall_ns = time.time_ns()
         t_rel_s = (t_mono_ns - self.start_mono_ns) * 1e-9
+
+        sc = sidecar or {}
+        if sidecar is not None:
+            if "fsm_state_name" in sc and fsm_state_name == "READ_ONLY":
+                fsm_state_name = str(sc["fsm_state_name"])
+            if "fsm_state_id" in sc and fsm_state_id == -1:
+                fsm_state_id = int(sc["fsm_state_id"])
+            if "fsm_ms" in sc and fsm_ms == 0.0:
+                fsm_ms = float(sc["fsm_ms"])
+            if "policy_infer_ms" in sc and policy_infer_ms == 0.0:
+                policy_infer_ms = float(sc["policy_infer_ms"])
+            if "control_mode" in sc and control_mode == -1:
+                control_mode = int(sc["control_mode"])
+            if power_limit_stats is None and sc.get("power_limit_stats"):
+                power_limit_stats = sc["power_limit_stats"]
+
+        ctrl_tick_seq = int(sc.get("tick_seq", 0))
+        ctrl_t_mono_ns = int(sc.get("ctrl_t_mono_ns", 0))
+        ctrl_t_wall_ns = int(sc.get("ctrl_t_wall_ns", 0))
+        rx_mono_ns = int(sc.get("rx_mono_ns", 0))
+        if ctrl_t_mono_ns > 0 and abs(t_mono_ns - ctrl_t_mono_ns) < 60_000_000_000:
+            # Same-host monotonic clock: exact control-to-sensor skew in ms
+            ctrl_skew_ms = (t_mono_ns - ctrl_t_mono_ns) * 1e-6
+        elif rx_mono_ns > 0:
+            # Cross-host sidecar (e.g. Thor -> laptop): local reception age in ms
+            ctrl_skew_ms = (t_mono_ns - rx_mono_ns) * 1e-6
+        else:
+            ctrl_skew_ms = float("nan")
 
         with self._lock:
             seen = self._motor_seen.copy()
@@ -609,11 +647,71 @@ class RobotTelemetryRecorder:
                 cmd_tau_d_p[:] = np.asarray(robot_data.tau_d_p_[6:35], dtype=np.float64)
             except Exception:
                 pass
+        elif "cmd_q_d_s" in sc:
+            try:
+                cmd_q_d_s[:] = np.asarray(sc["cmd_q_d_s"], dtype=np.float64).reshape(29)
+                cmd_q_d_p[:] = np.asarray(sc["cmd_q_d_p"], dtype=np.float64).reshape(29)
+                cmd_tau_d_p[:] = np.asarray(sc["cmd_tau_d_p"], dtype=np.float64).reshape(29)
+            except Exception:
+                pass
+
+        # Power-limiter structured arrays
+        pl_dict = dict(power_limit_stats) if power_limit_stats else {}
+        pl_active_b = bool(pl_dict.get("active", False))
+        pl_clipped_b = bool(pl_dict.get("clipped", False))
+        pl_alpha_f = float(pl_dict["alpha"]) if pl_dict.get("alpha") is not None else float("nan")
+        pl_br_alpha_f = float(pl_dict["branch_alpha"]) if pl_dict.get("branch_alpha") is not None else float("nan")
+        pl_p_before_f = float(pl_dict["p_before_w"]) if pl_dict.get("p_before_w") is not None else float("nan")
+        pl_p_after_f = float(pl_dict["p_after_w"]) if pl_dict.get("p_after_w") is not None else float("nan")
+        pl_peak_f = float(pl_dict["peak_power_w"]) if pl_dict.get("peak_power_w") is not None else float("nan")
+        pl_br_curr = np.full(5, np.nan, dtype=np.float64)
+        raw_br = pl_dict.get("branch_currents_a")
+        if isinstance(raw_br, dict):
+            for bi, bk in enumerate(("left_leg", "right_leg", "waist", "left_arm", "right_arm")):
+                if raw_br.get(bk) is not None:
+                    pl_br_curr[bi] = float(raw_br[bk])
+        elif raw_br is not None:
+            arr_br = np.asarray(raw_br, dtype=np.float64).ravel()
+            pl_br_curr[: min(5, arr_br.size)] = arr_br[: min(5, arr_br.size)]
+
+        # Optional ScaleBFM + PICO full 14-link & timestamp snapshot
+        ps = sc.get("pico_state") or {}
+        pico_connected = bool(ps.get("connected", False))
+        pico_paused = bool(ps.get("teleop_paused", False))
+        pico_t_mono_ns = int(ps.get("pico_t_mono_ns", 0))
+        pico_t_wall_ns = int(ps.get("pico_t_wall_ns", 0))
+        pico_age_ms = float(ps.get("pico_age_ms", float("nan")))
+        pico_retarget_ms = float(ps.get("retarget_ms", float("nan")))
+        pico_ref_pelvis_z = float(ps.get("ref_pelvis_z", float("nan")))
+        pico_blend_u = float(ps.get("blend_u", float("nan")))
+        pico_right_a_seq = int(ps.get("right_a_seq", 0))
+        pico_valid = np.zeros(14, dtype=bool)
+        if ps.get("valid_mask") is not None:
+            try:
+                pico_valid[:] = np.asarray(ps["valid_mask"], dtype=bool).reshape(14)
+            except Exception:
+                pass
+        pico_ret_pos = np.full((14, 3), np.nan, dtype=np.float32)
+        pico_ret_quat = np.full((14, 4), np.nan, dtype=np.float32)
+        pico_raw_pos = np.full((14, 3), np.nan, dtype=np.float32)
+        pico_raw_quat = np.full((14, 4), np.nan, dtype=np.float32)
+        if ps.get("ret_pos_w") is not None:
+            pico_ret_pos[:] = np.asarray(ps["ret_pos_w"], dtype=np.float32).reshape(14, 3)
+        if ps.get("ret_quat_wxyz") is not None:
+            pico_ret_quat[:] = np.asarray(ps["ret_quat_wxyz"], dtype=np.float32).reshape(14, 4)
+        if ps.get("raw_pos") is not None:
+            pico_raw_pos[:] = np.asarray(ps["raw_pos"], dtype=np.float32).reshape(14, 3)
+        if ps.get("raw_quat_wxyz") is not None:
+            pico_raw_quat[:] = np.asarray(ps["raw_quat_wxyz"], dtype=np.float32).reshape(14, 4)
 
         frame = {
             "t_mono_ns": t_mono_ns,
             "t_wall_ns": t_wall_ns,
             "t_rel_s": t_rel_s,
+            "ctrl_tick_seq": ctrl_tick_seq,
+            "ctrl_t_mono_ns": ctrl_t_mono_ns,
+            "ctrl_t_wall_ns": ctrl_t_wall_ns,
+            "ctrl_skew_ms": ctrl_skew_ms,
             "motor_pos_rad": m_pos,
             "motor_vel_rad_s": m_vel,
             "motor_rpm": m_rpm,
@@ -654,8 +752,55 @@ class RobotTelemetryRecorder:
             "fsm_ms": float(fsm_ms),
             "policy_infer_ms": float(policy_infer_ms),
             "control_mode": int(control_mode),
-            "power_limit_stats": dict(power_limit_stats) if power_limit_stats else {},
+            "power_limit_stats": pl_dict,
+            "pl_active": pl_active_b,
+            "pl_clipped": pl_clipped_b,
+            "pl_alpha": pl_alpha_f,
+            "pl_branch_alpha": pl_br_alpha_f,
+            "pl_p_before_w": pl_p_before_f,
+            "pl_p_after_w": pl_p_after_f,
+            "pl_peak_w": pl_peak_f,
+            "pl_branch_curr_a": pl_br_curr,
+            "pico_connected": pico_connected,
+            "pico_teleop_paused": pico_paused,
+            "pico_t_mono_ns": pico_t_mono_ns,
+            "pico_t_wall_ns": pico_t_wall_ns,
+            "pico_age_ms": pico_age_ms,
+            "pico_retarget_ms": pico_retarget_ms,
+            "pico_ref_pelvis_z": pico_ref_pelvis_z,
+            "pico_blend_u": pico_blend_u,
+            "pico_right_a_seq": pico_right_a_seq,
+            "pico_valid_mask": pico_valid,
+            "pico_ret_pos_w": pico_ret_pos,
+            "pico_ret_quat_wxyz": pico_ret_quat,
+            "pico_raw_pos": pico_raw_pos,
+            "pico_raw_quat_wxyz": pico_raw_quat,
         }
+
+        if ctrl_tick_seq > 0 or fsm_state_id >= 0:
+            self._last_ctrl_summary = {
+                "tick_seq": ctrl_tick_seq,
+                "fsm_state": str(fsm_state_name),
+                "fsm_state_id": int(fsm_state_id),
+                "control_mode": int(control_mode),
+                "fsm_ms": round(float(fsm_ms), 2),
+                "policy_infer_ms": round(float(policy_infer_ms), 2),
+                "ctrl_skew_ms": round(float(ctrl_skew_ms), 2) if math.isfinite(ctrl_skew_ms) else None,
+                "pl_p_before_w": round(pl_p_before_f, 1) if math.isfinite(pl_p_before_f) else None,
+                "pl_p_after_w": round(pl_p_after_f, 1) if math.isfinite(pl_p_after_f) else None,
+                "pl_alpha": round(pl_alpha_f, 4) if math.isfinite(pl_alpha_f) else None,
+            }
+        if ps:
+            self._last_pico_summary = {
+                "connected": pico_connected,
+                "teleop_paused": pico_paused,
+                "blend_mode": str(ps.get("blend_mode", "")),
+                "pico_age_ms": round(pico_age_ms, 2) if math.isfinite(pico_age_ms) else None,
+                "retarget_ms": round(pico_retarget_ms, 2) if math.isfinite(pico_retarget_ms) else None,
+                "ref_pelvis_z": round(pico_ref_pelvis_z, 3) if math.isfinite(pico_ref_pelvis_z) else None,
+                "right_a_seq": pico_right_a_seq,
+                "valid_links": int(np.count_nonzero(pico_valid)),
+            }
 
         if self.enable_recording and not self._stopped:
             try:
@@ -663,7 +808,10 @@ class RobotTelemetryRecorder:
             except queue.Full:
                 self._dropped_ticks += 1
 
-        # Compact live plot point for optional web dashboard (O(1), bounded to 300 frames)
+        if not self.enable_dashboard:
+            return frame
+
+        # Compact live plot point for optional web dashboard (only constructed when UI enabled)
         q = frame["imu_quat_wxyz"]
         eul = frame["imu_euler_rad"]
         ank = frame["ankle_serial_pos_rad"]
@@ -677,6 +825,10 @@ class RobotTelemetryRecorder:
             "fsm": frame["fsm_state_name"],
             "fsm_ms": round(float(fsm_ms), 2),
             "infer_ms": round(float(policy_infer_ms), 2),
+            "ctrl_skew": round(float(ctrl_skew_ms), 2) if math.isfinite(ctrl_skew_ms) else None,
+            "pico_age": round(float(pico_age_ms), 2) if math.isfinite(pico_age_ms) else None,
+            "pico_z": round(float(pico_ref_pelvis_z), 3) if math.isfinite(pico_ref_pelvis_z) else None,
+            "pl_w": round(float(pl_p_after_f), 1) if math.isfinite(pl_p_after_f) else None,
             "roll": round(math.degrees(float(eul[0])), 2),
             "pitch": round(math.degrees(float(eul[1])), 2),
             "yaw": round(math.degrees(float(eul[2])), 2),
@@ -782,6 +934,15 @@ class RobotTelemetryRecorder:
                 "pl_p_after_w",
                 "pl_peak_w",
                 "x86_temp_c",
+                "ctrl_tick_seq",
+                "ctrl_skew_ms",
+                "pico_connected",
+                "pico_teleop_paused",
+                "pico_age_ms",
+                "pico_retarget_ms",
+                "pico_ref_pelvis_z",
+                "pico_right_a_seq",
+                "pl_branch_alpha",
             ]
         )
         self._writer_thread = threading.Thread(target=self._writer_loop, name="xmimic-telemetry-writer", daemon=True)
@@ -901,8 +1062,111 @@ class RobotTelemetryRecorder:
                 pl_p_after,
                 pl_peak,
                 f"{f['x86_temp_c']:.2f}" if math.isfinite(f["x86_temp_c"]) else "",
+                str(int(f.get("ctrl_tick_seq", 0))),
+                _fmt_f(float(f.get("ctrl_skew_ms", float("nan"))), 2),
+                "1" if f.get("pico_connected") else "0",
+                "1" if f.get("pico_teleop_paused") else "0",
+                _fmt_f(float(f.get("pico_age_ms", float("nan"))), 2),
+                _fmt_f(float(f.get("pico_retarget_ms", float("nan"))), 2),
+                _fmt_f(float(f.get("pico_ref_pelvis_z", float("nan"))), 3),
+                str(int(f.get("pico_right_a_seq", 0))),
+                _fmt_pl(pl, "branch_alpha", 4),
             ]
         )
+
+    @staticmethod
+    def _pack_records_to_arrays(records: List[Dict[str, Any]]) -> Dict[str, np.ndarray]:
+        arrays: Dict[str, np.ndarray] = {}
+        scalar_keys = (
+            "t_mono_ns",
+            "t_wall_ns",
+            "t_rel_s",
+            "ctrl_tick_seq",
+            "ctrl_t_mono_ns",
+            "ctrl_t_wall_ns",
+            "ctrl_skew_ms",
+            "imu_error",
+            "x86_temp_c",
+            "fsm_state_id",
+            "fsm_ms",
+            "policy_infer_ms",
+            "control_mode",
+            "ankle_fk_ok",
+            "pl_active",
+            "pl_clipped",
+            "pl_alpha",
+            "pl_branch_alpha",
+            "pl_p_before_w",
+            "pl_p_after_w",
+            "pl_peak_w",
+            "pico_connected",
+            "pico_teleop_paused",
+            "pico_t_mono_ns",
+            "pico_t_wall_ns",
+            "pico_age_ms",
+            "pico_retarget_ms",
+            "pico_ref_pelvis_z",
+            "pico_blend_u",
+            "pico_right_a_seq",
+        )
+        vec_keys = (
+            "motor_pos_rad",
+            "motor_vel_rad_s",
+            "motor_rpm",
+            "motor_current_a",
+            "motor_temp_c",
+            "motor_mos_temp_c",
+            "motor_error",
+            "ankle_serial_pos_rad",
+            "ankle_serial_vel_rad_s",
+            "ankle_serial_tau_nm",
+            "imu_quat_wxyz",
+            "imu_euler_rad",
+            "imu_ang_vel_rad_s",
+            "imu_lin_acc_m_s2",
+            "livox_ang_vel_rad_s",
+            "livox_lin_acc_g",
+            "odom_pos_xyz",
+            "odom_quat_wxyz",
+            "odom_lin_vel_xyz",
+            "odom_ang_vel_xyz",
+            "battery",
+            "power_board",
+            "power_board_temps_c",
+            "power_keys",
+            "sbus_sticks",
+            "sbus_buttons",
+            "channel_ros_stamp_ns",
+            "channel_recv_mono_ns",
+            "channel_age_ms",
+            "cmd_q_d_s",
+            "cmd_q_d_p",
+            "cmd_tau_d_p",
+            "pl_branch_curr_a",
+            "pico_valid_mask",
+            "pico_ret_pos_w",
+            "pico_ret_quat_wxyz",
+            "pico_raw_pos",
+            "pico_raw_quat_wxyz",
+        )
+        for k in scalar_keys:
+            arrays[k] = np.asarray([r[k] for r in records])
+        for k in vec_keys:
+            arrays[k] = np.stack([r[k] for r in records], axis=0)
+        arrays["fsm_state_name"] = np.asarray([r["fsm_state_name"] for r in records], dtype=object)
+        return arrays
+
+    def _flush_chunk(self) -> None:
+        if not self._records:
+            return
+        chunk_dir = self.out_dir / "chunks"
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        chunk_path = chunk_dir / f"part_{self._chunk_idx:05d}.npz"
+        arrays = self._pack_records_to_arrays(self._records)
+        np.savez(chunk_path, **arrays)
+        self._chunk_files.append(chunk_path)
+        self._chunk_idx += 1
+        self._records.clear()
 
     def _writer_loop(self) -> None:
         last_flush = time.monotonic()
@@ -920,6 +1184,11 @@ class RobotTelemetryRecorder:
             self._write_csv_row(frame)
             self._recorded_ticks += 1
             dirty = True
+            if self.chunk_frames > 0 and len(self._records) >= self.chunk_frames:
+                try:
+                    self._flush_chunk()
+                except Exception:
+                    pass
             now = time.monotonic()
             if now - last_flush >= 0.2 and self._csv_file is not None:
                 self._csv_file.flush()
@@ -1127,6 +1396,8 @@ class RobotTelemetryRecorder:
             "sbus": sbus,
             "x86_temp_c": x86_temp,
             "alarms": alarms,
+            "ctrl_state": self._last_ctrl_summary,
+            "pico_teleop": self._last_pico_summary,
         }
 
     def stop(self) -> Optional[Path]:
@@ -1150,60 +1421,70 @@ class RobotTelemetryRecorder:
             return None
 
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        if self._records:
-            arrays: Dict[str, np.ndarray] = {}
-            scalar_keys = ("t_mono_ns", "t_wall_ns", "t_rel_s", "imu_error", "x86_temp_c", "fsm_state_id", "fsm_ms", "policy_infer_ms", "control_mode", "ankle_fk_ok")
-            vec_keys = (
-                "motor_pos_rad",
-                "motor_vel_rad_s",
-                "motor_rpm",
-                "motor_current_a",
-                "motor_temp_c",
-                "motor_mos_temp_c",
-                "motor_error",
-                "ankle_serial_pos_rad",
-                "ankle_serial_vel_rad_s",
-                "ankle_serial_tau_nm",
-                "imu_quat_wxyz",
-                "imu_euler_rad",
-                "imu_ang_vel_rad_s",
-                "imu_lin_acc_m_s2",
-                "livox_ang_vel_rad_s",
-                "livox_lin_acc_g",
-                "odom_pos_xyz",
-                "odom_quat_wxyz",
-                "odom_lin_vel_xyz",
-                "odom_ang_vel_xyz",
-                "battery",
-                "power_board",
-                "power_board_temps_c",
-                "power_keys",
-                "sbus_sticks",
-                "sbus_buttons",
-                "channel_ros_stamp_ns",
-                "channel_recv_mono_ns",
-                "channel_age_ms",
-                "cmd_q_d_s",
-                "cmd_q_d_p",
-                "cmd_tau_d_p",
-            )
-            for k in scalar_keys:
-                arrays[k] = np.asarray([r[k] for r in self._records])
-            for k in vec_keys:
-                arrays[k] = np.stack([r[k] for r in self._records], axis=0)
-            arrays["fsm_state_name"] = np.asarray([r["fsm_state_name"] for r in self._records], dtype=object)
+        has_npz = False
+        if self._chunk_files:
+            if self._records:
+                self._flush_chunk()
+            merged = merge_telemetry_chunks(self.out_dir, cleanup_chunks=True)
+            has_npz = merged is not None
+        elif self._records:
+            arrays = self._pack_records_to_arrays(self._records)
             arrays["motor_can_ids"] = np.asarray([cid for cid, _, _ in MOTOR_CATALOG], dtype=np.int32)
             arrays["motor_names"] = np.asarray([name for _, name, _ in MOTOR_CATALOG], dtype=object)
             arrays["sync_channel_names"] = np.asarray(SYNC_CHANNELS, dtype=object)
             np.savez_compressed(self.out_dir / "synced_telemetry.npz", **arrays)
+            self._records.clear()
+            has_npz = True
 
         meta = self.snapshot_summary()
         meta["motor_catalog"] = [{"slot": i, "id": c, "name": n, "group": g} for i, (c, n, g) in enumerate(MOTOR_CATALOG)]
         meta["sync_channels"] = list(SYNC_CHANNELS)
         meta["files"] = {
-            "npz": "synced_telemetry.npz" if self._records else None,
+            "npz": "synced_telemetry.npz" if has_npz else None,
             "csv": "synced_summary.csv",
             "meta": "meta.json",
         }
         (self.out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         return self.out_dir
+
+
+def merge_telemetry_chunks(run_dir: Path | str, *, cleanup_chunks: bool = False) -> Optional[Path]:
+    """Merge crash-safe `chunks/part_*.npz` slices into a single `synced_telemetry.npz`."""
+    rdir = Path(run_dir)
+    cdir = rdir / "chunks"
+    if not cdir.is_dir():
+        npz_p = rdir / "synced_telemetry.npz"
+        return npz_p if npz_p.is_file() else None
+    parts = sorted(cdir.glob("part_*.npz"))
+    if not parts:
+        npz_p = rdir / "synced_telemetry.npz"
+        return npz_p if npz_p.is_file() else None
+    loaded = []
+    for p in parts:
+        try:
+            with np.load(p, allow_pickle=True) as z:
+                loaded.append({k: z[k] for k in z.files})
+        except Exception:
+            continue
+    if not loaded:
+        return None
+    keys = list(loaded[0].keys())
+    merged: Dict[str, np.ndarray] = {}
+    for k in keys:
+        merged[k] = np.concatenate([d[k] for d in loaded if k in d], axis=0)
+    merged["motor_can_ids"] = np.asarray([cid for cid, _, _ in MOTOR_CATALOG], dtype=np.int32)
+    merged["motor_names"] = np.asarray([name for _, name, _ in MOTOR_CATALOG], dtype=object)
+    merged["sync_channel_names"] = np.asarray(SYNC_CHANNELS, dtype=object)
+    out_npz = rdir / "synced_telemetry.npz"
+    np.savez_compressed(out_npz, **merged)
+    if cleanup_chunks:
+        for p in parts:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        try:
+            cdir.rmdir()
+        except OSError:
+            pass
+    return out_npz

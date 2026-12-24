@@ -34,6 +34,22 @@
 
 ---
 
+## What's New (2026-12): Zero-Interference Blackbox, PICO Sync & WandB/TB Smoothing UI
+
+| Update | What Changed | Key Files |
+| :--- | :--- | :--- |
+| **Zero-Interference Out-of-Process Telemetry** | Hardware runs now default to `--telemetry outproc` (isolated OS process & GIL on spare CPU 4): the 50 Hz control process runs **zero** in-process ROS telemetry subscriptions and **zero** web UI, emitting only a `~15 µs`, `<= 1,280 B` non-blocking UDP sidecar frame (`:9770`) per tick. | `sdk/common/telemetry_sidecar.py`, `sdk/rl_control_node.py`, `scripts/run_thor_scalebfm.sh` |
+| **Strict Multi-Clock & PICO 14-Link Alignment** | Tick-locked out-of-process recording aligns `t_mono_ns`, `ctrl_t_mono_ns` (`ctrl_skew_ms < 0.5 ms`), `pico_t_mono_ns` (`pico_age_ms`), and all 11 raw ROS `channel_ros_stamp_ns` timestamps, capturing 31 motors, 29-DoF commands, power-limit stats, and full **ScaleBFM + PICO 14-link raw & retargeted poses** (`67`-col CSV + crash-safe `5 s` NPZ chunks). | `sdk/common/telemetry_recorder.py`, `scripts/robot_telemetry_probe.py`, `sdk/teleop/xrobotoolkit_pico.py` |
+| **Default-OFF Hardware UI + CLI Opt-In & Replay** | Interactive Web Cockpit is **OFF by default on hardware** (headless fast path skips UI plot-dict construction). Enable live via `--dashboard` (hosted inside the isolated recorder process, never inside the control process) or inspect any saved run offline with `./xrobot3 replay <run_dir>`. | `cli.py`, `scripts/robot_telemetry_probe.py` |
+| **WandB / TensorBoard Dual-Layer Smoothing** | Web Cockpit oscilloscope now provides an interactive **EMA smoothing slider (`0.00–0.98`)**, **Hampel MAD despike toggle**, and **Show Raw backdrop toggle** (`alpha=0.24` faded raw spikes underneath + crisp solid smoothed curve on top + side-by-side hover readout), plus a new `PICO/Power` plot mode. | `sdk/common/telemetry_dashboard.py` |
+
+<div align="center">
+  <img src="docs/assets/onboard_telemetry_architecture.png" alt="Zero-Interference Onboard Teleop and Blackbox Architecture" />
+  <br /><sub><b>Zero-Interference Onboard Architecture</b> — Hard CPU isolation across <code>node1</code> (<code>1-4</code> PICO, <code>6-9</code> RT-99 <code>body_control</code>) and Jetson AGX Thor (<code>6-8,10-12</code> 50 Hz control + <code>15 µs</code> UDP <code>:9770</code> sidecar → isolated <code>CPU 4</code> tick-locked blackbox &amp; opt-in/offline UI).</sub>
+</div>
+
+---
+
 ## Core Capabilities
 
 | Subsystem | Highlights | Key Entry / Module |
@@ -134,13 +150,13 @@ Tiangong 3's left and right ankles are **closed-chain 2-DoF parallel mechanisms*
 
 ## Research Telemetry & Visualizers
 
-Xmimic SDK3 follows a **Data-First Architecture**: every run of `rl_control_node.py` (hardware/sim), `scripts/robot_telemetry_probe.py`, and `scripts/scalebfm_hil_sim.py` **automatically saves 50 Hz monotonic-clock-synchronized numerical logs to `output/<run>/` by default** — independent of whether any UI is open.
+Xmimic SDK3 follows a **Zero-Interference, Data-First Architecture**: on real hardware, the 50 Hz control process (`rl_control_node.py`) defaults to **`--telemetry outproc`** — running **zero** in-process telemetry ROS subscriptions and **zero** web UI. Instead, it emits a single `~15 µs` non-blocking binary UDP sidecar packet (`<= 1,280 B`, `< 1,472 B` MTU, zero fragmentation) on `127.0.0.1:9770` at the end of every tick. An isolated read-only blackbox process (`scripts/robot_telemetry_probe.py`, pinned to spare CPU `4` on Thor) wakes tick-locked on each packet (`ctrl_skew_ms < 0.5 ms`), aligns all hardware sensors + controller commands + ScaleBFM/PICO poses, and flushes crash-safe `5 s` NPZ chunks + `67`-column CSV in constant `O(1)` RAM.
 
-### 1. Default Saved Datasets (Ready for Papers & Secondary Analysis)
+### 1. Default Saved Datasets (Strict Multi-Clock Alignment + Full PICO Capture)
 
-| Run Type | Default Files Saved (`output/<run>/`) | Key Signals Included |
+| Run Type | Default Files Saved (`output/<run>/`) | Key Signals & Aligned Clocks Included |
 | :--- | :--- | :--- |
-| **Control / Hardware / Probe** | `synced_telemetry.npz`<br>`synced_summary.csv` *(58 cols, `0.2 s` flush)*<br>`meta.json` | 31 motors (`pos`, `vel`, `rpm`, `curr`, `temp`, `mos`, `err`), IMU (`quat`, `euler`, `gyro`, `acc`), parallel ankles, SLAM pose, 6-branch power board (`branch_*_a`, `battery_a`), per-tick `top1`/`top2` peak-current motors, power-limiter state (`pl_active`, `pl_clipped`, `pl_alpha`, `pl_p_before_w`, `pl_p_after_w`, `pl_peak_w`), SBUS, per-topic `age_ms` & raw `ros_stamp_ns`, SDK commands (`fsm_state_name`, `cmd_q_d_s`, `cmd_tau_d_p`, `policy_infer_ms`) |
+| **Hardware / Out-of-Process Blackbox** | `synced_telemetry.npz` *(auto-merged from crash-safe `5 s` `chunks/`)*<br>`synced_summary.csv` *(67 cols, `0.2 s` flush)*<br>`meta.json` | **Aligned Timestamps**: `t_mono_ns`, `t_wall_ns`, `ctrl_t_mono_ns`, `ctrl_skew_ms`, `pico_t_mono_ns`, `pico_age_ms`, 11× raw `channel_ros_stamp_ns` & `channel_age_ms`<br>**Hardware**: 31 motors (`pos`, `vel`, `rpm`, `curr`, `temp`, `mos`, `err`), IMU, parallel ankles, SLAM, 6-branch power board, battery, SBUS, alarms<br>**Control & Power**: `fsm_state_name`, `fsm_ms`, `policy_infer_ms`, `cmd_q_d_s/p[29]`, `cmd_tau_d_p[29]`, `pl_alpha`, `pl_branch_alpha`, `pl_p_before_w`, `pl_p_after_w`, `pl_branch_curr_a[5]`<br>**ScaleBFM + PICO**: `pico_connected`, `pico_teleop_paused`, `pico_retarget_ms`, `pico_ref_pelvis_z`, `pico_right_a_seq`, full `14`-link `pico_raw_pos/quat` & `pico_ret_pos_w/quat` |
 | **ScaleBFM HIL Simulation** | `hil_telemetry.npz`<br>`hil_summary.csv`<br>`hil_summary.json` | `t_s`, `q_obs_29`, `qd_obs_29`, `q_des_29`, `tau_cmd_29`, `ankle_parallel_cmd_4`, `pelvis_quat_wxyz`, `tilt_deg`, `policy_step_ms`, `ankle_us`, `joint_names_29` |
 
 ```python
@@ -148,27 +164,41 @@ Xmimic SDK3 follows a **Data-First Architecture**: every run of `rl_control_node
 import sys; sys.path.insert(0, "sdk")
 from common.telemetry_dataset import load_telemetry_run
 
-run = load_telemetry_run("output/20261211_181100_scalebfm_hil")
+run = load_telemetry_run("output/telemetry/20261224_174615_thor_hw")
 print(run.research_metrics())      # effective_hz, dt_jitter_ms, tilt_deg_p95, joint_tracking_rmse_rad, energy_wh, ...
 knee = run.motor_series("l_knee")  # synchronized 1D NumPy arrays: t_s, pos_rad, rpm, current_a, mos_temp_c, cmd_q_d_s
 ```
 
-### 2. Launching the Decoupled Read-Only Visualizers
+### 2. Opt-In Live Dashboard, Offline Replay & WandB/TensorBoard Smoothing
+
+On real hardware, the interactive web page is **OFF by default** (zero UI CPU/memory overhead during flight). Enable it on demand via CLI or replay any saved run offline on your laptop with zero ROS 2 required:
 
 ```bash
-# Start read-only onboard telemetry probe + Swiss Web Cockpit (:8766)
-python3 scripts/robot_telemetry_probe.py --web --port 8766
+# Hardware default: silent out-of-process blackbox on spare CPU 4 (Web UI OFF)
+./xrobot3 run --interface <NIC> --profile scalebfm_thor --telemetry-cpu 4
 
-# Launch Claude-Code Dark Terminal TUI over Ethernet or Wi-Fi (no ROS 2 needed on laptop)
-python3 scripts/telemetry_tui.py --url http://192.168.41.1:8766 --hz 5
+# Opt-in live Web UI on hardware (runs inside the isolated blackbox process, NEVER in the 50 Hz control loop)
+./xrobot3 run --interface <NIC> --profile scalebfm_thor --telemetry-cpu 4 --dashboard --dashboard-port 8766
+ssh -t nvidia@192.168.41.2 '~/start_scalebfm.sh --dashboard'
 
-# Inspect any saved .npz log offline in TUI or dump JSON research metrics
-python3 scripts/telemetry_tui.py --replay output/<run_dir>
-python3 scripts/telemetry_tui.py --metrics output/<run_dir>
+# Offload recording completely to your wired laptop (zero recorder CPU on Thor)
+./xrobot3 run --interface <NIC> --profile scalebfm_thor --telemetry-target 192.168.41.4:9770
+
+# Offline interactive Web UI replay on laptop (auto-recovers crashed chunks/, zero ROS 2 needed)
+./xrobot3 replay output/telemetry/<run_dir> --port 8766
+
+# Claude-Code Dark Terminal TUI over Ethernet or Wi-Fi (live or offline)
+python3 scripts/telemetry_tui.py --url http://192.168.41.2:8766 --hz 5
+python3 scripts/telemetry_tui.py --replay output/telemetry/<run_dir>
 ```
 
-- **Web Cockpit (`sdk/common/telemetry_dashboard.py`)**: Warm Braun/Swiss studio theme (1-click `SWISS / DARK`), sculpted 31-DoF capsule CAD twin mapped to all 14 mechanical joint sockets, Braun watch-dial attitude & ankles, 8-trace X-timestamp/Y-value oscilloscope with hover crosshair, 4-mode multi-channel plot, wireless `.npz/.csv` backhaul, and 5 lossless views (`1-5`).
-- **Terminal TUI (`sdk/common/telemetry_tui.py`)**: Claude-Code high-contrast dark theme, clean 14-node connected skeleton (aggregates all 31 motors by worst fault/heat/load), 2×4 Unicode Braille coordinate-axis multi-trace plotter (`[c]` trace presets, `[n]` norm/raw, `[b]` dot fallback, `[j/k]` joint cycle), zero external pip dependencies.
+<div align="center">
+  <img src="docs/assets/wandb_smoothing_preview.png" alt="WandB / TensorBoard Dual-Layer Smoothing and Hampel Despike Preview" />
+  <br /><sub><b>WandB / TensorBoard-Style Dual-Layer Smoothing</b> — Adjust the interactive <code>EMA</code> slider (<code>0.00–0.98</code>) and toggle <code>Despike (Hampel)</code> + <code>Show Raw</code> to inspect a crisp denoised trend on top of the translucent unedited raw trace (with side-by-side <code>Smoothed vs Raw</code> hover readout).</sub>
+</div>
+
+- **Web Cockpit (`sdk/common/telemetry_dashboard.py`)**: Warm Braun/Swiss studio theme (`SWISS / DARK`), 14-hub 31-DoF capsule CAD twin, Braun attitude & ankle dials, **WandB/TensorBoard-style dual-layer raw + Hampel-despiked bias-corrected EMA oscilloscope**, `5`-mode secondary plotter (including `PICO/Power` sync skew, PICO age, power & pelvis Z), wireless `.npz/.csv` backhaul, and zero-ROS offline replay (`./xrobot3 replay`).
+- **Terminal TUI (`sdk/common/telemetry_tui.py`)**: Claude-Code high-contrast dark theme, 14-node connected skeleton, 2×4 Unicode Braille multi-trace plotter, zero external pip dependencies.
 
 ---
 
@@ -228,7 +258,8 @@ See [docs/POWER_LIMIT_HARDWARE_VALIDATION.md](docs/POWER_LIMIT_HARDWARE_VALIDATI
 
 | Command | Purpose |
 | :--- | :--- |
-| `./xrobot3 run` | Launch sim (`--interface lo`), ScaleBFM HIL (`--profile scalebfm --hil auto`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`); supports `--power-limit <W\|off>` |
+| `./xrobot3 run` | Launch sim (`--interface lo`), ScaleBFM HIL (`--profile scalebfm --hil auto`), wired offboard (`--interface NIC`), or SSH onboard (`--host USER@ROBOT`); supports `--power-limit`, `--torque-limit-scale`, `--telemetry {auto,outproc,inproc,off}`, `--dashboard` *(OFF by default on hardware)*, `--telemetry-target`, `--telemetry-cpu` |
+| `./xrobot3 replay <dir>` | Launch zero-ROS offline interactive Web Cockpit (`--host`, `--port`) with WandB/TB dual-layer smoothing & automatic crashed-chunk recovery |
 | `./xrobot3 check` | Verify Python env, ROS 2 msgs, torque limiter, and 29-DoF ONNX / `deploy.json` / URDF contracts |
 | `./xrobot3 diagnose` | Inspect ROS 2, GPU power/thermals, DDS NICs, MuJoCo, and optional RaiSim (`--json`, `--strict-raisim`) |
 | `./xrobot3 interfaces` | List local IPv4 interfaces for FastRTPS DDS |

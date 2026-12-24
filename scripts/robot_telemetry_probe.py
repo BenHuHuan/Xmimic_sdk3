@@ -161,8 +161,32 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8766, help="Web dashboard TCP port (default 8766)")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for synchronized telemetry")
     parser.add_argument("--no-record", action="store_true", help="Disable saving synced npz/csv/meta files")
+    parser.add_argument("--chunk-frames", type=int, default=250, help="Flush crash-safe NPZ chunk every N ticks (default 250 = 5s @ 50Hz; 0 disables chunking)")
+    parser.add_argument("--sidecar-port", type=int, default=9770, help="UDP port for zero-overhead control+PICO sidecar frames (default 9770; 0 disables)")
+    parser.add_argument("--sidecar-host", type=str, default="0.0.0.0", help="UDP bind host for control+PICO sidecar (default 0.0.0.0)")
+    parser.add_argument("--replay", type=Path, default=None, help="Offline replay mode: serve a saved telemetry run dir in the Web UI (zero ROS 2 required)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary instead of formatted table")
     args = parser.parse_args()
+
+    # Offline Web Replay mode (zero ROS 2 required; auto-recovers crashed chunks/)
+    if args.replay is not None:
+        from common.telemetry_dashboard import OfflineReplayRecorder, TelemetryDashboardServer
+        replay_rec = OfflineReplayRecorder(args.replay)
+        dash = TelemetryDashboardServer(replay_rec, host=args.host, port=args.port, stream_hz=2.0)
+        url = dash.start()
+        print(
+            f"[Telemetry Replay UI] Serving {replay_rec.out_dir} ({replay_rec.total_frames} frames, "
+            f"{replay_rec.duration_s:.1f}s) -> {url}  (Ctrl+C to stop)",
+            flush=True,
+        )
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            dash.stop()
+        return 0
 
     import threading
     import rclpy
@@ -187,14 +211,23 @@ def main() -> int:
 
     recorder = None
     dashboard = None
+    sidecar_rx = None
     try:
         # Wait 0.8s for full DDS endpoint discovery before attaching QoS-matched subscribers
         time.sleep(0.8)
+
+        if int(args.sidecar_port) > 0:
+            from common.telemetry_sidecar import TelemetrySidecarRX
+            sidecar_rx = TelemetrySidecarRX(host=args.sidecar_host, port=int(args.sidecar_port))
+            bound_port = sidecar_rx.start()
+            print(f"[Telemetry] Sidecar RX listening on UDP {args.sidecar_host}:{bound_port} (tick-locked alignment)", flush=True)
 
         recorder = RobotTelemetryRecorder(
             node,
             out_dir=args.out_dir,
             enable_recording=not args.no_record,
+            enable_dashboard=bool(args.dashboard or args.tui),
+            chunk_frames=int(args.chunk_frames),
             mode="readonly_probe",
         )
         if args.dashboard:
@@ -213,13 +246,19 @@ def main() -> int:
             def _tick_worker() -> None:
                 nt = time.monotonic()
                 while not tick_stop.is_set() and rclpy.ok():
+                    sc = sidecar_rx.wait_next(timeout_s=dt) if sidecar_rx is not None else None
+                    if sc is not None:
+                        recorder.record_sync_tick(sidecar=sc)
+                        nt = time.monotonic() + dt
+                        continue
                     now_t = time.monotonic()
                     if now_t >= nt:
-                        recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1)
+                        recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1, sidecar=(sidecar_rx.latest() if sidecar_rx is not None else None))
                         nt += dt
                         if nt < now_t - dt:
                             nt = now_t + dt
-                    time.sleep(min(0.01, max(0.001, nt - time.monotonic())))
+                    if sidecar_rx is None:
+                        time.sleep(min(0.01, max(0.001, nt - time.monotonic())))
 
             tick_thread = threading.Thread(target=_tick_worker, name="xmimic-tui-tick", daemon=True)
             tick_thread.start()
@@ -246,9 +285,19 @@ def main() -> int:
             t_end = time.monotonic() + max(0.5, dur)
 
             while rclpy.ok():
+                # Tick-lock to 50 Hz control sidecar when active (<0.5ms sensor/command alignment);
+                # automatically falls back to internal 50 Hz timer when no controller is emitting.
+                sc = sidecar_rx.wait_next(timeout_s=min(0.01, max(0.001, next_tick - time.monotonic()))) if sidecar_rx is not None else None
                 now = time.monotonic()
-                if now >= next_tick:
-                    recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1)
+                if sc is not None:
+                    recorder.record_sync_tick(sidecar=sc)
+                    next_tick = now + dt
+                elif now >= next_tick:
+                    recorder.record_sync_tick(
+                        fsm_state_name="READ_ONLY",
+                        fsm_state_id=-1,
+                        sidecar=(sidecar_rx.latest() if sidecar_rx is not None else None),
+                    )
                     next_tick += dt
                     if next_tick < now - dt:
                         next_tick = now + dt
@@ -264,8 +313,9 @@ def main() -> int:
 
                 if not continuous and now >= t_end:
                     break
-                sleep_s = min(0.01, max(0.001, next_tick - time.monotonic()))
-                time.sleep(sleep_s)
+                if sidecar_rx is None:
+                    sleep_s = min(0.01, max(0.001, next_tick - time.monotonic()))
+                    time.sleep(sleep_s)
     except KeyboardInterrupt:
         pass
     finally:
@@ -273,6 +323,8 @@ def main() -> int:
         import signal
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         spin_stop.set()
+        if sidecar_rx is not None:
+            sidecar_rx.stop()
         if dashboard is not None:
             dashboard.stop()
         saved = recorder.stop() if recorder is not None else None

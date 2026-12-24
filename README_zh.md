@@ -34,6 +34,22 @@
 
 ---
 
+## 本次更新亮点（2026-12）：零干扰真机黑匣子、PICO 全量时间对齐与 WandB/TB 曲线平滑
+
+| 更新模块 | 核心改动说明 | 关键代码入口 |
+| :--- | :--- | :--- |
+| **真机零延迟/零抢占进程外黑匣子** | 真机运行默认启用 `--telemetry outproc`（独立 OS 进程与独立 GIL，绑至空闲核如 Thor CPU 4）：50 Hz 控制进程内**彻底关闭**高频率 ROS 遥测订阅与 Web 服务，仅在每帧末尾发送 1 个 `~15 µs`、`<= 1,280 B`（小于 MTU 不分片）的非阻塞二进制 UDP 旁路快照（`:9770`）。 | `sdk/common/telemetry_sidecar.py`、`sdk/rl_control_node.py`、`scripts/run_thor_scalebfm.sh` |
+| **严格多时钟对齐 + PICO 14-Link 全量落盘** | 独立录包进程由 50 Hz `:9770` 控制快照 **tick-lock 唤醒**（控制-传感器对齐偏差 `ctrl_skew_ms < 0.5 ms`），同步记录 `t_mono_ns`、`ctrl_t_mono_ns`、`pico_t_mono_ns`（`pico_age_ms`）与 11 路底层 ROS `ros_stamp_ns`，并完整落盘 31 电机、29-DoF 控制指令、功率/支路限流与 **ScaleBFM + PICO 14-link 原始/重定向位姿**（67 列 CSV + 每 5 秒防掉电 NPZ 分片）。 | `sdk/common/telemetry_recorder.py`、`scripts/robot_telemetry_probe.py`、`sdk/teleop/xrobotoolkit_pico.py` |
+| **真机交互页默认关闭 · CLI 按需开关与离线回放** | 真机运行默认**静默无头模式**（关闭 Web UI 并跳过每帧 120 字段 UI 绘图 dict 构造）；如需实时看图，可传 `--dashboard`（运行在独立录包进程内，绝不碰控制进程 GIL）；或事后用 `./xrobot3 replay <run_dir>` 零 ROS 2 离线复盘。 | `cli.py`、`scripts/robot_telemetry_probe.py` |
+| **WandB / TensorBoard 风格去毛刺平滑叠加** | Web 驾驶舱示波器新增交互式 **EMA 平滑滑块（`0.00–0.98`）**、**Hampel MAD 去毛刺开关**与 **原始毛刺底图开关**（半透明淡色保留全部原始毛刺，实线前景展示去毛刺平滑曲线，鼠标悬停同步对照平滑值与原始值），并新增 `PICO/功率` 副图视图。 | `sdk/common/telemetry_dashboard.py` |
+
+<div align="center">
+  <img src="docs/assets/onboard_telemetry_architecture.png" alt="零干扰机载遥操作与时间对齐黑匣子架构示意图" />
+  <br /><sub><b>零干扰机载控制、PICO 遥操与时间对齐黑匣子架构图</b> — <code>node1</code>（<code>1-4</code> PICO / <code>6-9</code> RT-99 <code>body_control</code>）与 Jetson AGX Thor（<code>6-8,10-12</code> 50 Hz 主控 + <code>15 µs</code> UDP <code>:9770</code> 旁路 → 独立 <code>CPU 4</code> 锁帧黑匣子与按需/离线 Web UI）严格硬隔离。</sub>
+</div>
+
+---
+
 ## 核心能力一览
 
 | 模块 | 核心特性 | 主要代码入口 |
@@ -134,13 +150,13 @@ bash scripts/setup_mujoco4_dev.sh    # 可选：构建默认 MuJoCo 4.0 (.venv-m
 
 ## 科研级遥测日志与双端可视化
 
-Xmimic SDK3 坚持 **数据优先（Data-First）设计**：无论运行 `rl_control_node.py`（真机/仿真）、`scripts/robot_telemetry_probe.py` 还是 `scripts/scalebfm_hil_sim.py`，系统都会**默认自动将 50 Hz 单调时钟严格对齐的底层数值写入 `output/<run>/`**，不依赖是否打开前端界面。
+Xmimic SDK3 坚持 **零干扰、数据优先（Zero-Interference, Data-First）设计**：真机运行时，50 Hz 控制进程（`rl_control_node.py`）默认采用 **`--telemetry outproc`** 模式——进程内**零额外 ROS 遥测订阅、零 Web UI、零磁盘 I/O**，仅在每帧末尾发送 1 个 `~15 µs` 的非阻塞二进制 UDP 旁路快照（`<= 1,280 B`，不触发 IP 分片）至 `127.0.0.1:9770`。独立只读黑匣子进程（`scripts/robot_telemetry_probe.py`，Thor 默认绑核空闲 `CPU 4`）按控制快照 **tick-lock 唤醒**（`ctrl_skew_ms < 0.5 ms`），严格对齐底层传感器、控制指令与 PICO 遥操位姿，并以恒定 `O(1)` 内存增量写盘（每 5 s 落盘防掉电 NPZ 分片 + 0.2 s 刷盘 67 列 CSV）。
 
-### 1. 默认落盘数据格式（可直接用于论文图表与定量评测）
+### 1. 默认落盘数据格式（多时钟严格对齐 + PICO 全量数据）
 
-| 任务类型 | 默认落盘文件（`output/<run>/`） | 记录的核心同步字段 |
+| 任务类型 | 默认落盘文件（`output/<run>/`） | 记录的核心同步字段与时间戳 |
 | :--- | :--- | :--- |
-| **主控 / 真机 / 只读探针** | `synced_telemetry.npz`<br>`synced_summary.csv` *（58 列，`0.2 s` 落盘）*<br>`meta.json` | 31 电机全量（`pos / vel / rpm / curr / temp / mos / err`）、IMU（四元数/欧拉角/角速度/加速度）、并联踝串联态、SLAM 位姿、6 支路电源板（`branch_*_a`、`battery_a`）、逐帧 `top1`/`top2` 电流峰值电机、功率限幅黑匣子（`pl_active / pl_clipped / pl_alpha / pl_p_before_w / pl_p_after_w / pl_peak_w`）、SBUS、各通道 `age_ms` 与原始 `ros_stamp_ns`、SDK 控制目标（`fsm_state_name / cmd_q_d_s / cmd_tau_d_p / policy_infer_ms`） |
+| **真机 / 进程外独立黑匣子** | `synced_telemetry.npz` *（退出自动合并 5 s 防掉电 `chunks/`）*<br>`synced_summary.csv` *（67 列，`0.2 s` 实时刷盘）*<br>`meta.json` | **严格对齐时间戳**：`t_mono_ns`、`t_wall_ns`、`ctrl_t_mono_ns`、`ctrl_skew_ms`、`pico_t_mono_ns`、`pico_age_ms`、11 路底层 ROS 原始 `channel_ros_stamp_ns` 与 `channel_age_ms`<br>**底层传感器**：31 电机（`pos/vel/rpm/curr/temp/mos/err`）、多 IMU、并联踝串联态、SLAM、6 支路电源板、电池、SBUS、告警<br>**控制与功率限流**：`fsm_state_name`、`fsm_ms`、`policy_infer_ms`、`cmd_q_d_s/p[29]`、`cmd_tau_d_p[29]`、`pl_alpha`、`pl_branch_alpha`、`pl_p_before_w/after_w`、`pl_branch_curr_a[5]`<br>**ScaleBFM + PICO**：`pico_connected`、`pico_teleop_paused`、`pico_retarget_ms`、`pico_ref_pelvis_z`、`pico_right_a_seq`、全套 `14`-link `pico_raw_pos/quat` 与 `pico_ret_pos_w/quat` |
 | **ScaleBFM HIL 仿真** | `hil_telemetry.npz`<br>`hil_summary.csv`<br>`hil_summary.json` | `t_s`、`q_obs_29`、`qd_obs_29`、`q_des_29`、`tau_cmd_29`、`ankle_parallel_cmd_4`、`pelvis_quat_wxyz`、`tilt_deg`、`policy_step_ms`、`ankle_us`、`joint_names_29` |
 
 ```python
@@ -148,27 +164,41 @@ Xmimic SDK3 坚持 **数据优先（Data-First）设计**：无论运行 `rl_con
 import sys; sys.path.insert(0, "sdk")
 from common.telemetry_dataset import load_telemetry_run
 
-run = load_telemetry_run("output/20261211_181100_scalebfm_hil")
+run = load_telemetry_run("output/telemetry/20261224_174615_thor_hw")
 print(run.research_metrics())      # 有效频率、同步抖动、倾角 P95、跟踪 RMSE、峰值力矩/电流、总耗电 Wh 等
 knee = run.motor_series("l_knee")  # 按关节名直接提取对齐的 1D NumPy 序列：t_s, pos_rad, rpm, current_a, mos_temp_c, cmd_q_d_s
 ```
 
-### 2. 启动解耦只读可视化（在线实时 + 离线录包回放）
+### 2. 真机默认无头 + CLI 按需开启交互页与 WandB/TB 风格平滑复盘
+
+真机运行时交互页面**默认关闭**（零前端 CPU/内存开销），可通过 CLI 按需开启，或在笔记本上随时零 ROS 2 离线交互回放：
 
 ```bash
-# 启动机载只读探针 + 瑞士高设计风格 Web 驾驶舱（默认端口 8766）
-python3 scripts/robot_telemetry_probe.py --web --port 8766
+# 真机默认：独立空闲核静默录全量黑匣子（交互页面默认关闭）
+./xrobot3 run --interface <网卡名> --profile scalebfm_thor --telemetry-cpu 4
 
-# 启动 Claude Code 风格暗黑终端 TUI（网线或 Wi-Fi 热点直连，本机无需 ROS 2）
-python3 scripts/telemetry_tui.py --url http://192.168.41.1:8766 --hz 5
+# 真机按需开启实时 Web UI（运行在独立黑匣子进程内，绝不抢占 50 Hz 控制进程 GIL）
+./xrobot3 run --interface <网卡名> --profile scalebfm_thor --telemetry-cpu 4 --dashboard --dashboard-port 8766
+ssh -t nvidia@192.168.41.2 '~/start_scalebfm.sh --dashboard'
 
-# 离线在终端 TUI 中回放任意历史 .npz 录包，或一键导出量化指标 JSON
-python3 scripts/telemetry_tui.py --replay output/<run_dir>
-python3 scripts/telemetry_tui.py --metrics output/<run_dir>
+# 将控制旁路流直推有线笔记本（让 Thor 端录包 CPU 占用彻底归零）
+./xrobot3 run --interface <网卡名> --profile scalebfm_thor --telemetry-target 192.168.41.4:9770
+
+# 笔记本零 ROS 2 离线交互复盘（支持异常断电 chunks/ 自动恢复 + WandB/TB 平滑去毛刺）
+./xrobot3 replay output/telemetry/<run_dir> --port 8766
+
+# Claude Code 暗黑终端 TUI（实时或离线）
+python3 scripts/telemetry_tui.py --url http://192.168.41.2:8766 --hz 5
+python3 scripts/telemetry_tui.py --replay output/telemetry/<run_dir>
 ```
 
-- **Web 驾驶舱（`sdk/common/telemetry_dashboard.py`）**：瑞士/Braun 暖白纸基美学（顶栏一键切换 `SWISS / DARK`），14 机械关节座 **31-DoF 胶囊体 CAD 人形**、Braun 表盘式姿态仪与并联踝示教器、显式 X 轴时间戳 / Y 轴数值 8 通道示波器、4 模式副图与无线 `.npz / .csv` 录包下载。
-- **终端 TUI（`sdk/common/telemetry_tui.py`）**：Claude Code 暗黑高对比配色，清爽 **14 节点连线骨架**（按 31 电机故障/高温/负载自动聚合着色），右侧 **2×4 亚像素 Braille 多线坐标示波器**（`[c]` 切 4 组图线、`[n]` 切归一/原始、`[b]` 点阵兼容、`[j/k]` 切换关节），零第三方 pip 依赖。
+<div align="center">
+  <img src="docs/assets/wandb_smoothing_preview.png" alt="WandB / TensorBoard 双层原始毛刺叠加与 Hampel 去毛刺平滑曲线示意图" />
+  <br /><sub><b>WandB / TensorBoard 风格双层曲线平滑与去毛刺</b> — 支持交互拖动 <code>EMA</code> 平滑系数（<code>0.00–0.98</code>）、一键开关 <code>去毛刺 (Hampel)</code> 与 <code>叠加原始毛刺</code>：底层半透明完整保留原始毛刺，顶层实线清晰呈现平滑趋势，悬停实时并排对比 <code>平滑值 vs 原始值</code>。</sub>
+</div>
+
+- **Web 驾驶舱（`sdk/common/telemetry_dashboard.py`）**：瑞士/Braun 暖白纸基美学（`SWISS / DARK`）、14 关节座 31-DoF 胶囊体 CAD 人形、Braun 姿态与并联踝表盘、**WandB/TensorBoard 双层原始+去毛刺 EMA 示波器**、5 模式副图（含 `PICO/功率` 同步偏差/延迟/功耗/骨盆高度）、无线 `.npz/.csv` 下载与零 ROS 2 离线回放（`./xrobot3 replay`）。
+- **终端 TUI（`sdk/common/telemetry_tui.py`）**：Claude Code 暗黑高对比配色，14 节点连线骨架与 2×4 Braille 坐标示波器，零第三方 pip 依赖。
 
 ---
 
@@ -228,7 +258,8 @@ Xmimic SDK3 内置**可选（opt-in）方向保持型整机功率限幅器**（`
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `./xrobot3 run` | 启动本地仿真（`--interface lo`）、ScaleBFM 自动 HIL（`--profile scalebfm --hil auto`）、有线 Offboard（`--interface NIC`）或机载 SSH（`--host USER@ROBOT`）；支持 `--power-limit <W\|off>` |
+| `./xrobot3 run` | 启动本地仿真（`--interface lo`）、ScaleBFM 自动 HIL（`--profile scalebfm --hil auto`）、有线 Offboard（`--interface NIC`）或机载 SSH（`--host USER@ROBOT`）；支持 `--power-limit`、`--torque-limit-scale`、`--telemetry {auto,outproc,inproc,off}`、`--dashboard` *（真机默认关闭）*、`--telemetry-target`、`--telemetry-cpu` |
+| `./xrobot3 replay <dir>` | 零 ROS 2 启动离线交互式 Web 驾驶舱（`--host`、`--port`），内置 WandB/TB 双层平滑叠加与断电 `chunks/` 自动恢复 |
 | `./xrobot3 check` | 校验 Python 环境、ROS 2 消息、力矩限幅器及 29 关节 ONNX / `deploy.json` / URDF 契约 |
 | `./xrobot3 diagnose` | 检查 ROS 2、GPU 功耗温度、DDS 网卡、默认 MuJoCo 与可选 RaiSim 就绪态（`--json`、`--strict-raisim`） |
 | `./xrobot3 interfaces` | 列出本机可用 IPv4 DDS 网卡 |

@@ -313,6 +313,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .spill.on { color: var(--text); border-color: var(--border-hi); background: var(--card); }
   .sdot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
   .pill-sep { width: 1px; height: 13px; background: var(--border); margin: 0 2px; }
+  .smooth-bar {
+    display: flex; align-items: center; gap: 6px; padding: 4px 8px; margin-bottom: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    font-size: 10.5px; color: var(--text-2); flex-wrap: wrap;
+  }
+  .smooth-bar input[type="range"] {
+    width: 112px; height: 4px; accent-color: var(--accent); cursor: pointer;
+  }
+  .smooth-val { min-width: 58px; font-weight: 700; color: var(--text); }
 
   .hover-readout {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
@@ -643,6 +652,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <button class="spill on" id="normToggle">Norm</button>
               </div>
             </div>
+            <div class="smooth-bar num">
+              <span data-zh="曲线平滑 (WandB/TB EMA):" data-en="Smooth (WandB/TB EMA):">曲线平滑 (WandB/TB EMA):</span>
+              <input id="smoothSlider" type="range" min="0" max="0.98" step="0.02" value="0.60" />
+              <span id="smoothVal" class="smooth-val">EMA 0.60</span>
+              <button class="spill on" id="rawToggle" data-zh="叠加原始毛刺" data-en="Show Raw">叠加原始毛刺</button>
+              <button class="spill on" id="despikeToggle" data-zh="去毛刺 (Hampel)" data-en="Despike (Hampel)">去毛刺 (Hampel)</button>
+            </div>
             <canvas id="cvMotor" class="plot" data-h="272" style="height:272px"></canvas>
             <div class="hover-readout num">
               <span id="oscHover">X: Timestamp · Y: Value — hover curve for exact reading</span>
@@ -662,6 +678,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <button data-mode="gyro" data-zh="角速度" data-en="Gyro ω">角速度</button>
                   <button data-mode="ankle" data-zh="并联踝" data-en="Ankles">并联踝</button>
                   <button data-mode="load" data-zh="负载/延迟" data-en="Load/Sync">负载/延迟</button>
+                  <button data-mode="pico" data-zh="PICO/功率" data-en="PICO/Power">PICO/功率</button>
                 </div>
                 <span id="secHover" class="card-meta num">Roll · Pitch · Tilt (°)</span>
               </div>
@@ -881,6 +898,9 @@ let hoverMainFrac = null;
 let hoverSecFrac = null;
 let showSeries = { pos: true, rpm: true, curr: true, tilt: true, gyro: false, max_curr: false, max_mos: false, leg_age: false };
 let normOsc = true;
+let smoothWeight = 0.60;
+let showRawTrace = true;
+let despikeEnabled = true;
 let secMode = 'att';
 let sortKey = 'id';
 let sortAsc = true;
@@ -1259,6 +1279,55 @@ function drawAnkleWidget(cvId, pitchDeg, rollDeg) {
   ctx.restore();
 }
 
+function medianOf(arr) {
+  const s = arr.slice().sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return (s.length & 1) ? s[m] : 0.5 * (s[m - 1] + s[m]);
+}
+
+function despikeHampel(rawVals, halfWin=2, nSigma=3.5) {
+  const n = rawVals.length;
+  const out = rawVals.slice();
+  if (n < 5) return out;
+  for (let i = 0; i < n; i++) {
+    const v = rawVals[i];
+    if (v === null || v === undefined || !Number.isFinite(v)) continue;
+    const win = [];
+    const lo = Math.max(0, i - halfWin), hi = Math.min(n - 1, i + halfWin);
+    for (let j = lo; j <= hi; j++) {
+      const wv = rawVals[j];
+      if (wv !== null && wv !== undefined && Number.isFinite(wv)) win.push(wv);
+    }
+    if (win.length < 3) continue;
+    const med = medianOf(win);
+    const devs = win.map(x => Math.abs(x - med));
+    const mad = medianOf(devs);
+    const scale = Math.max(1.4826 * mad, 1e-4);
+    if (Math.abs(v - med) > nSigma * scale) out[i] = med;
+  }
+  return out;
+}
+
+function smoothSeries(rawVals, weight, despike) {
+  if (!rawVals || !rawVals.length) return [];
+  const src = despike ? despikeHampel(rawVals) : rawVals;
+  const w = Math.max(0, Math.min(0.99, Number(weight) || 0));
+  if (w <= 0) return src.slice();
+  const out = new Array(src.length).fill(null);
+  let acc = 0, step = 0;
+  for (let i = 0; i < src.length; i++) {
+    const v = src[i];
+    if (v === null || v === undefined || !Number.isFinite(v)) {
+      acc = 0; step = 0; out[i] = null; continue;
+    }
+    step += 1;
+    acc = w * acc + (1 - w) * v;
+    const debias = 1 - Math.pow(w, step);
+    out[i] = debias > 1e-6 ? (acc / debias) : v;
+  }
+  return out;
+}
+
 function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
   const { hoverFrac, normalize, unit, hoverTargetId } = opts;
   const cv = document.getElementById(canvasId);
@@ -1270,13 +1339,17 @@ function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
   const plotW = Math.max(40, right - left);
   const plotH = Math.max(30, bot - top);
 
+  const useSmooth = (smoothWeight > 0.001) || despikeEnabled;
   const plotSeries = seriesList.map(s => {
-    const clean = s.vals.filter(v => v !== null && v !== undefined && Number.isFinite(v));
+    const smVals = useSmooth ? smoothSeries(s.vals, smoothWeight, despikeEnabled) : s.vals;
+    // Scale axis to smoothed signal when raw overlay is hidden so spikes don't squash the curve!
+    const scaleSrc = (useSmooth && !showRawTrace) ? smVals : s.vals;
+    const clean = scaleSrc.filter(v => v !== null && v !== undefined && Number.isFinite(v));
     let smin = clean.length ? Math.min(...clean) : -1;
     let smax = clean.length ? Math.max(...clean) : 1;
     if (Math.abs(smax - smin) < 0.02) { smin -= 0.5; smax += 0.5; }
     else { const p = (smax - smin) * 0.1; smin -= p; smax += p; }
-    return { ...s, smin, smax };
+    return { ...s, smVals, smin, smax };
   });
 
   let vmin = Infinity, vmax = -Infinity;
@@ -1342,7 +1415,8 @@ function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
   let lx = left + 4;
   ctx.font = '600 10px ui-monospace, monospace';
   for (const s of plotSeries) {
-    const last = s.vals.length ? s.vals[s.vals.length - 1] : null;
+    const arr = useSmooth ? s.smVals : s.vals;
+    const last = arr.length ? arr[arr.length - 1] : null;
     const txt = `${s.name} ${fmt(last, 2)}${s.unit || ''}`;
     if (lx + txt.length * 6.3 + 16 > right) break;
     ctx.fillStyle = s.color; ctx.fillRect(lx, 7, 8, 2.5);
@@ -1350,25 +1424,42 @@ function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
     lx += txt.length * 6.3 + 22;
   }
 
-  // Swiss precision signal lines
-  for (const s of plotSeries) {
-    const n = s.vals.length;
-    if (n < 2) continue;
-    const lo = normalize ? s.smin : vmin, hi = normalize ? s.smax : vmax;
-    const span = Math.max(1e-6, hi - lo);
+  function _strokeTrace(vals, lo, span, color, lineW, alpha, drawDot) {
+    const n = vals.length;
+    if (n < 2) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
     ctx.beginPath();
     let started = false, anyPt = false, lastX = left, lastY = bot;
     for (let i = 0; i < n; i++) {
-      const v = s.vals[i];
+      const v = vals[i];
       if (v === null || v === undefined || !Number.isFinite(v)) { started = false; continue; }
       const x = left + plotW * (i / Math.max(n - 1, 1));
-      const y = top + plotH * (1 - (v - lo) / span);
+      const y = Math.max(top, Math.min(bot, top + plotH * (1 - (v - lo) / span)));
       if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
       lastX = x; lastY = y; anyPt = true;
     }
-    if (!anyPt) continue;
-    ctx.strokeStyle = s.color; ctx.lineWidth = 1.65; ctx.stroke();
-    ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(lastX, lastY, 2.5, 0, Math.PI * 2); ctx.fill();
+    if (anyPt) {
+      ctx.strokeStyle = color; ctx.lineWidth = lineW; ctx.stroke();
+      if (drawDot) {
+        ctx.fillStyle = color; ctx.beginPath(); ctx.arc(lastX, lastY, 2.6, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // WandB / TensorBoard Dual-Layer Signal Rendering:
+  //   Layer 1 (underneath): Faded translucent RAW trace (shows exact spikes/glitches)
+  //   Layer 2 (on top)    : Crisp solid SMOOTHED curve (Hampel despike + bias-corrected EMA)
+  for (const s of plotSeries) {
+    const lo = normalize ? s.smin : vmin, hi = normalize ? s.smax : vmax;
+    const span = Math.max(1e-6, hi - lo);
+    if (useSmooth) {
+      if (showRawTrace) _strokeTrace(s.vals, lo, span, s.color, 1.05, 0.24, false);
+      _strokeTrace(s.smVals, lo, span, s.color, 2.0, 1.0, true);
+    } else {
+      _strokeTrace(s.vals, lo, span, s.color, 1.65, 1.0, true);
+    }
   }
 
   if (hoverFrac !== null && nTimes > 1) {
@@ -1378,22 +1469,34 @@ function drawTimeSeriesChart(canvasId, seriesList, times, opts) {
     ctx.beginPath(); ctx.moveTo(hx, top); ctx.lineTo(hx, bot); ctx.stroke();
     ctx.setLineDash([]);
     for (const s of plotSeries) {
-      const v = s.vals[idx];
-      if (v === null || v === undefined || !Number.isFinite(v)) continue;
       const lo = normalize ? s.smin : vmin, hi = normalize ? s.smax : vmax;
-      const hy = top + plotH * (1 - (v - lo) / Math.max(1e-6, hi - lo));
-      ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(hx, hy, 3.4, 0, Math.PI * 2); ctx.fill();
+      const span = Math.max(1e-6, hi - lo);
+      const vr = s.vals[idx];
+      const vs = useSmooth ? s.smVals[idx] : vr;
+      if (useSmooth && showRawTrace && vr !== null && vr !== undefined && Number.isFinite(vr)) {
+        const hyR = Math.max(top, Math.min(bot, top + plotH * (1 - (vr - lo) / span)));
+        ctx.save(); ctx.globalAlpha = 0.45; ctx.strokeStyle = s.color; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.arc(hx, hyR, 3.0, 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+      }
+      if (vs !== null && vs !== undefined && Number.isFinite(vs)) {
+        const hy = Math.max(top, Math.min(bot, top + plotH * (1 - (vs - lo) / span)));
+        ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(hx, hy, 3.6, 0, Math.PI * 2); ctx.fill();
+      }
     }
-    const parts = plotSeries.map(s => `${s.name}=${fmt(s.vals[idx], 2)}${s.unit || ''}`);
+    const parts = plotSeries.map(s => {
+      if (useSmooth) return `${s.name}=${fmt(s.smVals[idx], 2)}${s.unit || ''}(raw ${fmt(s.vals[idx], 2)})`;
+      return `${s.name}=${fmt(s.vals[idx], 2)}${s.unit || ''}`;
+    });
     const el = document.getElementById(hoverTargetId);
     if (el) el.textContent = `${fmtTimestamp(times[idx], true)} (t=${fmt(times[idx], 2)}s) · ` + parts.join(' · ');
   } else if (hoverTargetId === 'oscHover') {
     const el = document.getElementById('oscHover');
     if (el) {
       const span = nTimes > 1 ? Math.max(0, (times[nTimes - 1] || 0) - (times[0] || 0)) : 0;
+      const smTxt = useSmooth ? `EMA=${smoothWeight.toFixed(2)}${despikeEnabled ? '+Hampel' : ''}` : 'RAW';
       el.textContent = lang === 'zh'
-        ? `X轴: 时间戳 (${span.toFixed(1)}s 窗口) · Y轴: ${normalize ? '多通道归一化 0–100%' : '真实物理刻度'} · 悬停读取精确采样`
-        : `X: Timestamp (${span.toFixed(1)}s) · Y: ${normalize ? 'Normalized 0–100%' : 'Physical'} · Hover for exact values`;
+        ? `X轴: 时间戳 (${span.toFixed(1)}s) · Y轴: ${normalize ? '归一化' : '物理刻度'} · ${smTxt} · 悬停对比平滑/原始值`
+        : `X: Timestamp (${span.toFixed(1)}s) · Y: ${normalize ? 'Norm' : 'Physical'} · ${smTxt} · Hover for smooth vs raw`;
     }
   }
 }
@@ -1512,6 +1615,14 @@ function renderSecondaryPlot() {
       { name: 'R-R', unit: '°', color: pal.cCurr, vals: historyPts.map(p => p.r_ar) },
     ];
     unit = 'deg'; hint = 'Serial L/R Pitch & Roll (°)';
+  } else if (secMode === 'pico') {
+    series = [
+      { name: 'CtrlSkew', unit: 'ms', color: pal.cRpm, vals: historyPts.map(p => p.ctrl_skew) },
+      { name: 'PicoAge', unit: 'ms', color: pal.cTilt, vals: historyPts.map(p => p.pico_age) },
+      { name: 'PowerW', unit: 'W', color: pal.cCurr, vals: historyPts.map(p => p.pl_w) },
+      { name: 'RefZ', unit: 'm', color: pal.cGyro, vals: historyPts.map(p => p.pico_z) },
+    ];
+    unit = 'MIX'; norm = true; hint = 'Ctrl Skew · PICO Age · Power (W) · Ref Pelvis Z';
   } else {
     series = [
       { name: 'PeakI', unit: 'A', color: pal.cCurr, vals: historyPts.map(p => p.max_curr) },
@@ -1859,6 +1970,21 @@ function connectSSE() {
   };
 }
 updateSeriesDots();
+document.getElementById('smoothSlider').oninput = (e) => {
+  smoothWeight = Number(e.target.value) || 0;
+  document.getElementById('smoothVal').textContent = smoothWeight > 0.001 ? `EMA ${smoothWeight.toFixed(2)}` : 'EMA OFF';
+  if (latestSnap) { renderOsc(); renderSecondaryPlot(); }
+};
+document.getElementById('rawToggle').onclick = () => {
+  showRawTrace = !showRawTrace;
+  document.getElementById('rawToggle').classList.toggle('on', showRawTrace);
+  if (latestSnap) { renderOsc(); renderSecondaryPlot(); }
+};
+document.getElementById('despikeToggle').onclick = () => {
+  despikeEnabled = !despikeEnabled;
+  document.getElementById('despikeToggle').classList.toggle('on', despikeEnabled);
+  if (latestSnap) { renderOsc(); renderSecondaryPlot(); }
+};
 connectSSE();
 </script>
 </body>
@@ -1875,6 +2001,184 @@ def _guess_lan_ip() -> str:
         return ip
     except Exception:
         return "127.0.0.1"
+
+
+class OfflineReplayRecorder:
+    """Zero-ROS-2 offline adapter serving any saved `synced_telemetry.npz` (or crash `chunks/`) in Web UI."""
+
+    def __init__(self, run_dir: Path | str, *, max_plot_pts: int = 800) -> None:
+        import numpy as np
+        from common.telemetry_recorder import CHANNEL_TO_IDX, MOTOR_CATALOG, merge_telemetry_chunks
+
+        self.out_dir = Path(run_dir).resolve()
+        npz_path = self.out_dir / "synced_telemetry.npz"
+        if not npz_path.is_file():
+            merged = merge_telemetry_chunks(self.out_dir, cleanup_chunks=False)
+            if merged is not None:
+                npz_path = merged
+        if not npz_path.is_file():
+            raise FileNotFoundError(f"No synced_telemetry.npz or chunks/ found in {self.out_dir}")
+
+        meta_path = self.out_dir / "meta.json"
+        self._meta: Dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                self._meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                self._meta = {}
+
+        with np.load(npz_path, allow_pickle=True) as z:
+            t_rel = np.asarray(z["t_rel_s"], dtype=np.float64)
+            n = int(t_rel.shape[0])
+            self.total_frames = n
+            self._recorded_ticks = n
+            self.duration_s = float(t_rel[-1] - t_rel[0]) if n > 1 else 0.0
+
+            stride = max(1, int(math.ceil(n / max(1, int(max_plot_pts)))))
+            idxs = list(range(0, n, stride))
+            if n > 0 and idxs[-1] != n - 1:
+                idxs.append(n - 1)
+
+            def _get(name: str, default: Any = None) -> Any:
+                return z[name] if name in z.files else default
+
+            m_pos = _get("motor_pos_rad")
+            m_rpm = _get("motor_rpm")
+            m_curr = _get("motor_current_a")
+            m_temp = _get("motor_temp_c")
+            m_mos = _get("motor_mos_temp_c")
+            imu_q = _get("imu_quat_wxyz")
+            imu_eul = _get("imu_euler_rad")
+            imu_w = _get("imu_ang_vel_rad_s")
+            ank = _get("ankle_serial_pos_rad")
+            odom = _get("odom_pos_xyz")
+            ch_age = _get("channel_age_ms")
+            fsm_names = _get("fsm_state_name")
+            fsm_ms = _get("fsm_ms")
+            inf_ms = _get("policy_infer_ms")
+            ctrl_skew = _get("ctrl_skew_ms")
+            pico_age = _get("pico_age_ms")
+            pico_z = _get("pico_ref_pelvis_z")
+            pl_w = _get("pl_p_after_w")
+
+            self._history: List[Dict[str, Any]] = []
+            for seq_i, idx in enumerate(idxs, start=1):
+                q = imu_q[idx] if imu_q is not None else np.array([1.0, 0.0, 0.0, 0.0])
+                eul = imu_eul[idx] if imu_eul is not None else np.zeros(3)
+                wn = float(np.linalg.norm(q))
+                tilt_deg = 0.0
+                if wn > 1e-8:
+                    qn = q / wn
+                    tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * float(qn[1] * qn[1] + qn[2] * qn[2])))))
+                curr_row = m_curr[idx] if m_curr is not None else np.full(31, np.nan)
+                rpm_row = m_rpm[idx] if m_rpm is not None else np.full(31, np.nan)
+                pos_row = m_pos[idx] if m_pos is not None else np.full(31, np.nan)
+                temp_row = m_temp[idx] if m_temp is not None else np.full(31, np.nan)
+                mos_row = m_mos[idx] if m_mos is not None else np.full(31, np.nan)
+                ank_row = ank[idx] if ank is not None else np.full(4, np.nan)
+                age_row = ch_age[idx] if ch_age is not None else np.full(len(CHANNEL_TO_IDX), np.nan)
+
+                def _sf(arr: Any, i: int, d: int = 2) -> Optional[float]:
+                    if arr is None:
+                        return None
+                    v = float(arr[i])
+                    return round(v, d) if math.isfinite(v) else None
+
+                self._history.append(
+                    {
+                        "seq": seq_i,
+                        "t": round(float(t_rel[idx]), 3),
+                        "fsm": str(fsm_names[idx]) if fsm_names is not None else "REPLAY",
+                        "fsm_ms": _sf(fsm_ms, idx, 2) or 0.0,
+                        "infer_ms": _sf(inf_ms, idx, 2) or 0.0,
+                        "ctrl_skew": _sf(ctrl_skew, idx, 2),
+                        "pico_age": _sf(pico_age, idx, 2),
+                        "pico_z": _sf(pico_z, idx, 3),
+                        "pl_w": _sf(pl_w, idx, 1),
+                        "roll": round(math.degrees(float(eul[0])), 2),
+                        "pitch": round(math.degrees(float(eul[1])), 2),
+                        "yaw": round(math.degrees(float(eul[2])), 2),
+                        "tilt": round(tilt_deg, 2),
+                        "wx": round(float(imu_w[idx, 0]), 3) if imu_w is not None else 0.0,
+                        "wy": round(float(imu_w[idx, 1]), 3) if imu_w is not None else 0.0,
+                        "wz": round(float(imu_w[idx, 2]), 3) if imu_w is not None else 0.0,
+                        "l_ap": round(math.degrees(float(ank_row[0])), 2) if math.isfinite(ank_row[0]) else None,
+                        "l_ar": round(math.degrees(float(ank_row[1])), 2) if math.isfinite(ank_row[1]) else None,
+                        "r_ap": round(math.degrees(float(ank_row[2])), 2) if math.isfinite(ank_row[2]) else None,
+                        "r_ar": round(math.degrees(float(ank_row[3])), 2) if math.isfinite(ank_row[3]) else None,
+                        "max_rpm": round(float(np.nanmax(np.abs(rpm_row))), 2) if np.isfinite(rpm_row).any() else 0.0,
+                        "max_curr": round(float(np.nanmax(np.abs(curr_row))), 2) if np.isfinite(curr_row).any() else 0.0,
+                        "max_temp": round(float(np.nanmax(temp_row)), 1) if np.isfinite(temp_row).any() else 0.0,
+                        "max_mos": round(float(np.nanmax(mos_row)), 1) if np.isfinite(mos_row).any() else 0.0,
+                        "odom": [round(float(x), 4) for x in odom[idx]] if odom is not None else [0.0, 0.0, 0.0],
+                        "leg_age": round(float(age_row[CHANNEL_TO_IDX["/leg/status"]]), 2) if math.isfinite(age_row[CHANNEL_TO_IDX["/leg/status"]]) else None,
+                        "imu_age": round(float(age_row[CHANNEL_TO_IDX["/imu/status"]]), 2) if math.isfinite(age_row[CHANNEL_TO_IDX["/imu/status"]]) else None,
+                        "pos": [round(float(x), 4) if math.isfinite(x) else None for x in pos_row],
+                        "rpm": [round(float(x), 2) if math.isfinite(x) else None for x in rpm_row],
+                        "curr": [round(float(x), 2) if math.isfinite(x) else None for x in curr_row],
+                    }
+                )
+
+            if self._meta and self._meta.get("motors"):
+                self._snapshot = dict(self._meta)
+                self._snapshot["mode"] = f"offline_replay ({self.out_dir.name})"
+                self._snapshot["is_replay"] = True
+            else:
+                last_i = max(0, n - 1)
+                motors = []
+                for slot, (cid, name, grp) in enumerate(MOTOR_CATALOG):
+                    p_v = float(m_pos[last_i, slot]) if (m_pos is not None and n > 0) else float("nan")
+                    r_v = float(m_rpm[last_i, slot]) if (m_rpm is not None and n > 0) else float("nan")
+                    c_v = float(m_curr[last_i, slot]) if (m_curr is not None and n > 0) else float("nan")
+                    t_v = float(m_temp[last_i, slot]) if (m_temp is not None and n > 0) else float("nan")
+                    mos_v = float(m_mos[last_i, slot]) if (m_mos is not None and n > 0) else float("nan")
+                    if not math.isfinite(p_v) and not math.isfinite(c_v):
+                        continue
+                    motors.append(
+                        {
+                            "id": cid, "name": name, "group": grp,
+                            "pos_rad": p_v, "pos_deg": math.degrees(p_v) if math.isfinite(p_v) else float("nan"),
+                            "vel_rad_s": r_v * (2.0 * math.pi / 60.0) if math.isfinite(r_v) else float("nan"),
+                            "rpm": r_v, "current_a": c_v, "temp_c": t_v, "mos_temp_c": mos_v, "error": 0,
+                        }
+                    )
+                self._snapshot = {
+                    "mode": f"offline_replay ({self.out_dir.name})",
+                    "is_replay": True,
+                    "start_iso": self._meta.get("start_iso", ""),
+                    "elapsed_s": round(self.duration_s, 2),
+                    "ros_distro": "offline",
+                    "ros_domain_id": "-",
+                    "total_discovered_topics": 0,
+                    "recorded_ticks": n,
+                    "dropped_ticks": 0,
+                    "out_dir": str(self.out_dir),
+                    "active_topics": self._meta.get("active_topics", {}),
+                    "node_states": {},
+                    "motor_count": len(motors),
+                    "motors_with_errors": [],
+                    "motors": motors,
+                    "parallel_ankle": self._meta.get("parallel_ankle"),
+                    "imu_status": self._meta.get("imu_status"),
+                    "livox_imu": self._meta.get("livox_imu"),
+                    "odometry": self._meta.get("odometry"),
+                    "power_keys": self._meta.get("power_keys"),
+                    "battery": self._meta.get("battery"),
+                    "power_board": self._meta.get("power_board"),
+                    "sbus": self._meta.get("sbus"),
+                    "x86_temp_c": self._meta.get("x86_temp_c"),
+                    "alarms": self._meta.get("alarms", []),
+                }
+
+    def snapshot_summary(self) -> Dict[str, Any]:
+        return dict(self._snapshot)
+
+    def get_recent_history(self, limit: int = 800, since_seq: int = 0) -> List[Dict[str, Any]]:
+        if since_seq > 0:
+            return [p for p in self._history if int(p.get("seq", 0)) > since_seq]
+        if limit <= 0 or limit >= len(self._history):
+            return list(self._history)
+        return list(self._history[-limit:])
 
 
 class TelemetryDashboardServer:
@@ -1994,7 +2298,8 @@ class TelemetryDashboardServer:
                     self._send_bytes(DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
                     return
                 if path == "/api/snapshot":
-                    self._send_bytes(dashboard._build_payload(250), "application/json; charset=utf-8")
+                    hist_lim = 800 if isinstance(dashboard.recorder, OfflineReplayRecorder) else 250
+                    self._send_bytes(dashboard._build_payload(hist_lim), "application/json; charset=utf-8")
                     return
                 if path == "/api/history":
                     body = json.dumps(_json_clean(dashboard.recorder.get_recent_history(300))).encode("utf-8")
