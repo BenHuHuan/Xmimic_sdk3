@@ -39,8 +39,9 @@ class FSMStateFix(FSMState):
         has_qa = bool(np.isfinite(qa).all() and np.any(qa))
         has_qd = bool(np.isfinite(qd).all() and np.any(qd))
 
-        if self._prev_state == FSMStateName.SCALEBFM and has_qd:
-            # Torque-continuous handoff from active SCALEBFM policy: start raised-cosine
+        from_active_policy = self._prev_state in (FSMStateName.SCALEBFM, FSMStateName.SDK_A)
+        if from_active_policy and has_qd:
+            # Torque-continuous handoff from active policy (SCALEBFM or SDK-A): start raised-cosine
             # from the last commanded q_d (safety-bounded near measured q_a) so gravity-comp
             # torque never drops to 0 Nm on tick 0.
             if has_qa:
@@ -56,7 +57,7 @@ class FSMStateFix(FSMState):
         self.start_kd = np.where(np.isfinite(prev_kd) & (prev_kd > 0.0), prev_kd, self.kd).copy()
 
         max_err_rad = float(np.max(np.abs(self.target - self.start)))
-        if self._prev_state == FSMStateName.SCALEBFM:
+        if from_active_policy:
             self.effective_duration = min(
                 self._BFM_MAX_DURATION_S,
                 max(self.duration, (0.5 * math.pi * max_err_rad) / self._BFM_MAX_JOINT_VEL_RAD_S),
@@ -66,7 +67,12 @@ class FSMStateFix(FSMState):
 
         self.elapsed = 0.0
         max_err_deg = float(np.rad2deg(max_err_rad))
-        src_tag = 'SCALEBFM -> FIX (torque-continuous)' if self._prev_state == FSMStateName.SCALEBFM else 'neutral standing pose'
+        if self._prev_state == FSMStateName.SCALEBFM:
+            src_tag = 'SCALEBFM -> FIX (torque-continuous)'
+        elif self._prev_state == FSMStateName.SDK_A:
+            src_tag = 'SDK-A -> FIX (torque-continuous)'
+        else:
+            src_tag = 'neutral standing pose'
         print(
             f'[FIX] Smooth cosine interpolation for {src_tag} over {self.effective_duration:.2f}s '
             f'(max delta={max_err_deg:.1f} deg)',

@@ -27,11 +27,19 @@ def check_yaml_defaults() -> None:
         "sdk/config/scalebfm_sim.yaml",
     )
     ref_pct = None
+    expected_branches = {
+        "left_leg": 40.0,
+        "right_leg": 40.0,
+        "waist": 24.0,
+        "left_arm": 20.0,
+        "right_arm": 20.0,
+    }
     for rel in (*sdk_a_cfgs, *scalebfm_cfgs):
         cfg = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
+        assert abs(float(cfg["dt"]) - 0.02) < 1e-9, f"{rel}: expected 50Hz dt=0.02, got {cfg['dt']!r}"
         ri = cfg["robot_interface"]
-        assert 0.0 < float(ri["torque_limit_scale"]) <= 1.0, (
-            f"{rel}: torque_limit_scale must be in (0, 1.0], got {ri['torque_limit_scale']!r}"
+        assert abs(float(ri["torque_limit_scale"]) - 0.95) < 1e-6, (
+            f"{rel}: torque_limit_scale must align to 0.95, got {ri['torque_limit_scale']!r}"
         )
         pl = ri["power_limit"]
         assert pl["enabled"] is False, f"{rel}: power_limit.enabled must remain False by default"
@@ -39,6 +47,16 @@ def check_yaml_defaults() -> None:
         assert float(pl["idle_power_w"]) == 168.0
         assert float(pl["efficiency"]) == 0.85
         assert float(pl["winding_resistance_ohm"]) == 0.12
+        assert float(pl["bus_voltage_v"]) == 48.0, f"{rel}: missing/mismatched bus_voltage_v"
+        assert pl.get("branch_current_limits_a") == expected_branches, (
+            f"{rel}: branch_current_limits_a mismatch: {pl.get('branch_current_limits_a')!r}"
+        )
+        assert "SCALEBFM" in pl.get("states", []) and "SDK_A" in pl.get("states", []), (
+            f"{rel}: SCALEBFM and SDK_A must both be included in power_limit.states"
+        )
+        assert "SCALEBFM" in ri.get("torque_limit_states", []) and "SDK_A" in ri.get("torque_limit_states", []), (
+            f"{rel}: SCALEBFM and SDK_A must both be included in torque_limit_states"
+        )
         pct = np.asarray(pl["power_ct_scale"], dtype=np.float64)
         assert pct.shape == (29,) and np.isfinite(pct).all() and np.all(pct > 0.0), f"{rel}: invalid power_ct_scale"
         if ref_pct is None:
@@ -50,8 +68,10 @@ def check_yaml_defaults() -> None:
             assert obs_ct.shape == (29,)
             assert not np.allclose(obs_ct, pct), f"{rel}: power_ct_scale should remain distinct from observation ct_scale"
         if rel in scalebfm_cfgs:
-            assert "SCALEBFM" in pl.get("states", []), f"{rel}: SCALEBFM must be included in power_limit.states"
-    print("PASS: YAML opt-in defaults and 29-DoF power_ct_scale calibration intact across sdk_a and all 4 scalebfm configs")
+            assert abs(float(cfg["scalebfm"]["torque_limit_scale"]) - 0.95) < 1e-6, (
+                f"{rel}: scalebfm.torque_limit_scale must align to 0.95"
+            )
+    print("PASS: YAML opt-in defaults, 0.95 torque scale, branch current caps & 29-DoF power_ct_scale aligned across all 6 configs")
 
 
 def check_cli_power_limit() -> None:

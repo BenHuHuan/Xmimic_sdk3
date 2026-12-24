@@ -300,6 +300,7 @@ class RealHardwareTelemetryBridge:
             robot_data.imu_data_[6:9] = acc
             robot_data.sdk_a_pelvis_quat = q_wxyz.astype(np.float32)
             robot_data.sdk_a_gyro = gyro.astype(np.float32)
+            robot_data.external_pelvis_imu_override = True
             tilt_deg = float(im.get("tilt_deg") or 0.0)
 
         pk = snap.get("power_keys") or {}

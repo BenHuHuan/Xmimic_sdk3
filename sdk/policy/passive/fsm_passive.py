@@ -113,9 +113,10 @@ class FSMStatePassive(FSMState):
         has_qa = bool(np.isfinite(qa).all() and np.any(qa))
         has_qd = bool(np.isfinite(qd).all() and np.any(qd))
 
-        if self._prev_state == FSMStateName.SCALEBFM and has_qd:
-            # Torque-continuous handoff from SCALEBFM: start stow from last commanded q_d
-            # (safety-clamped near measured q_a) so legs/arms do not buckle on tick 0.
+        from_active_policy = self._prev_state in (FSMStateName.SCALEBFM, FSMStateName.SDK_A)
+        if from_active_policy and has_qd:
+            # Torque-continuous handoff from active policy (SCALEBFM or SDK-A): start stow from
+            # last commanded q_d (safety-clamped near measured q_a) so legs/arms do not buckle on tick 0.
             if has_qa:
                 self.start_q_ = np.clip(qd, qa - self._BFM_QD_CLAMP_RAD, qa + self._BFM_QD_CLAMP_RAD).copy()
             else:
@@ -142,7 +143,7 @@ class FSMStatePassive(FSMState):
         ).copy()
 
         max_err_rad = float(np.max(np.abs(self.target_ - self.start_q_)))
-        if self._prev_state == FSMStateName.SCALEBFM and self.stow_duration_s > 0.0:
+        if from_active_policy and self.stow_duration_s > 0.0:
             self._effective_stow_duration_s = min(
                 self._BFM_MAX_STOW_DURATION_S,
                 max(self.stow_duration_s, (0.5 * math.pi * max_err_rad) / self._BFM_MAX_JOINT_VEL_RAD_S),
@@ -168,7 +169,12 @@ class FSMStatePassive(FSMState):
         self.zero_damping_active = self.is_complete and (self._effective_kd_end_scale == 0.0)
         self._last_printed_stage = None
         max_err_deg = float(np.rad2deg(max_err_rad))
-        src_tag = "SCALEBFM -> PASSIVE (torque-continuous)" if self._prev_state == FSMStateName.SCALEBFM else "soft-release"
+        if self._prev_state == FSMStateName.SCALEBFM:
+            src_tag = "SCALEBFM -> PASSIVE (torque-continuous)"
+        elif self._prev_state == FSMStateName.SDK_A:
+            src_tag = "SDK-A -> PASSIVE (torque-continuous)"
+        else:
+            src_tag = "soft-release"
         print(
             f"[PASSIVE] Enter {src_tag}: stow={self._effective_stow_duration_s:.2f}s "
             f"(max delta={max_err_deg:.1f} deg) -> fade={self.fade_duration_s:.2f}s "

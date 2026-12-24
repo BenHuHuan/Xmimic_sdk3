@@ -58,6 +58,13 @@ robot_interface:
     idle_power_w: 168.0
     efficiency: 0.85
     winding_resistance_ohm: 0.12
+    bus_voltage_v: 48.0
+    branch_current_limits_a:
+      left_leg: 40.0
+      right_leg: 40.0
+      waist: 24.0
+      left_arm: 20.0
+      right_arm: 20.0
     power_ct_scale:
     - 2.1
     - 2.1
@@ -89,6 +96,7 @@ robot_interface:
     - 2.3
     - 2.3
     states:
+    - SCALEBFM
     - SDK_A
     - FIX
     - ZERO
@@ -96,6 +104,7 @@ robot_interface:
     - MULTIAMP
     - DEXAMP
   torque_limit_states:
+  - SCALEBFM
   - SDK_A
   - FIX
   - ZERO

@@ -30,21 +30,47 @@ import onnxruntime as ort
 import yaml
 
 
+try:
+    from common.parallel_ankle import (
+        ANKLE_DIAMOND_NORM_PITCH as _DIAMOND_NORM_PITCH,
+        ANKLE_DIAMOND_NORM_ROLL as _DIAMOND_NORM_ROLL,
+        ANKLE_DIAMOND_PITCH_MAX as _DIAMOND_PITCH_MAX,
+        ANKLE_DIAMOND_PITCH_MIN as _DIAMOND_PITCH_MIN,
+        ANKLE_DIAMOND_ROLL_MAX as _DIAMOND_ROLL_MAX,
+        guard_ankle_diamond as _guard_ankle_diamond,
+    )
+except ImportError:
+    _DIAMOND_PITCH_MIN = -1.10
+    _DIAMOND_PITCH_MAX = 0.48
+    _DIAMOND_ROLL_MAX = 0.45
+    _DIAMOND_NORM_PITCH = 1.10
+    _DIAMOND_NORM_ROLL = 0.52
+    _guard_ankle_diamond = None
+
+
 def clamp_tiangong3_parallel_ankles(
     target_rad: np.ndarray,
     *,
-    pitch_range: tuple[float, float] = (-1.22, 0.52),
-    roll_range: tuple[float, float] = (-0.52, 0.52),
+    pitch_range: tuple[float, float] = (_DIAMOND_PITCH_MIN, _DIAMOND_PITCH_MAX),
+    roll_range: tuple[float, float] = (-_DIAMOND_ROLL_MAX, _DIAMOND_ROLL_MAX),
     coupled_envelope: bool = True,
 ) -> np.ndarray:
-    """Optional conservative serial-space clamp for Tiangong 3 parallel ankle linkages."""
+    """Serial-space clamp aligned 1:1 with `common.parallel_ankle.guard_ankle_diamond`."""
     out = np.asarray(target_rad, dtype=np.float32).copy()
+    if (
+        coupled_envelope
+        and _guard_ankle_diamond is not None
+        and pitch_range == (_DIAMOND_PITCH_MIN, _DIAMOND_PITCH_MAX)
+        and roll_range == (-_DIAMOND_ROLL_MAX, _DIAMOND_ROLL_MAX)
+    ):
+        q4 = _guard_ankle_diamond([out[4], out[5], out[10], out[11]])
+        out[4], out[5], out[10], out[11] = q4.astype(np.float32)
+        return out
     for p_idx, r_idx in ((4, 5), (10, 11)):
         p = float(np.clip(out[p_idx], pitch_range[0], pitch_range[1]))
         r = float(np.clip(out[r_idx], roll_range[0], roll_range[1]))
         if coupled_envelope:
-            # Keep extreme combined pitch+roll away from closed-chain linkage singularity.
-            norm = abs(p) / 1.22 + abs(r) / 0.65
+            norm = abs(p) / _DIAMOND_NORM_PITCH + abs(r) / _DIAMOND_NORM_ROLL
             if norm > 1.0:
                 p /= norm
                 r /= norm

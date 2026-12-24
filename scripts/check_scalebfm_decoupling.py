@@ -1012,6 +1012,179 @@ def test_track1_stability_heading_torso_filter_and_warmstart() -> None:
     print("[PASS] test_track1_stability_heading_torso_filter_and_warmstart")
 
 
+def test_sdk_a_recovery_scalebfm_alignment() -> None:
+    """Verify P0-1 IMU isolation, P1-1 transitions, P1-3 ankle diamond parity, and P2 YAML alignment."""
+    import yaml
+    from common.parallel_ankle import guard_ankle_diamond
+    from common.robot_data import RobotData
+    from FSM.fsm_base import FSMStateName
+    from policy.fix.fsm_fix import FSMStateFix
+    from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
+    from policy.sdk_a_to.fsm_sdk_a import FSMStateSDKA
+    from policy.sdk_a_to.protection_runtime import clamp_tiangong3_parallel_ankles
+    from teleop.xrobotoolkit_pico import XRoboToolkitPicoSource
+
+    deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
+    contract = json.loads(deploy_json.read_text())
+    default_q = np.asarray(contract["default_dof_pos"], dtype=np.float64)
+
+    # 1. P0-1: SDK-A -> SCALEBFM must NEVER suffer stale sdk_a_pelvis_quat freeze!
+    rd = RobotData(29, 35)
+    rd.control_dt_ = 0.02
+    rd.config_file_ = str(SDK / "config" / "scalebfm_thor_onboard.yaml")
+    rd.q_a_s_[6:] = default_q.copy()
+    q_stale = np.array([0.8660254, 0.0, 0.5, 0.0], dtype=np.float32)  # 60 deg stale pitch
+    q_live = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)        # live upright
+    rd.sdk_a_imu_quat = q_live.copy()
+    rd.imu_data_[3:6] = np.array([0.1, -0.2, 0.3], dtype=np.float64)
+
+    # 1a. Simulate stale sdk_a_pelvis_quat WITHOUT external_pelvis_imu_override -> ScaleBFM MUST read live sdk_a_imu_quat!
+    rd.sdk_a_pelvis_quat = q_stale.copy()
+    rd.sdk_a_gyro = np.array([9.0, 9.0, 9.0], dtype=np.float32)
+    pico = XRoboToolkitPicoSource(transport="udp_json", port=0)
+    bfm = FSMStateScaleBFM(rd, teleop_source=pico, backend=_StubBackend(default_q.astype(np.float32)), deploy_json_path=deploy_json)
+    q_got, g_got = bfm._read_robot_imu()
+    assert np.allclose(q_got, q_live, atol=1e-5), f"ScaleBFM read stale sdk_a_pelvis_quat instead of live sdk_a_imu_quat: {q_got}"
+    assert np.allclose(g_got, [0.1, -0.2, 0.3], atol=1e-5), f"ScaleBFM read stale sdk_a_gyro: {g_got}"
+
+    # 1b. With explicit external_pelvis_imu_override=True (HIL harness) -> ScaleBFM respects harness pelvis quat!
+    rd.external_pelvis_imu_override = True
+    q_hil, g_hil = bfm._read_robot_imu()
+    assert np.allclose(q_hil, q_stale, atol=1e-5), f"HIL override ignored: {q_hil}"
+    assert np.allclose(g_hil, [9.0, 9.0, 9.0], atol=1e-5)
+    rd.external_pelvis_imu_override = False
+
+    # 1c. Offline fallback when sdk_a_imu_quat is absent -> still reads sdk_a_pelvis_quat!
+    delattr(rd, "sdk_a_imu_quat")
+    q_fb, _ = bfm._read_robot_imu()
+    assert np.allclose(q_fb, q_stale, atol=1e-5)
+    rd.sdk_a_imu_quat = q_live.copy()
+
+    # 1d. FSMStateSDKA.on_exit() cleans up sdk_a_pelvis_quat/sdk_a_gyro/sdk_a_acc written by hardware run()
+    sdka = FSMStateSDKA(rd)
+    sdka.on_enter()
+    sdka.run(SimpleNamespace(fsm_state_command="gotoSDK_A"))
+    assert hasattr(rd, "sdk_a_pelvis_quat") and hasattr(rd, "sdk_a_acc") and sdka._wrote_pelvis_imu is True
+    sdka.on_exit()
+    assert not hasattr(rd, "sdk_a_pelvis_quat"), "FSMStateSDKA.on_exit() leaked sdk_a_pelvis_quat!"
+    assert not hasattr(rd, "sdk_a_gyro"), "FSMStateSDKA.on_exit() leaked sdk_a_gyro!"
+    assert not hasattr(rd, "sdk_a_acc"), "FSMStateSDKA.on_exit() leaked sdk_a_acc!"
+
+    # 1e. External HIL override is NEVER clobbered or deleted by FSMStateSDKA.run()/on_exit()
+    rd.sdk_a_pelvis_quat = q_stale.copy()
+    rd.sdk_a_gyro = np.array([0.5, -0.5, 0.2], dtype=np.float32)
+    rd.external_pelvis_imu_override = True
+    sdka.on_enter()
+    sdka.run(SimpleNamespace(fsm_state_command="gotoSDK_A"))
+    assert np.allclose(rd.sdk_a_pelvis_quat, q_stale, atol=1e-5), "FSMStateSDKA clobbered HIL sdk_a_pelvis_quat!"
+    assert sdka._wrote_pelvis_imu is False
+    sdka.on_exit()
+    assert hasattr(rd, "sdk_a_pelvis_quat") and np.allclose(rd.sdk_a_pelvis_quat, q_stale, atol=1e-5)
+    rd.external_pelvis_imu_override = False
+    delattr(rd, "sdk_a_pelvis_quat")
+
+    # 1f. Corrupted Inf sdk_a_imu_quat falls back cleanly to Euler in FSMStateSDKA (no NaN crash!)
+    rd.sdk_a_imu_quat = np.array([np.inf, 0.0, 0.0, 0.0], dtype=np.float32)
+    rd.imu_data_[0:3] = [0.0, 0.0, 0.0]
+    sdka.on_enter()
+    sdka.run(SimpleNamespace(fsm_state_command="gotoSDK_A"))
+    assert np.isfinite(rd.sdk_a_pelvis_quat).all()
+    sdka.on_exit()
+    rd.sdk_a_imu_quat = q_live.copy()
+
+    # 2. P1-1 + BLOCKER fix: Direct SCALEBFM -> SDK_A blocked, does NOT bypass tilt E-stop -> STOP on tick k+2!
+    from FSM.robot_fsm import RobotFSMImpl
+    from policy.passive.fsm_passive import FSMStatePassive
+    from policy.stop.fsm_stop import FSMStateStop
+
+    assert not sdka.can_enter_from(FSMStateName.SCALEBFM), "Direct SCALEBFM -> SDK_A must be blocked!"
+    assert "FIX" in sdka.last_block_reason
+    assert sdka.can_enter_from(FSMStateName.FIX)
+
+    fsm = RobotFSMImpl.__new__(RobotFSMImpl)
+    fsm.robot_data_ = rd
+    fsm.config = {}
+    fsm.current_state = FSMStateName.SCALEBFM
+    fsm._last_fsm_event = None
+    fsm._blocked_fsm_event = None
+    fsm.state_objects = {
+        FSMStateName.SCALEBFM: bfm,
+        FSMStateName.SDK_A: sdka,
+        FSMStateName.STOP: FSMStateStop(rd),
+        FSMStateName.FIX: FSMStateFix(rd),
+        FSMStateName.PASSIVE: FSMStatePassive(rd),
+    }
+    bfm._teleop_started = True
+    bfm.on_enter()
+    # Operator clicks SDK-A while in SCALEBFM -> blocked once, stays in SCALEBFM
+    latched_flag = SimpleNamespace(fsm_state_command="gotoSDK_A", fsm_event_id=7)
+    fsm.run_fsm(latched_flag)
+    assert fsm.current_state == FSMStateName.SCALEBFM and fsm._blocked_fsm_event == ("gotoSDK_A", 7)
+    # Now simulate a sudden >35 deg tilt E-stop inside SCALEBFM while gotoSDK_A is STILL latched!
+    rd.sdk_a_imu_quat = q_stale.copy()  # 60 deg pitch > 35 deg max_run_tilt_deg
+    fsm.run_fsm(latched_flag)  # tick k+1: SCALEBFM triggers _force_fallback_state=STOP
+    fsm.run_fsm(latched_flag)  # tick k+2: transitions SCALEBFM -> STOP
+    assert fsm.current_state == FSMStateName.STOP
+    # Tick k+3 & k+4: MUST stay in STOP and NEVER fire up SDK_A from the stale latched gotoSDK_A!
+    fsm.run_fsm(latched_flag)
+    fsm.run_fsm(latched_flag)
+    assert fsm.current_state == FSMStateName.STOP, f"E-stop bypassed! Bounced to {fsm.current_state}"
+    # Fresh operator command (fsm_event_id=8 -> gotoFIX) MUST still work!
+    rd.sdk_a_imu_quat = q_live.copy()
+    fsm.run_fsm(SimpleNamespace(fsm_state_command="gotoFIX", fsm_event_id=8))
+    assert fsm.current_state == FSMStateName.FIX
+
+    # 2b. SDK_A -> FIX and SDK_A -> PASSIVE are BOTH torque-continuous (preserve bounded q_d!)
+    fix = FSMStateFix(rd)
+    rd.q_a_s_[6:] = default_q.copy()
+    rd.q_d_s_[6:] = default_q.copy() + 0.15  # active policy torque offset
+    rd.joint_kp_s_[:29] = sdka.kp.copy()
+    rd.joint_kd_s_[:29] = sdka.kd.copy()
+    fix.prepare_transition(FSMStateName.SDK_A)
+    fix.on_enter()
+    assert np.allclose(fix.start, default_q + 0.15, atol=1e-6), "SDK_A -> FIX dropped commanded q_d gravity-comp torque!"
+
+    passive = FSMStatePassive(rd)
+    rd.q_a_s_[6:] = default_q.copy()
+    rd.q_d_s_[6:] = default_q.copy() + 0.15
+    rd.joint_kp_s_[:29] = sdka.kp.copy()
+    rd.joint_kd_s_[:29] = sdka.kd.copy()
+    passive.prepare_transition(FSMStateName.SDK_A)
+    passive.on_enter()
+    assert np.allclose(passive.start_q_, default_q + 0.15, atol=1e-6), "SDK_A -> PASSIVE dropped commanded q_d torque!"
+
+    # 3. P1-3: Recovery clamp_tiangong3_parallel_ankles matches guard_ankle_diamond bit-for-bit
+    rng = np.random.default_rng(7)
+    for _ in range(100):
+        tgt = rng.uniform(-1.5, 1.5, size=29).astype(np.float32)
+        clamped = clamp_tiangong3_parallel_ankles(tgt)
+        expected4 = guard_ankle_diamond([tgt[4], tgt[5], tgt[10], tgt[11]]).astype(np.float32)
+        assert np.allclose([clamped[4], clamped[5], clamped[10], clamped[11]], expected4, atol=1e-6)
+
+    # 4. P2: All 4 scalebfm_*.yaml configs aligned on stability, future_idx, torque_limit_scale & sdk_a_hardware
+    for cfg_name in (
+        "scalebfm_thor_onboard.yaml",
+        "scalebfm_thor_companion.yaml",
+        "scalebfm_orin.yaml",
+        "scalebfm_sim.yaml",
+    ):
+        c = yaml.safe_load((SDK / "config" / cfg_name).read_text())
+        assert c["sdk_a_hardware"] is True, f"{cfg_name}: sdk_a_hardware must align to True"
+        assert abs(float(c["robot_interface"]["torque_limit_scale"]) - 0.95) < 1e-6
+        sb = c["scalebfm"]
+        assert abs(float(sb["torque_limit_scale"]) - 0.95) < 1e-6
+        assert abs(float(sb["entry_warm_start_s"]) - 0.35) < 1e-6
+        assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 5]
+        if cfg_name != "scalebfm_sim.yaml":
+            assert sb["standby_mode"] == 2
+            assert abs(float(sb["heading_slip_bleed_tau_s"]) - 1.2) < 1e-6
+            assert abs(float(sb["heading_max_yaw_err_deg"]) - 18.0) < 1e-6
+            assert sb["teleop"]["process_isolated"] is True
+            assert sb["teleop"]["retarget"]["torso_rot_filter_enabled"] is True
+
+    print("[PASS] test_sdk_a_recovery_scalebfm_alignment")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -1023,6 +1196,7 @@ def main() -> None:
     test_scalebfm_smooth_exit_to_walk_multiamp()
     test_scalebfm_yaml_schema_imu_quat_and_transitions()
     test_track1_stability_heading_torso_filter_and_warmstart()
+    test_sdk_a_recovery_scalebfm_alignment()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 
