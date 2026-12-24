@@ -57,6 +57,7 @@ class RobotFSMImpl(RobotFSM):
         self.current_state = FSMStateName.SDK_A if config.get("sdk_a_only", False) and config.get("sdk_a_autostart", True) else FSMStateName.STOP
         self.state_objects = {}
         self._last_fsm_event = None
+        self._blocked_fsm_event = None
 
         # 初始化所有状态对象
         self._init_states()
@@ -119,16 +120,22 @@ class RobotFSMImpl(RobotFSM):
         """运行FSM"""
         # 检查状态转换
         current_state_obj = self.state_objects[self.current_state]
-        if flag.fsm_state_command == 'gotoFIX':
+        event = (flag.fsm_state_command, getattr(flag, "fsm_event_id", 0))
+        fresh_event = event != self._last_fsm_event
+        self._last_fsm_event = event
+        if fresh_event:
+            self._blocked_fsm_event = None
+
+        is_internal_fallback = getattr(current_state_obj, "_force_fallback_state", None) is not None
+        if self._blocked_fsm_event == event and not is_internal_fallback:
+            next_state = self.current_state
+        elif flag.fsm_state_command == 'gotoFIX':
             next_state = FSMStateName.FIX
         elif flag.fsm_state_command == 'gotoPASSIVE' and FSMStateName.PASSIVE in self.state_objects:
             next_state = FSMStateName.PASSIVE
         else:
             next_state = current_state_obj.check_transition(flag)
 
-        event = (flag.fsm_state_command, getattr(flag, "fsm_event_id", 0))
-        fresh_event = event != self._last_fsm_event
-        self._last_fsm_event = event
         # Reselection is an event, not an exit/re-entry: preserve policy history.
         if fresh_event and next_state == self.current_state:
             handler = getattr(current_state_obj, "on_reselect", None)
@@ -147,9 +154,11 @@ class RobotFSMImpl(RobotFSM):
                     reason = getattr(
                         next_state_obj, "last_block_reason", "transition guard rejected"
                     )
-                    print(
-                        f"FSM transition blocked: {self.current_state.name.replace('SDK_A','SDK-A')} -> {next_state.name.replace('SDK_A','SDK-A')}: {reason}"
-                    )
+                    self._blocked_fsm_event = event
+                    if fresh_event:
+                        print(
+                            f"FSM transition blocked: {self.current_state.name.replace('SDK_A','SDK-A')} -> {next_state.name.replace('SDK_A','SDK-A')}: {reason}"
+                        )
                     self.state_objects[self.current_state].run(flag)
                     return
 
@@ -162,6 +171,11 @@ class RobotFSMImpl(RobotFSM):
                 if hasattr(next_state_obj, "prepare_transition"):
                     next_state_obj.prepare_transition(self.current_state, flag)
                 self.current_state = next_state
+                # Internal safety fallbacks (e.g. tilt E-stop -> STOP or L3 -> FIX) must suppress
+                # any previously latched operator command so the fallback state cannot bounce out
+                # on the very next 50 Hz tick before a fresh operator command arrives.
+                if is_internal_fallback:
+                    self._blocked_fsm_event = event
                 self.state_objects[self.current_state].on_enter()
             else:
                 print(f"Warning: State {next_state.name} not implemented")

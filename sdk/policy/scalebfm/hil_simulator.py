@@ -353,6 +353,7 @@ class ScaleBfmHilSimulator:
         gyro_body = self.mj_data.qvel[3:6].astype(np.float64).copy()
         self.robot_data.sdk_a_pelvis_quat = quat_wxyz.astype(np.float32)
         self.robot_data.sdk_a_gyro = gyro_body.astype(np.float32)
+        self.robot_data.external_pelvis_imu_override = True
 
         # Also fill euler imu_data_ [yaw, pitch, roll, gx, gy, gz, ax, ay, az]
         from scipy.spatial.transform import Rotation

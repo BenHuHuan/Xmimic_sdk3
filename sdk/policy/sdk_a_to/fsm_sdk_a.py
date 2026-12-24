@@ -66,6 +66,9 @@ class FSMStateSDKA(FSMState):
         cfg=yaml.safe_load(Path(config_path).read_text()) if config_path else {}
         self.hardware=cfg.get('sdk_a_hardware',False)
         self.settings=dict(cfg.get('sdk_a',{}))
+        self.require_fix_from_scalebfm=bool(self.settings.get('require_fix_from_scalebfm',True))
+        self.last_block_reason=''
+        self._wrote_pelvis_imu=False
         self.ref_name=self.settings.get('ref_name','STAND')
         self.torque_limit_enabled=bool(self.settings.get('torque_limit_enabled',True))
         self.torque_limit_scale=float(self.settings.get('torque_limit_scale',1.0))
@@ -249,6 +252,7 @@ class FSMStateSDKA(FSMState):
         self.active_kp=self.kp.copy();self.active_kd=self.kd.copy()
         self.robot_data_.joint_kp_s_[:]=self.active_kp;self.robot_data_.joint_kd_s_[:]=self.active_kd
         self.torque_limit_telemetry=None
+        self._wrote_pelvis_imu=False
         if self.protection is not None:
             if self.standalone_safefall:self.protection.reset(previous_request=init_pose)
             else:self.protection.reset()
@@ -257,20 +261,25 @@ class FSMStateSDKA(FSMState):
         d=self.robot_data_
         if self._inference_clock.step():
             if self.hardware:
-                if self.settings.get('imu_input_frame') == 'sdk_body_euler':
-                    if self.settings.get('prefer_imu_quat',False) and hasattr(d,'sdk_a_imu_quat') and np.linalg.norm(d.sdk_a_imu_quat)>0.9:
-                        pelvis=Rotation.from_quat(d.sdk_a_imu_quat,scalar_first=True)
-                    else:
-                        # Match upstream walk_amp exactly: roll, pitch, yaw; body-frame gyro.
-                        pelvis=Rotation.from_euler('xyz',d.imu_data_[[2,1,0]])
-                    d.sdk_a_gyro=np.array(d.imu_data_[3:6],copy=True)
-                    d.sdk_a_acc=np.array(d.imu_data_[6:9],copy=True)
+                if bool(getattr(d,'external_pelvis_imu_override',False)) and hasattr(d,'sdk_a_pelvis_quat'):
+                    # External HIL/sim harness owns sdk_a_pelvis_quat/sdk_a_gyro; do not overwrite or delete.
+                    pelvis=Rotation.from_quat(d.sdk_a_pelvis_quat,scalar_first=True)
                 else:
-                    mount=Rotation.from_quat(self.settings['imu_mount_quat_wxyz'],scalar_first=True)
-                    pelvis=Rotation.from_quat(d.sdk_a_imu_quat,scalar_first=True)*mount.inv()
-                    d.sdk_a_gyro=mount.apply(d.imu_data_[3:6])
-                    d.sdk_a_acc=mount.apply(d.imu_data_[6:9])
-                d.sdk_a_pelvis_quat=pelvis.as_quat(scalar_first=True)
+                    if self.settings.get('imu_input_frame') == 'sdk_body_euler':
+                        if self.settings.get('prefer_imu_quat',False) and hasattr(d,'sdk_a_imu_quat') and np.isfinite(d.sdk_a_imu_quat).all() and np.linalg.norm(d.sdk_a_imu_quat)>0.9:
+                            pelvis=Rotation.from_quat(d.sdk_a_imu_quat,scalar_first=True)
+                        else:
+                            # Match upstream walk_amp exactly: roll, pitch, yaw; body-frame gyro.
+                            pelvis=Rotation.from_euler('xyz',d.imu_data_[[2,1,0]])
+                        d.sdk_a_gyro=np.array(d.imu_data_[3:6],copy=True)
+                        d.sdk_a_acc=np.array(d.imu_data_[6:9],copy=True)
+                    else:
+                        mount=Rotation.from_quat(self.settings['imu_mount_quat_wxyz'],scalar_first=True)
+                        pelvis=Rotation.from_quat(d.sdk_a_imu_quat,scalar_first=True)*mount.inv()
+                        d.sdk_a_gyro=mount.apply(d.imu_data_[3:6])
+                        d.sdk_a_acc=mount.apply(d.imu_data_[6:9])
+                    d.sdk_a_pelvis_quat=pelvis.as_quat(scalar_first=True)
+                    self._wrote_pelvis_imu=True
                 if self.reset:
                     yaw=pelvis.as_euler('xyz')[2]
                     self.heading=Rotation.from_euler('z',yaw).as_quat(scalar_first=True)[None].astype(np.float32)
@@ -356,6 +365,17 @@ class FSMStateSDKA(FSMState):
         d.q_d_s_[6:]=exec_q_d;d.q_dot_d_s_.fill(0);d.tau_d_s_.fill(0)
         d.joint_kp_s_[:]=self.active_kp;d.joint_kd_s_[:]=self.active_kd
         self.target=np.asarray(exec_q_d,dtype=np.float32)
-    def on_exit(self):pass
+    def can_enter_from(self,current_state,_flag=None):
+        if self.require_fix_from_scalebfm and current_state==FSMStateName.SCALEBFM:
+            self.last_block_reason='SDK-A cannot transition directly from SCALEBFM (kp/stance mismatch); transition to FIX first'
+            return False
+        self.last_block_reason=''
+        return True
+    def on_exit(self):
+        if self._wrote_pelvis_imu and not bool(getattr(self.robot_data_,'external_pelvis_imu_override',False)):
+            for attr in ('sdk_a_pelvis_quat','sdk_a_gyro','sdk_a_acc'):
+                if hasattr(self.robot_data_,attr):
+                    delattr(self.robot_data_,attr)
+        self._wrote_pelvis_imu=False
     def check_transition(self,flag):
         return {'gotoMULTIAMP':FSMStateName.MULTIAMP,'gotoDEXAMP':FSMStateName.DEXAMP,'gotoSCALEBFM':FSMStateName.SCALEBFM,'gotoFIX':FSMStateName.FIX,'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,'gotoPASSIVE':FSMStateName.PASSIVE}.get(flag.fsm_state_command,FSMStateName.SDK_A)

@@ -50,7 +50,7 @@ websocket:
 robot_interface:
   clip_actions: false
   torque_limit_enabled: true
-  torque_limit_scale: 1.0
+  torque_limit_scale: 0.95
   power_limit:
     enabled: false
     peak_power_w: 3000.0
@@ -313,7 +313,7 @@ robot_interface:
     normalize: true
 sdk_a_only: true
 sdk_a_autostart: false
-sdk_a_hardware: false
+sdk_a_hardware: true
 sdk_a:
   imu_mount_verified: false
   imu_mount_quat_wxyz:
@@ -354,6 +354,7 @@ scalebfm:
   backend: auto
   ort_intra_threads: 4
   control_mode: 7
+  entry_warm_start_s: 0.35
   l1_fallback_mode: 2
   l1_recover_hold_s: 0.5
   l2_freeze_timeout_s: 0.3
@@ -364,7 +365,7 @@ scalebfm:
   - 2
   - 3
   - 4
-  - 10
+  - 5
   reference_forcing: true
   require_fix_entry: false
   max_entry_tilt_deg: 20.0
@@ -374,7 +375,7 @@ scalebfm:
   low_pose_pelvis_z_m: 0.65
   max_low_pose_tilt_deg: 85.0
   torque_limit_enabled: true
-  torque_limit_scale: 1.0
+  torque_limit_scale: 0.95
   action_filter_enabled: false
   action_filter_alpha: 0.35
   teleop:

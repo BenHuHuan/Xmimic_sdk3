@@ -53,7 +53,7 @@ websocket:
 robot_interface:
   clip_actions: false
   torque_limit_enabled: true
-  torque_limit_scale: 1.0
+  torque_limit_scale: 0.95
   power_limit:
     enabled: false
     peak_power_w: 3000.0
@@ -392,7 +392,7 @@ scalebfm:
   low_pose_pelvis_z_m: 0.65
   max_low_pose_tilt_deg: 85.0
   torque_limit_enabled: true
-  torque_limit_scale: 1.0
+  torque_limit_scale: 0.95
   action_filter_enabled: false
   action_filter_alpha: 0.35
   teleop:
