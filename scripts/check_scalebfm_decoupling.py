@@ -814,6 +814,33 @@ def test_scalebfm_yaml_schema_imu_quat_and_transitions() -> None:
     bfm_jit.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
     assert bfm_jit._teleop_paused is False, "Right A was falsely rejected during transient 0.50s Wi-Fi jitter!"
 
+    # 7) Verify retarget_max_hz throttles retargeting while keeping 100% immediate Right-A button delivery
+    thor_cfg = yaml.safe_load((SDK / "config" / "scalebfm_thor_onboard.yaml").read_text())
+    t_teleop = thor_cfg["scalebfm"]["teleop"]
+    assert t_teleop.get("cpu_affinity") is None, "Thor teleop must not pin GIL-holding thread onto saturated CPU 11"
+    assert float(t_teleop.get("retarget_max_hz", 0.0)) == 60.0
+    pico_cap = XRoboToolkitPicoSource(
+        transport="udp_json", host="127.0.0.1", port=0, retarget_max_hz=20.0, button_debounce_s=0.0
+    )
+    pico_cap.start()
+    try:
+        assert pico_cap._sock is not None
+        cap_port = pico_cap._sock.getsockname()[1]
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # Packet 1 triggers retarget + syncs seq=0
+            tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 0}}).encode(), ("127.0.0.1", cap_port))
+            time.sleep(0.015)
+            # Packet 2 arrives 15ms later (<50ms retarget cap) with seq=1 -> retarget skipped, button MUST still fire!
+            tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 1}}).encode(), ("127.0.0.1", cap_port))
+            time.sleep(0.015)
+            assert pico_cap.consume_button_events().get("toggle_teleop") is True, "retarget_max_hz dropped Right-A button event!"
+            assert pico_cap.buffer.stats()[3] == 1, f"Expected 1 retargeted frame under 20Hz cap, got {pico_cap.buffer.stats()[3]}"
+        finally:
+            tx.close()
+    finally:
+        pico_cap.stop()
+
     print("[PASS] test_scalebfm_yaml_schema_imu_quat_and_transitions")
 
 

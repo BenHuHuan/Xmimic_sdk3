@@ -66,6 +66,14 @@ export XMIGCS_TELEMETRY_RECORD="0"
 export XMIGCS_TELEMETRY_SIDECAR="$SIDECAR_TARGET"
 export XMIGCS_DASHBOARD="0"
 export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+# Leave CPU affinity unpinned by default so Linux schedules our low-CPU 50 Hz thread onto
+# whichever Thor core is idle (vendor nav/patrol/SLAM processes saturate cores 7/8/10/11).
+# Set THOR_CPUS="6-8,10-12" to override manually if desired.
+THOR_CPUS="${THOR_CPUS:-auto}"
 
 TS=$(date +%Y%m%d_%H%M%S)
 LOG_DIR="$ROOT/output/terminal_logs"
@@ -75,19 +83,19 @@ LOG_FILE="$LOG_DIR/thor_${TS}_$$.log"
 REC_LOG="$LOG_DIR/thor_rec_${TS}_$$.log"
 
 echo "[Thor ScaleBFM] ROOT=$ROOT"
-echo "[Thor ScaleBFM] CONFIG=$XMIGCS_CONFIG | POWER_LIMIT=${XMIGCS_POWER_LIMIT}W | ROS_DOMAIN_ID=$ROS_DOMAIN_ID | CPUs=6-8,10-12"
+echo "[Thor ScaleBFM] CONFIG=$XMIGCS_CONFIG | POWER_LIMIT=${XMIGCS_POWER_LIMIT}W | ROS_DOMAIN_ID=$ROS_DOMAIN_ID | CPUs=$THOR_CPUS"
 echo "[Thor ScaleBFM] Runtime log    : $LOG_FILE"
 if [ "$SILENT_RECORD" != "0" ]; then
     if [ "$DASHBOARD_OPT" = "1" ]; then
-        echo "[Thor ScaleBFM] Blackbox + UI  : $REC_DIR (isolated CPU 4, sidecar :$SIDECAR_PORT, Web UI :$DASHBOARD_PORT)"
+        echo "[Thor ScaleBFM] Blackbox + UI  : $REC_DIR (isolated proc nice +10, sidecar :$SIDECAR_PORT, Web UI :$DASHBOARD_PORT)"
     else
-        echo "[Thor ScaleBFM] Silent blackbox: $REC_DIR (isolated CPU 4, sidecar :$SIDECAR_PORT, Web UI OFF, zero GIL impact)"
+        echo "[Thor ScaleBFM] Silent blackbox: $REC_DIR (isolated proc nice +10, sidecar :$SIDECAR_PORT, Web UI OFF, zero GIL impact)"
     fi
 else
     echo "[Thor ScaleBFM] Blackbox       : OFF (--no-record) | sidecar TX -> $SIDECAR_TARGET"
 fi
 
-# Start isolated read-only blackbox recorder in a SEPARATE OS process on spare CPU 4
+# Start isolated read-only blackbox recorder in a SEPARATE OS process (lower priority, zero control GIL impact)
 REC_PID=""
 if [ "$SILENT_RECORD" != "0" ]; then
     PROBE_ARGS=(
@@ -102,7 +110,7 @@ if [ "$SILENT_RECORD" != "0" ]; then
     fi
     (
         export PYTHONPATH="$ROOT/sdk${PYTHONPATH:+:$PYTHONPATH}"
-        exec taskset -c 4 python3 "$ROOT/scripts/robot_telemetry_probe.py" "${PROBE_ARGS[@]}"
+        exec nice -n 10 python3 "$ROOT/scripts/robot_telemetry_probe.py" "${PROBE_ARGS[@]}"
     ) >"$REC_LOG" 2>&1 &
     REC_PID=$!
 fi
@@ -111,7 +119,7 @@ cleanup() {
     trap '' EXIT
     if [ -n "${REC_PID:-}" ] && kill -0 "$REC_PID" 2>/dev/null; then
         kill -INT "$REC_PID" 2>/dev/null || true
-        for _ in $(seq 1 32); do
+        for _ in $(seq 1 48); do
             kill -0 "$REC_PID" 2>/dev/null || break
             sleep 0.25
         done
@@ -130,4 +138,8 @@ exec 3>&1
 export TG_CONSOLE_FD=3
 
 cd "$ROOT/sdk"
-taskset -c 6-8,10-12 python3 rl_control_node.py "${PASS_ARGS[@]}" >>"$LOG_FILE" 2>&1
+if [ "$THOR_CPUS" != "auto" ] && [ -n "$THOR_CPUS" ]; then
+    taskset -c "$THOR_CPUS" python3 rl_control_node.py "${PASS_ARGS[@]}" >>"$LOG_FILE" 2>&1
+else
+    python3 rl_control_node.py "${PASS_ARGS[@]}" >>"$LOG_FILE" 2>&1
+fi

@@ -492,6 +492,10 @@ class _TensorRtEngineRunner:
             self._torch = None
 
         if self._torch is not None:
+            try:
+                self._torch.set_num_threads(1)
+            except Exception:
+                pass
             self._torch.cuda.set_device(self._device_id)
             self._stream = self._torch.cuda.Stream(device=self._device_id)
             self.buffer_mode = "torch_cuda"
@@ -511,6 +515,8 @@ class _TensorRtEngineRunner:
         self._out_meta: Dict[str, Tuple[Tuple[int, ...], np.dtype]] = {}
         self._in_tensors: Dict[str, Any] = {}
         self._out_tensors: Dict[str, Any] = {}
+        self._in_host_tensors: Dict[str, Any] = {}
+        self._out_host_tensors: Dict[str, Any] = {}
         self._in_ptrs: Dict[str, int] = {}
         self._out_ptrs: Dict[str, int] = {}
         self._out_host: Dict[str, np.ndarray] = {}
@@ -555,10 +561,16 @@ class _TensorRtEngineRunner:
         if self._torch is not None:
             t_dt = self._trt_to_torch_dtype(trt_dtype)
             buf = self._torch.empty(shape, dtype=t_dt, device=f"cuda:{self._device_id}")
+            try:
+                host_buf = self._torch.empty(shape, dtype=t_dt, pin_memory=True)
+            except Exception:
+                host_buf = self._torch.empty(shape, dtype=t_dt)
             if is_input:
                 self._in_tensors[name] = buf
+                self._in_host_tensors[name] = host_buf
             else:
                 self._out_tensors[name] = buf
+                self._out_host_tensors[name] = host_buf
             return int(buf.data_ptr())
 
         assert self._cudart is not None
@@ -607,8 +619,10 @@ class _TensorRtEngineRunner:
             with torch.cuda.stream(self._stream):
                 for name, arr in feed.items():
                     dst = self._in_tensors[name]
-                    src = torch.from_numpy(np.ascontiguousarray(arr)).to(dtype=dst.dtype)
-                    dst.copy_(src, non_blocking=True)
+                    h_in = self._in_host_tensors[name]
+                    _, np_dt = self._in_meta[name]
+                    np.copyto(h_in.numpy(), np.asarray(arr, dtype=np_dt))
+                    dst.copy_(h_in, non_blocking=True)
 
                 if self._use_cuda_graph and self._graph_captured:
                     self._graph.replay()
@@ -623,9 +637,11 @@ class _TensorRtEngineRunner:
                 else:
                     self._launch_engine(int(self._stream.cuda_stream))
                     self._warmup_runs += 1
+                self._out_host_tensors["tgt_dof_pos"].copy_(self._out_tensors["tgt_dof_pos"], non_blocking=True)
+                self._out_host_tensors["raw_action"].copy_(self._out_tensors["raw_action"], non_blocking=True)
             self._stream.synchronize()
-            tgt = self._out_tensors["tgt_dof_pos"].float().cpu().numpy()
-            raw = self._out_tensors["raw_action"].float().cpu().numpy()
+            tgt = np.asarray(self._out_host_tensors["tgt_dof_pos"].numpy(), dtype=np.float32).copy()
+            raw = np.asarray(self._out_host_tensors["raw_action"].numpy(), dtype=np.float32).copy()
             return tgt, raw
 
         assert self._cudart is not None

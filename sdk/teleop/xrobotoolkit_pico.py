@@ -173,6 +173,7 @@ class XRoboToolkitPicoSource(TeleopSource):
         ankle_timeout_s: float = 0.10,
         stream_timeout_s: float = 0.30,
         poll_hz: float = 90.0,
+        retarget_max_hz: Optional[float] = None,
         cpu_affinity: Optional[Sequence[int]] = None,
         ring_capacity: int = 2000,
         button_debounce_s: float = 0.30,
@@ -188,6 +189,9 @@ class XRoboToolkitPicoSource(TeleopSource):
         self.ankle_timeout_s = float(ankle_timeout_s)
         self.stream_timeout_s = float(stream_timeout_s)
         self.poll_dt = 1.0 / max(float(poll_hz), 10.0)
+        self.retarget_min_dt = (
+            (1.0 / float(retarget_max_hz)) if (retarget_max_hz is not None and float(retarget_max_hz) > 0.0) else 0.0
+        )
         self.cpu_affinity = list(cpu_affinity) if cpu_affinity is not None else None
         self.button_debounce_s = max(float(button_debounce_s), 0.0)
 
@@ -431,6 +435,7 @@ class XRoboToolkitPicoSource(TeleopSource):
             except Exception:
                 pass
 
+        last_retarget_t = -1e9
         while self._running.is_set():
             if self.transport == "sdk":
                 t_loop = time.monotonic()
@@ -479,7 +484,17 @@ class XRoboToolkitPicoSource(TeleopSource):
                                 pass
                     payload = json.loads(raw_packets[-1].decode("utf-8"))
                     if isinstance(payload, dict):
-                        self.ingest_payload(payload, t_mono=now_rx)
+                        # Optional retarget rate cap (e.g. 60 Hz for 50 Hz RL): always process
+                        # button events at full 120 Hz UDP rate, but throttle pure-Python SE(3)
+                        # retargeting so it cuts GIL pressure in half with zero button latency.
+                        if self.retarget_min_dt > 0.0 and (now_rx - last_retarget_t) < self.retarget_min_dt:
+                            last_btns = payload.get("buttons")
+                            if isinstance(last_btns, dict) and last_btns:
+                                with self._meta_lock:
+                                    self._process_buttons_locked(last_btns, now_rx)
+                        else:
+                            self.ingest_payload(payload, t_mono=now_rx)
+                            last_retarget_t = now_rx
                 except Exception:
                     with self._meta_lock:
                         self._dropped_frames += 1
