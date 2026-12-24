@@ -446,6 +446,38 @@ class FSMStateScaleBFM(FSMState):
     def request_recalibrate(self) -> None:
         self._calibrated = False
 
+    def telemetry_snapshot(self, now_mono: Optional[float] = None) -> Dict[str, Any]:
+        """O(1) ScaleBFM + PICO state snapshot for the zero-interference telemetry sidecar."""
+        snap: Dict[str, Any] = {}
+        if hasattr(self.teleop, "telemetry_snapshot"):
+            try:
+                snap = self.teleop.telemetry_snapshot(now_mono=now_mono)
+            except Exception:
+                snap = {}
+        elif self.teleop is not None:
+            latest = self.teleop.latest_frame()
+            h = self.teleop.health(now_mono=now_mono)
+            snap = {
+                "connected": bool(h.connected),
+                "pico_t_mono_ns": int(latest.t_mono * 1e9) if latest is not None else 0,
+                "pico_t_wall_ns": 0,
+                "pico_age_ms": float(h.frame_age_s * 1000.0) if np.isfinite(h.frame_age_s) else float("nan"),
+                "retarget_ms": float(h.retarget_ms),
+                "right_a_seq": 0,
+                "valid_mask": latest.valid_mask if latest is not None else None,
+                "ret_pos_w": latest.body_pos_w if latest is not None else None,
+                "ret_quat_wxyz": latest.body_quat_wxyz if latest is not None else None,
+                "raw_pos": None,
+                "raw_quat_wxyz": None,
+            }
+        snap["teleop_paused"] = bool(self._teleop_paused)
+        snap["l1_degraded"] = bool(self._degraded_l1)
+        snap["l2_frozen"] = bool(self._degraded_l2)
+        snap["blend_mode"] = self._blend_mode or ""
+        snap["blend_u"] = float(self.last_telemetry.get("blend_u", 0.0))
+        snap["ref_pelvis_z"] = float(self._last_ref_pelvis_z)
+        return snap
+
     def ensure_teleop_started(self) -> None:
         """Start teleop receiver early (e.g. UDP:9765) so ring buffer is warm before entering SCALEBFM."""
         if not self._teleop_started:

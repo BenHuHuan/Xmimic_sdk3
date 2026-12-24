@@ -95,19 +95,51 @@ class XMIGCSControlNode(Node):
         # 初始化控制系统
         self._init_control_system()
 
-        # 自动时间戳同步遥测黑匣子（纯只读订阅，零控制指令；可通过 XMIGCS_TELEMETRY_RECORD=0 关闭）
+        # 自动时间戳同步遥测黑匣子（纯只读，零控制指令）:
+        #   - 真机默认 `outproc`（零 GIL 干扰）：进程内完全关闭 recorder 与 dashboard，仅每 50 Hz
+        #     tick 末尾做一次 ~15 us 非阻塞 UDP 二进制快照发往独立黑匣子进程（默认 127.0.0.1:9770）。
+        #   - 仿真默认 `inproc`（进程内录包，dashboard 默认关闭，需 --dashboard 或 XMIGCS_DASHBOARD=1 开启）。
+        #   - 兼容 XMIGCS_TELEMETRY_RECORD=0/1 与 XMIGCS_TELEMETRY_MODE={auto,outproc,inproc,off}。
         self.telemetry_recorder = None
         self.telemetry_dashboard = None
+        self.telemetry_sidecar_tx = None
         trec_cfg = self.config.get('telemetry_record') or {}
-        trec_enabled = (
-            os.environ.get('XMIGCS_TELEMETRY_RECORD', '1').strip().lower() not in ('0', 'false', 'off', 'no')
-            and bool(trec_cfg.get('enabled', True))
-        )
+        tmode_raw = os.environ.get('XMIGCS_TELEMETRY_MODE', str(trec_cfg.get('mode', 'auto'))).strip().lower()
+        trec_env = os.environ.get('XMIGCS_TELEMETRY_RECORD', '').strip().lower()
         dash_enabled = (
             os.environ.get('XMIGCS_DASHBOARD', '0').strip().lower() in ('1', 'true', 'on', 'yes')
             or bool(trec_cfg.get('dashboard', False))
         )
-        if trec_enabled or dash_enabled:
+        if tmode_raw == 'auto':
+            if trec_env in ('0', 'false', 'off', 'no'):
+                tmode = 'outproc' if not self.sim else 'off'
+            elif trec_env in ('1', 'true', 'on', 'yes'):
+                tmode = 'inproc'
+            else:
+                tmode = 'inproc' if self.sim else 'outproc'
+        else:
+            tmode = tmode_raw
+
+        sidecar_spec = os.environ.get('XMIGCS_TELEMETRY_SIDECAR', str(trec_cfg.get('sidecar_target', '127.0.0.1:9770'))).strip()
+        if tmode != 'off' and sidecar_spec.lower() not in ('', '0', 'off', 'false', 'none'):
+            try:
+                from common.telemetry_sidecar import TelemetrySidecarTX
+                self.telemetry_sidecar_tx = TelemetrySidecarTX(target=sidecar_spec)
+                self.get_logger().info(
+                    f"[Telemetry] Zero-overhead UDP sidecar TX -> {self.telemetry_sidecar_tx.target[0]}:{self.telemetry_sidecar_tx.target[1]} (mode={tmode})"
+                )
+            except Exception as exc:
+                self.get_logger().warn(f"[Telemetry] Sidecar TX disabled ({exc})")
+
+        trec_enabled = (
+            tmode == 'inproc'
+            and trec_env not in ('0', 'false', 'off', 'no')
+            and bool(trec_cfg.get('enabled', True))
+        )
+        # In `outproc` mode, the optional web dashboard lives inside the isolated recorder process
+        # (`robot_telemetry_probe.py --dashboard`), NEVER inside the 50 Hz real-time control process.
+        inproc_dash = bool(dash_enabled and tmode == 'inproc')
+        if trec_enabled or inproc_dash:
             try:
                 from common.telemetry_recorder import RobotTelemetryRecorder
 
@@ -115,13 +147,14 @@ class XMIGCSControlNode(Node):
                     self,
                     out_dir=trec_cfg.get('out_dir') or os.environ.get('XMIGCS_TELEMETRY_DIR') or None,
                     enable_recording=trec_enabled,
+                    enable_dashboard=inproc_dash,
                     mode='sim' if self.sim else 'hardware',
                 )
                 if trec_enabled:
                     self.get_logger().info(
                         f"[Telemetry] Auto timestamp-synced recording -> {self.telemetry_recorder.out_dir}"
                     )
-                if dash_enabled:
+                if inproc_dash:
                     from common.telemetry_dashboard import TelemetryDashboardServer
 
                     dash_port = int(os.environ.get('XMIGCS_DASHBOARD_PORT', trec_cfg.get('dashboard_port', 8766)))
@@ -331,21 +364,50 @@ class XMIGCSControlNode(Node):
             # 发布控制命令
             self.robot_interface.update_param(current_state=self.robot_fsm.get_current_state())
             self._send_control_commands(self.robot_data.control_flag)
-            if self.telemetry_recorder is not None:
+            if self.telemetry_sidecar_tx is not None or self.telemetry_recorder is not None:
                 try:
                     cur_st = self.robot_fsm.get_current_state()
                     st_obj = self.robot_fsm.state_objects.get(cur_st)
                     pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
                     cmode = int(getattr(st_obj, 'active_mode', -1))
-                    self.telemetry_recorder.record_sync_tick(
-                        robot_data=self.robot_data,
-                        fsm_state_name=cur_st.name,
-                        fsm_state_id=int(cur_st.value),
-                        fsm_ms=fsm_ms,
-                        policy_infer_ms=pol_ms,
-                        control_mode=cmode,
-                        power_limit_stats=getattr(self.robot_interface, 'last_power_limit_stats', None),
-                    )
+                    pl_stats = getattr(self.robot_interface, 'last_power_limit_stats', None)
+                    pico_snap = None
+                    bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
+                    if bfm_obj is not None and hasattr(bfm_obj, 'telemetry_snapshot'):
+                        if cur_st == FSMStateName.SCALEBFM or getattr(bfm_obj, '_teleop_started', False):
+                            pico_snap = bfm_obj.telemetry_snapshot()
+                    t_mono_ns = time.monotonic_ns()
+                    t_wall_ns = time.time_ns()
+                    if self.telemetry_sidecar_tx is not None:
+                        self.telemetry_sidecar_tx.emit(
+                            ctrl_t_mono_ns=t_mono_ns,
+                            ctrl_t_wall_ns=t_wall_ns,
+                            fsm_state_name=cur_st.name,
+                            fsm_state_id=int(cur_st.value),
+                            fsm_ms=fsm_ms,
+                            policy_infer_ms=pol_ms,
+                            control_mode=cmode,
+                            cmd_q_d_s=self.robot_data.q_d_s_[6:35],
+                            cmd_q_d_p=self.robot_data.q_d_p_[6:35],
+                            cmd_tau_d_p=self.robot_data.tau_d_p_[6:35],
+                            power_limit_stats=pl_stats,
+                            pico_state=pico_snap,
+                        )
+                    if self.telemetry_recorder is not None:
+                        self.telemetry_recorder.record_sync_tick(
+                            robot_data=self.robot_data,
+                            fsm_state_name=cur_st.name,
+                            fsm_state_id=int(cur_st.value),
+                            fsm_ms=fsm_ms,
+                            policy_infer_ms=pol_ms,
+                            control_mode=cmode,
+                            power_limit_stats=pl_stats,
+                            sidecar={
+                                "ctrl_t_mono_ns": t_mono_ns,
+                                "ctrl_t_wall_ns": t_wall_ns,
+                                "pico_state": pico_snap,
+                            } if pico_snap is not None else None,
+                        )
                 except Exception:
                     pass
             if self._safe_shutdown_requested.is_set():
@@ -531,6 +593,12 @@ class XMIGCSControlNode(Node):
         if self.control_thread and self.control_thread.is_alive():
             self.control_thread.join(timeout=1.0)
 
+        if getattr(self, 'telemetry_sidecar_tx', None) is not None:
+            try:
+                self.telemetry_sidecar_tx.close()
+            except Exception:
+                pass
+            self.telemetry_sidecar_tx = None
         if getattr(self, 'telemetry_dashboard', None) is not None:
             try:
                 self.telemetry_dashboard.stop()

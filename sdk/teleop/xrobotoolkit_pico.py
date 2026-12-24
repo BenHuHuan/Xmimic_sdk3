@@ -202,6 +202,11 @@ class XRoboToolkitPicoSource(TeleopSource):
         self._last_raw_pos: Optional[np.ndarray] = None
         self._last_raw_quat: Optional[np.ndarray] = None
         self._last_raw_valid: Optional[np.ndarray] = None
+        self._last_ret_pos: Optional[np.ndarray] = None
+        self._last_ret_quat: Optional[np.ndarray] = None
+        self._last_ret_valid: Optional[np.ndarray] = None
+        self._last_rx_mono_ns: int = 0
+        self._last_src_wall_ns: int = 0
         self._dropped_frames = 0
         self._last_retarget_ms = 0.0
         self._pending_buttons: Dict[str, Any] = {}
@@ -336,10 +341,27 @@ class XRoboToolkitPicoSource(TeleopSource):
         ret_pos, ret_quat, ret_valid = self.retargeter.retarget(raw_pos, raw_quat, raw_valid, now)
         retarget_ms = (time.perf_counter() - t0) * 1000.0
 
+        now_ns = time.monotonic_ns()
+        src_ts_raw = payload.get("timestamp")
+        src_wall_ns = 0
+        if src_ts_raw is not None:
+            try:
+                ts_f = float(src_ts_raw)
+                if np.isfinite(ts_f) and ts_f > 1e8:
+                    src_wall_ns = int(ts_f * 1e9) if ts_f < 1e12 else int(ts_f)
+            except (TypeError, ValueError):
+                src_wall_ns = 0
+
         with self._meta_lock:
             self._last_raw_pos = raw_pos
             self._last_raw_quat = raw_quat
             self._last_raw_valid = raw_valid
+            self._last_ret_pos = ret_pos
+            self._last_ret_quat = ret_quat
+            self._last_ret_valid = ret_valid
+            self._last_rx_mono_ns = now_ns
+            if src_wall_ns > 0:
+                self._last_src_wall_ns = src_wall_ns
             self._last_retarget_ms = retarget_ms
             for i in range(14):
                 if bool(ret_valid[i]):
@@ -506,3 +528,33 @@ class XRoboToolkitPicoSource(TeleopSource):
             out = dict(self._pending_buttons)
             self._pending_buttons.clear()
         return out
+
+    def telemetry_snapshot(self, now_mono: Optional[float] = None) -> Dict[str, Any]:
+        """O(1) non-blocking snapshot of latest PICO raw + retargeted poses & timestamps."""
+        now_s = time.monotonic() if now_mono is None else float(now_mono)
+        now_ns = time.monotonic_ns()
+        size, age_s, _, _ = self.buffer.stats(now_mono=now_s)
+        with self._meta_lock:
+            rx_ns = int(self._last_rx_mono_ns)
+            src_wall_ns = int(self._last_src_wall_ns)
+            ret_ms = float(self._last_retarget_ms)
+            raw_p = self._last_raw_pos
+            raw_q = self._last_raw_quat
+            ret_p = self._last_ret_pos
+            ret_q = self._last_ret_quat
+            valid = self._last_ret_valid if self._last_ret_valid is not None else self._last_raw_valid
+            right_a_seq = int(self._last_button_seq.get("toggle_teleop", 0))
+        age_ms = (now_ns - rx_ns) * 1e-6 if rx_ns > 0 else float("nan")
+        return {
+            "connected": bool(size > 0 and age_s <= self.stream_timeout_s),
+            "pico_t_mono_ns": rx_ns,
+            "pico_t_wall_ns": src_wall_ns,
+            "pico_age_ms": age_ms,
+            "retarget_ms": ret_ms,
+            "right_a_seq": right_a_seq,
+            "valid_mask": valid,
+            "ret_pos_w": ret_p,
+            "ret_quat_wxyz": ret_q,
+            "raw_pos": raw_p,
+            "raw_quat_wxyz": raw_q,
+        }
