@@ -583,6 +583,73 @@ def test_scalebfm_smooth_exit_to_fix_and_passive() -> None:
     print("[PASS] test_scalebfm_smooth_exit_to_fix_and_passive")
 
 
+def test_scalebfm_smooth_exit_to_walk_multiamp() -> None:
+    """Verify torque-continuous SCALEBFM -> WALK (MULTIAMP) split-body cosine handoff and YAML wiring."""
+    import yaml
+    from common.robot_data import RobotData
+    from FSM.fsm_base import FSMStateName
+    from policy.multi_amp.fsm_multiamp import FSMStateMULTIAMP
+
+    deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
+    contract = json.loads(deploy_json.read_text())
+    bfm_kp = np.asarray(contract["kp"], dtype=np.float64)
+    bfm_kd = np.asarray(contract["kd"], dtype=np.float64)
+
+    # 1. Verify all 4 scalebfm_*.yaml include MULTIAMP in torque_limit_states, waist & arms control
+    for cfg_name in (
+        "scalebfm_sim.yaml",
+        "scalebfm_orin.yaml",
+        "scalebfm_thor_companion.yaml",
+        "scalebfm_thor_onboard.yaml",
+    ):
+        cfg = yaml.safe_load((SDK / "config" / cfg_name).read_text())
+        ri = cfg["robot_interface"]
+        for key in ("torque_limit_states", "waist_control_status", "arms_control_status"):
+            assert "MULTIAMP" in ri.get(key, []), f"{cfg_name}: missing MULTIAMP in {key}"
+
+    # 2. Verify torque-continuous SCALEBFM -> MULTIAMP handoff (0 Nm jump on tick 0 + gentle upper blend)
+    rd = RobotData(29, 35)
+    rd.control_dt_ = 0.02
+    rd.config_file_ = str(SDK / "config" / "scalebfm_sim.yaml")
+    qa = np.asarray(contract["default_dof_pos"], dtype=np.float64).copy()
+    qa[15] = -1.10  # raised left arm in teleop
+    qa[22] = -1.10  # raised right arm in teleop
+    qd_bfm = qa.copy()
+    qd_bfm[4] -= 0.28  # ankle gravity-comp offset
+    qd_bfm[10] -= 0.28
+    rd.q_a_s_[6:] = qa
+    rd.q_d_s_[6:] = qd_bfm
+    rd.joint_kp_s_[:29] = bfm_kp
+    rd.joint_kd_s_[:29] = bfm_kd
+    rd.imu_data_[:] = 0.0
+
+    walk = FSMStateMULTIAMP(rd)
+    walk.prepare_transition(FSMStateName.SCALEBFM, SimpleNamespace(fsm_state_command="gotoMULTIAMP"))
+    walk.on_enter()
+    assert walk._exact_zero_start is True
+    assert walk._active_leg_steps >= 20
+    assert walk._active_upper_steps >= 60
+
+    # Tick 0: exact q_d, kp, kd match last SCALEBFM command (0 Nm step jump!)
+    walk.run(SimpleNamespace(fsm_state_command="gotoMULTIAMP"))
+    assert np.allclose(rd.q_d_s_[6:], qd_bfm, atol=1e-9), "SCALEBFM -> WALK tick 0 jumped q_d!"
+    assert np.allclose(rd.joint_kp_s_[:29], bfm_kp, atol=1e-9), "SCALEBFM -> WALK tick 0 jumped kp!"
+    assert np.allclose(rd.joint_kd_s_[:29], bfm_kd, atol=1e-9), "SCALEBFM -> WALK tick 0 jumped kd!"
+
+    # Run full upper blend and verify smooth gain ramp to MULTIAMP target gains
+    prev_kp = rd.joint_kp_s_[:29].copy()
+    max_kp_step = 0.0
+    for _ in range(walk._active_max_steps + 3):
+        walk.run(SimpleNamespace(fsm_state_command="gotoMULTIAMP"))
+        max_kp_step = max(max_kp_step, float(np.max(np.abs(rd.joint_kp_s_[:29] - prev_kp))))
+        prev_kp = rd.joint_kp_s_[:29].copy()
+    assert max_kp_step < 10.0, f"Discontinuous kp jump during SCALEBFM -> WALK: {max_kp_step:.2f}"
+    assert np.allclose(rd.joint_kp_s_[:29][walk.policy_to_motor], walk.kp, atol=1e-6)
+    assert np.allclose(rd.joint_kd_s_[:29][walk.policy_to_motor], walk.kd, atol=1e-6)
+
+    print("[PASS] test_scalebfm_smooth_exit_to_walk_multiamp")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -591,6 +658,7 @@ def main() -> None:
     test_xrobotoolkit_sdk_live_compat()
     test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp()
     test_scalebfm_smooth_exit_to_fix_and_passive()
+    test_scalebfm_smooth_exit_to_walk_multiamp()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 
