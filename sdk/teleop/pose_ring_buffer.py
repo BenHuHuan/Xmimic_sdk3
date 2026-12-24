@@ -212,22 +212,28 @@ class PoseRingBuffer:
         policy_dt: float,
         *,
         now_mono: Optional[float] = None,
-        pelvis_vel_window_s: float = 0.08,
+        pelvis_vel_window_s: float = 0.10,
         limb_vel_window_s: float = 0.06,
-        limb_extrap_max_s: float = 0.06,
-        limb_extrap_damping: float = 0.50,
-        pelvis_vel_deadzone_mps: float = 0.04,
-        limb_vel_deadzone_mps: float = 0.05,
-        pelvis_vel_max_mps: float = 1.20,
-        limb_vel_max_mps: float = 1.50,
+        pelvis_extrap_max_s: float = 0.10,
+        limb_extrap_max_s: float = 0.05,
+        limb_extrap_damping: float = 0.45,
+        pelvis_vel_deadzone_mps: float = 0.05,
+        lateral_vel_deadzone_mps: float = 0.10,
+        lateral_vel_damping: float = 0.15,
+        limb_vel_deadzone_mps: float = 0.06,
+        pelvis_vel_max_mps: float = 1.00,
+        limb_vel_max_mps: float = 1.40,
+        yaw_extrap_max_s: float = 0.08,
+        yaw_rate_deadzone_rps: float = 0.12,
+        yaw_rate_max_rps: float = 1.20,
+        yaw_extrap_damping: float = 0.45,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
         """Zero-artificial-delay lookahead query: anchors slot 0 at exact `latest_t` (0 ms lag).
 
-        Eliminates the 100-200 ms causal ring-buffer delay by placing the freshest measured frame
-        directly at `k = 0`, while predicting slots `k = 1..K-1` over `future_idx * policy_dt`
-        via damped finite-difference velocity extrapolation (pelvis XY translation + pelvis-relative
-        limb velocity with deadzones and clamps). Verified in 500 Hz MuJoCo: cuts physical arm lag
-        from 240 ms -> 80 ms while preserving full walking drive and improving standing stability.
+        Decomposes pelvis XY velocity in the operator's heading frame so clean forward drive
+        is preserved while noisy lateral stepping sway is strongly damped (`lateral_vel_damping`),
+        and applies phase-aligned damped yaw extrapolation to `quat_k` so translation and heading
+        never desynchronize during turns.
         """
         now = time.monotonic() if now_mono is None else float(now_mono)
         fidx = [int(x) for x in future_idx]
@@ -247,17 +253,37 @@ class PoseRingBuffer:
             return None
         p_hist, q_hist, valid_mask = res
         p_pel_prev, p_limb_prev, p_now = p_hist[0], p_hist[1], p_hist[2]
-        q_now = q_hist[2]
+        q_pel_prev, q_now = q_hist[0], q_hist[2]
 
-        # Pelvis horizontal XY velocity (drives walking/stepping over full 0..200 ms horizon)
+        # Current pelvis heading yaw for forward/lateral velocity decomposition
+        qw, qx, qy, qz = float(q_now[0, 0]), float(q_now[0, 1]), float(q_now[0, 2]), float(q_now[0, 3])
+        yaw_now = float(np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)))
+        pw, px, py, pz = float(q_pel_prev[0, 0]), float(q_pel_prev[0, 1]), float(q_pel_prev[0, 2]), float(q_pel_prev[0, 3])
+        yaw_prev = float(np.arctan2(2.0 * (pw * pz + px * py), 1.0 - 2.0 * (py * py + pz * pz)))
+
+        # Pelvis horizontal XY velocity (heading-aligned: preserve forward drive, damp noisy lateral sway)
         dt_pel = latest_t - t_pel_prev
+        yaw_rate = 0.0
         if dt_pel >= 0.025:
-            v_xy = (p_now[0, :2] - p_pel_prev[0, :2]) / float(dt_pel)
+            v_raw = (p_now[0, :2] - p_pel_prev[0, :2]) / float(dt_pel)
+            cy, sy = float(np.cos(yaw_now)), float(np.sin(yaw_now))
+            v_fwd = cy * float(v_raw[0]) + sy * float(v_raw[1])
+            v_lat = -sy * float(v_raw[0]) + cy * float(v_raw[1])
+            if abs(v_fwd) < pelvis_vel_deadzone_mps:
+                v_fwd = 0.0
+            if abs(v_lat) < lateral_vel_deadzone_mps:
+                v_lat = 0.0
+            else:
+                v_lat *= float(lateral_vel_damping)
+            v_xy = np.array([cy * v_fwd - sy * v_lat, sy * v_fwd + cy * v_lat], dtype=np.float32)
             spd = float(np.linalg.norm(v_xy))
-            if spd < pelvis_vel_deadzone_mps:
-                v_xy = np.zeros(2, dtype=np.float32)
-            elif spd > pelvis_vel_max_mps:
+            if spd > pelvis_vel_max_mps:
                 v_xy = (v_xy * (pelvis_vel_max_mps / spd)).astype(np.float32)
+
+            dyaw = ((yaw_now - yaw_prev + np.pi) % (2.0 * np.pi)) - np.pi
+            yr = float(dyaw) / float(dt_pel)
+            if abs(yr) >= yaw_rate_deadzone_rps:
+                yaw_rate = float(np.clip(yr, -yaw_rate_max_rps, yaw_rate_max_rps)) * float(yaw_extrap_damping)
         else:
             v_xy = np.zeros(2, dtype=np.float32)
 
@@ -281,10 +307,25 @@ class PoseRingBuffer:
         offs = np.asarray(fidx, dtype=np.float32) * float(policy_dt)
         for i, off_s in enumerate(offs):
             if off_s > 0.0:
-                pos_k[i, :, :2] += v_xy[None, :] * float(off_s)
+                dt_p = min(float(off_s), float(pelvis_extrap_max_s))
+                pos_k[i, :, :2] += v_xy[None, :] * dt_p
                 dt_l = min(float(off_s), float(limb_extrap_max_s)) * float(limb_extrap_damping)
                 if dt_l > 0.0:
                     pos_k[i] += v_rel * dt_l
+                if abs(yaw_rate) > 1e-4:
+                    ang = yaw_rate * min(float(off_s), float(yaw_extrap_max_s))
+                    ca, sa = float(np.cos(0.5 * ang)), float(np.sin(0.5 * ang))
+                    # Left-multiply all 14 body quats by pure world-Z yaw delta [ca, 0, 0, sa]
+                    w0, x0, y0, z0 = quat_k[i, :, 0], quat_k[i, :, 1], quat_k[i, :, 2], quat_k[i, :, 3]
+                    quat_k[i] = np.stack(
+                        (
+                            ca * w0 - sa * z0,
+                            ca * x0 - sa * y0,
+                            ca * y0 + sa * x0,
+                            ca * z0 + sa * w0,
+                        ),
+                        axis=-1,
+                    ).astype(np.float32)
 
         time_offsets_sec = offs[:, None].astype(np.float32)
         return pos_k, quat_k, time_offsets_sec, valid_mask, age_s

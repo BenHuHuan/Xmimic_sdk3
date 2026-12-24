@@ -32,8 +32,12 @@ import json
 import os
 import select
 import socket
+import struct
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
@@ -158,6 +162,215 @@ def parse_xrobotoolkit_payload(
     return pos, quat, valid, buttons
 
 
+# Compact binary loopback framing for zero-GIL process-isolated retargeting.
+# Fixed payload after header: raw_pos(14x3 f32=168B) + raw_quat(14x4 f32=224B) +
+# ret_pos(14x3 f32=168B) + ret_quat(14x4 f32=224B) + ret_valid(14 u8=14B) = 798 B.
+_ISO_HDR = struct.Struct("<4sdqqfH")
+_ISO_BODY_BYTES = 168 + 224 + 168 + 224 + 14
+
+
+def _serialize_retargeter_cfg(retargeter: Retargeter) -> Optional[Dict[str, Any]]:
+    """Extract constructor config if `retargeter` is a plain DirectSE3Retargeter."""
+    if type(retargeter) is not DirectSE3Retargeter:
+        return None
+    if getattr(retargeter, "_explicit_link_offsets", False):
+        return None
+    return {
+        "input_frame": retargeter.input_frame,
+        "scale_factor": retargeter.scale_factor,
+        "auto_height_scale": retargeter.auto_height_scale,
+        "auto_frame_calibration": retargeter.auto_frame_calibration,
+        "kinematic_chain": retargeter.kinematic_chain,
+        "min_scale": retargeter.min_scale,
+        "max_scale": retargeter.max_scale,
+        "remove_hip_yaw": retargeter.remove_hip_yaw,
+        "filter_enabled": retargeter.filter_enabled,
+        "filter_min_cutoff": retargeter._pos_filter.min_cutoff,
+        "filter_beta": retargeter._pos_filter.beta,
+        "torso_rot_filter_enabled": getattr(retargeter, "torso_rot_filter_enabled", True),
+        "torso_rot_min_cutoff": getattr(getattr(retargeter, "_torso_rot_filter", None), "min_cutoff", 6.0),
+        "torso_rot_beta": getattr(getattr(retargeter, "_torso_rot_filter", None), "beta", 0.15),
+    }
+
+
+def _pico_retarget_proc_main(
+    cfg: Dict[str, Any],
+    parent_rx_port: int,
+) -> None:
+    """Dedicated OS child process running full-rate (120 Hz+) UDP JSON + DirectSE3Retargeter.
+
+    Completely isolated from the 50 Hz RL control process's CPython GIL: receives raw
+    XRoboToolkit JSON UDP packets, runs full-speed SE(3) retargeting, and streams ~880 B
+    binary packets over loopback UDP to the parent process (<15 us parent unpack).
+    """
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
+    aff = cfg.get("cpu_affinity")
+    if aff and hasattr(os, "sched_setaffinity"):
+        try:
+            os.sched_setaffinity(0, set(int(c) for c in aff))
+        except Exception:
+            pass
+
+    ret = DirectSE3Retargeter(**cfg["retargeter_cfg"])
+    quat_order = str(cfg.get("quat_order", "xyzw"))
+    ankle_roles = tuple(cfg.get("ankle_tracker_roles", ("left_ankle", "right_ankle")))
+    retarget_min_dt = float(cfg.get("retarget_min_dt", 0.0))
+    parent_pid = int(cfg.get("parent_pid", 0))
+
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    rx.bind((str(cfg["host"]), int(cfg["port"])))
+    rx.setblocking(False)
+    bound_udp_port = int(rx.getsockname()[1])
+
+    cmd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cmd.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    cmd.bind(("127.0.0.1", 0))
+    cmd.setblocking(False)
+    cmd_port = int(cmd.getsockname()[1])
+
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    parent_addr = ("127.0.0.1", int(parent_rx_port))
+
+    # Handshake with parent: report bound PICO UDP port + local command port
+    tx.sendto(b"RDY:" + struct.pack("<HH", bound_udp_port, cmd_port), parent_addr)
+
+    last_raw: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+    last_retarget_t = -1e9
+    last_ppid_chk = time.monotonic()
+
+    def _emit_frame(
+        t_mono: float,
+        rx_ns: int,
+        src_wall_ns: int,
+        ret_ms: float,
+        raw_p: np.ndarray,
+        raw_q: np.ndarray,
+        ret_p: np.ndarray,
+        ret_q: np.ndarray,
+        ret_v: np.ndarray,
+        buttons: Dict[str, Any],
+    ) -> None:
+        btn_bytes = json.dumps(buttons, separators=(",", ":")).encode("utf-8") if buttons else b""
+        blob = (
+            _ISO_HDR.pack(b"PRTG", t_mono, rx_ns, src_wall_ns, float(ret_ms), len(btn_bytes))
+            + np.ascontiguousarray(raw_p, dtype=np.float32).tobytes()
+            + np.ascontiguousarray(raw_q, dtype=np.float32).tobytes()
+            + np.ascontiguousarray(ret_p, dtype=np.float32).tobytes()
+            + np.ascontiguousarray(ret_q, dtype=np.float32).tobytes()
+            + np.ascontiguousarray(ret_v, dtype=np.uint8).tobytes()
+            + btn_bytes
+        )
+        tx.sendto(blob, parent_addr)
+
+    try:
+        while True:
+            readable, _, _ = select.select([rx, cmd], [], [], 0.1)
+            if not readable:
+                # Auto-exit if parent process died unexpectedly (prevents orphan workers)
+                if parent_pid > 0 and (time.monotonic() - last_ppid_chk) >= 0.5:
+                    last_ppid_chk = time.monotonic()
+                    if os.getppid() != parent_pid:
+                        return
+                continue
+
+            if cmd in readable:
+                while True:
+                    try:
+                        cmsg, _ = cmd.recvfrom(256)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                    if cmsg == b"STOP":
+                        return
+                    if cmsg == b"CALIB":
+                        if last_raw is None:
+                            tx.sendto(b"CAL0", parent_addr)
+                        else:
+                            rp0, rq0, rv0 = last_raw
+                            ret.calibrate_standing(rp0, rq0, rv0)
+                            now_c = time.monotonic()
+                            t0 = time.perf_counter()
+                            ret_p, ret_q, ret_v = ret.retarget(rp0, rq0, rv0, now_c)
+                            ret_ms = (time.perf_counter() - t0) * 1000.0
+                            _emit_frame(now_c, time.monotonic_ns(), 0, ret_ms, rp0, rq0, ret_p, ret_q, ret_v, {})
+                            tx.sendto(b"CAL1", parent_addr)
+
+            if rx in readable:
+                raw_packets = []
+                while True:
+                    try:
+                        pkt, _ = rx.recvfrom(65535)
+                        raw_packets.append(pkt)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                if not raw_packets:
+                    continue
+                now_rx = time.monotonic()
+                now_ns = time.monotonic_ns()
+                if len(raw_packets) > 1:
+                    for raw_prev in raw_packets[:-1]:
+                        try:
+                            prev_p = json.loads(raw_prev.decode("utf-8"))
+                            if isinstance(prev_p, dict):
+                                prev_btns = prev_p.get("buttons")
+                                if isinstance(prev_btns, dict) and prev_btns:
+                                    tx.sendto(
+                                        b"BTNS" + json.dumps(prev_btns, separators=(",", ":")).encode("utf-8"),
+                                        parent_addr,
+                                    )
+                        except Exception:
+                            pass
+                try:
+                    payload = json.loads(raw_packets[-1].decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        continue
+                    if retarget_min_dt > 0.0 and (now_rx - last_retarget_t) < retarget_min_dt:
+                        last_btns = payload.get("buttons")
+                        if isinstance(last_btns, dict) and last_btns:
+                            tx.sendto(
+                                b"BTNS" + json.dumps(last_btns, separators=(",", ":")).encode("utf-8"),
+                                parent_addr,
+                            )
+                        continue
+                    raw_p, raw_q, raw_v, buttons = parse_xrobotoolkit_payload(
+                        payload,
+                        quat_order=quat_order,
+                        ankle_tracker_roles=ankle_roles,
+                    )
+                    t0 = time.perf_counter()
+                    ret_p, ret_q, ret_v = ret.retarget(raw_p, raw_q, raw_v, now_rx)
+                    ret_ms = (time.perf_counter() - t0) * 1000.0
+                    last_raw = (raw_p, raw_q, raw_v)
+                    last_retarget_t = now_rx
+
+                    src_wall_ns = 0
+                    src_ts_raw = payload.get("timestamp")
+                    if src_ts_raw is not None:
+                        try:
+                            ts_f = float(src_ts_raw)
+                            if np.isfinite(ts_f) and ts_f > 1e8:
+                                src_wall_ns = int(ts_f * 1e9) if ts_f < 1e12 else int(ts_f)
+                        except (TypeError, ValueError):
+                            src_wall_ns = 0
+                    _emit_frame(now_rx, now_ns, src_wall_ns, ret_ms, raw_p, raw_q, ret_p, ret_q, ret_v, buttons)
+                except Exception:
+                    continue
+    finally:
+        for s in (rx, cmd, tx):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
 class XRoboToolkitPicoSource(TeleopSource):
     """Asynchronous XRoboToolkit PICO (+2 ankle trackers) source -> Retargeter -> PoseRingBuffer."""
 
@@ -173,6 +386,8 @@ class XRoboToolkitPicoSource(TeleopSource):
         ankle_timeout_s: float = 0.10,
         stream_timeout_s: float = 0.30,
         poll_hz: float = 90.0,
+        retarget_max_hz: Optional[float] = None,
+        process_isolated: bool = False,
         cpu_affinity: Optional[Sequence[int]] = None,
         ring_capacity: int = 2000,
         button_debounce_s: float = 0.30,
@@ -188,6 +403,10 @@ class XRoboToolkitPicoSource(TeleopSource):
         self.ankle_timeout_s = float(ankle_timeout_s)
         self.stream_timeout_s = float(stream_timeout_s)
         self.poll_dt = 1.0 / max(float(poll_hz), 10.0)
+        self.retarget_min_dt = (
+            (1.0 / float(retarget_max_hz)) if (retarget_max_hz is not None and float(retarget_max_hz) > 0.0) else 0.0
+        )
+        self.process_isolated = bool(process_isolated and transport == "udp_json")
         self.cpu_affinity = list(cpu_affinity) if cpu_affinity is not None else None
         self.button_debounce_s = max(float(button_debounce_s), 0.0)
 
@@ -196,6 +415,12 @@ class XRoboToolkitPicoSource(TeleopSource):
         self._thread: Optional[threading.Thread] = None
         self._sock: Optional[socket.socket] = None
         self._xrt = None
+        self._bound_port: int = self.port
+        self._iso_proc: Any = None
+        self._iso_stop: Any = None
+        self._iso_rx_sock: Optional[socket.socket] = None
+        self._iso_cmd_port: int = 0
+        self._iso_active: bool = False
 
         self._meta_lock = threading.Lock()
         self._last_link_ok_t = np.full(14, -1e9, dtype=np.float64)
@@ -227,12 +452,83 @@ class XRoboToolkitPicoSource(TeleopSource):
                 ) from exc
             xrt.init()
             self._xrt = xrt
+        elif self.process_isolated:
+            ret_cfg = _serialize_retargeter_cfg(self.retargeter)
+            if ret_cfg is not None:
+                rx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                except OSError:
+                    pass
+                rx_sock.bind(("127.0.0.1", 0))
+                parent_rx_port = int(rx_sock.getsockname()[1])
+                rx_sock.settimeout(3.0)
+
+                proc_cfg = {
+                    "host": self.host,
+                    "port": self.port,
+                    "quat_order": self.quat_order,
+                    "ankle_tracker_roles": list(self.ankle_tracker_roles),
+                    "retarget_min_dt": self.retarget_min_dt,
+                    "cpu_affinity": self.cpu_affinity,
+                    "retargeter_cfg": ret_cfg,
+                    "parent_pid": os.getpid(),
+                }
+                sdk_dir = str(Path(__file__).resolve().parents[1])
+                env = os.environ.copy()
+                prev_pp = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = sdk_dir if not prev_pp else f"{sdk_dir}{os.pathsep}{prev_pp}"
+                env.setdefault("OMP_NUM_THREADS", "1")
+                env.setdefault("OPENBLAS_NUM_THREADS", "1")
+                env.setdefault("MKL_NUM_THREADS", "1")
+                env.setdefault("NUMEXPR_NUM_THREADS", "1")
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "teleop.xrobotoolkit_pico",
+                        "--worker-cfg",
+                        json.dumps(proc_cfg, separators=(",", ":")),
+                        "--parent-rx-port",
+                        str(parent_rx_port),
+                    ],
+                    env=env,
+                    close_fds=True,
+                )
+                try:
+                    rdy, _ = rx_sock.recvfrom(256)
+                    if not rdy.startswith(b"RDY:") or len(rdy) < 8:
+                        raise RuntimeError(f"Unexpected handshake from isolated PICO worker: {rdy!r}")
+                    self._bound_port, self._iso_cmd_port = struct.unpack("<HH", rdy[4:8])
+                except Exception:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        proc.kill()
+                    rx_sock.close()
+                    raise
+                rx_sock.setblocking(False)
+                self._iso_rx_sock = rx_sock
+                self._iso_proc = proc
+                self._iso_active = True
+                self._running.set()
+                return
+            # Non-serializable custom retargeter: gracefully fall through to in-process thread
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.port))
+            sock.settimeout(0.05)
+            self._sock = sock
+            self._bound_port = int(sock.getsockname()[1])
         else:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((self.host, self.port))
             sock.settimeout(0.05)
             self._sock = sock
+            self._bound_port = int(sock.getsockname()[1])
 
         self._running.set()
         self._thread = threading.Thread(
@@ -242,6 +538,30 @@ class XRoboToolkitPicoSource(TeleopSource):
 
     def stop(self) -> None:
         self._running.clear()
+        if self._iso_active:
+            if self._iso_rx_sock is not None and self._iso_cmd_port > 0:
+                try:
+                    self._iso_rx_sock.sendto(b"STOP", ("127.0.0.1", self._iso_cmd_port))
+                except OSError:
+                    pass
+            if self._iso_proc is not None and self._iso_proc.poll() is None:
+                try:
+                    self._iso_proc.wait(timeout=1.5)
+                except Exception:
+                    self._iso_proc.terminate()
+                    try:
+                        self._iso_proc.wait(timeout=0.5)
+                    except Exception:
+                        self._iso_proc.kill()
+            self._iso_proc = None
+            self._iso_cmd_port = 0
+            if self._iso_rx_sock is not None:
+                try:
+                    self._iso_rx_sock.close()
+                except Exception:
+                    pass
+                self._iso_rx_sock = None
+            self._iso_active = False
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
@@ -258,8 +578,92 @@ class XRoboToolkitPicoSource(TeleopSource):
                 pass
             self._xrt = None
 
+    def _apply_iso_packet(self, blob: bytes) -> Optional[bytes]:
+        """Decode one loopback binary packet from the isolated child process (~12 us)."""
+        if blob.startswith(b"PRTG") and len(blob) >= _ISO_HDR.size + _ISO_BODY_BYTES:
+            _, t_mono, rx_ns, src_wall_ns, ret_ms, btn_len = _ISO_HDR.unpack_from(blob, 0)
+            off = _ISO_HDR.size
+            raw_p = np.frombuffer(blob, dtype=np.float32, count=42, offset=off).reshape(14, 3).copy(); off += 168
+            raw_q = np.frombuffer(blob, dtype=np.float32, count=56, offset=off).reshape(14, 4).copy(); off += 224
+            ret_p = np.frombuffer(blob, dtype=np.float32, count=42, offset=off).reshape(14, 3).copy(); off += 168
+            ret_q = np.frombuffer(blob, dtype=np.float32, count=56, offset=off).reshape(14, 4).copy(); off += 224
+            ret_v = np.frombuffer(blob, dtype=np.uint8, count=14, offset=off).astype(bool).copy(); off += 14
+            buttons: Dict[str, Any] = {}
+            if btn_len > 0 and off + btn_len <= len(blob):
+                try:
+                    buttons = json.loads(blob[off : off + btn_len].decode("utf-8"))
+                except Exception:
+                    buttons = {}
+            with self._meta_lock:
+                self._last_raw_pos = raw_p
+                self._last_raw_quat = raw_q
+                self._last_raw_valid = ret_v
+                self._last_ret_pos = ret_p
+                self._last_ret_quat = ret_q
+                self._last_ret_valid = ret_v
+                self._last_rx_mono_ns = int(rx_ns)
+                if src_wall_ns > 0:
+                    self._last_src_wall_ns = int(src_wall_ns)
+                self._last_retarget_ms = float(ret_ms)
+                for i in range(14):
+                    if bool(ret_v[i]):
+                        self._last_link_ok_t[i] = t_mono
+                if buttons:
+                    self._process_buttons_locked(buttons, t_mono)
+                effective_valid = ((t_mono - self._last_link_ok_t) <= self.ankle_timeout_s) | ret_v
+            self.buffer.append(t_mono, ret_p, ret_q, effective_valid, source_name="xrobotoolkit_pico")
+            return None
+        if blob.startswith(b"BTNS"):
+            try:
+                btns = json.loads(blob[4:].decode("utf-8"))
+                if isinstance(btns, dict) and btns:
+                    now = time.monotonic()
+                    with self._meta_lock:
+                        self._process_buttons_locked(btns, now)
+            except Exception:
+                pass
+            return None
+        return blob
+
+    def _drain_isolated_rx(self) -> None:
+        """Non-blocking drain of all ready binary frames from the isolated retarget process."""
+        sock = self._iso_rx_sock
+        if not self._iso_active or sock is None:
+            return
+        while True:
+            try:
+                blob, _ = sock.recvfrom(4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            self._apply_iso_packet(blob)
+
     def calibrate_retargeter_standing(self) -> bool:
         """Calibrate retargeter height scale & per-link standing frame offsets, and flush stale frames."""
+        if self._iso_active and self._iso_rx_sock is not None and self._iso_cmd_port > 0:
+            self._drain_isolated_rx()
+            self.buffer.clear()
+            try:
+                self._iso_rx_sock.sendto(b"CALIB", ("127.0.0.1", self._iso_cmd_port))
+            except OSError:
+                return False
+            deadline = time.monotonic() + 0.50
+            while time.monotonic() < deadline:
+                rem = max(0.005, deadline - time.monotonic())
+                ready, _, _ = select.select([self._iso_rx_sock], [], [], rem)
+                if not ready:
+                    break
+                try:
+                    blob, _ = self._iso_rx_sock.recvfrom(4096)
+                except (BlockingIOError, OSError):
+                    continue
+                ctrl = self._apply_iso_packet(blob)
+                if ctrl == b"CAL1":
+                    return True
+                if ctrl == b"CAL0":
+                    return False
+            return False
         with self._meta_lock:
             if self._last_raw_pos is None or self._last_raw_quat is None or self._last_raw_valid is None:
                 return False
@@ -431,6 +835,7 @@ class XRoboToolkitPicoSource(TeleopSource):
             except Exception:
                 pass
 
+        last_retarget_t = -1e9
         while self._running.is_set():
             if self.transport == "sdk":
                 t_loop = time.monotonic()
@@ -479,12 +884,23 @@ class XRoboToolkitPicoSource(TeleopSource):
                                 pass
                     payload = json.loads(raw_packets[-1].decode("utf-8"))
                     if isinstance(payload, dict):
-                        self.ingest_payload(payload, t_mono=now_rx)
+                        # Optional retarget rate cap (e.g. 60 Hz for 50 Hz RL): always process
+                        # button events at full 120 Hz UDP rate, but throttle pure-Python SE(3)
+                        # retargeting so it cuts GIL pressure in half with zero button latency.
+                        if self.retarget_min_dt > 0.0 and (now_rx - last_retarget_t) < self.retarget_min_dt:
+                            last_btns = payload.get("buttons")
+                            if isinstance(last_btns, dict) and last_btns:
+                                with self._meta_lock:
+                                    self._process_buttons_locked(last_btns, now_rx)
+                        else:
+                            self.ingest_payload(payload, t_mono=now_rx)
+                            last_retarget_t = now_rx
                 except Exception:
                     with self._meta_lock:
                         self._dropped_frames += 1
 
     def latest_frame(self) -> Optional[ReferencePoseFrame]:
+        self._drain_isolated_rx()
         return self.buffer.latest()
 
     def query_causal_future(
@@ -493,6 +909,7 @@ class XRoboToolkitPicoSource(TeleopSource):
         policy_dt: float,
         now_mono: Optional[float] = None,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
+        self._drain_isolated_rx()
         return self.buffer.query_causal_future(future_idx, policy_dt, now_mono=now_mono)
 
     def query_zero_lag_future(
@@ -501,9 +918,11 @@ class XRoboToolkitPicoSource(TeleopSource):
         policy_dt: float,
         now_mono: Optional[float] = None,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
+        self._drain_isolated_rx()
         return self.buffer.query_zero_lag_future(future_idx, policy_dt, now_mono=now_mono)
 
     def health(self, now_mono: Optional[float] = None) -> TeleopHealth:
+        self._drain_isolated_rx()
         now = time.monotonic() if now_mono is None else float(now_mono)
         size, age, span, total = self.buffer.stats(now_mono=now)
         with self._meta_lock:
@@ -524,6 +943,7 @@ class XRoboToolkitPicoSource(TeleopSource):
         )
 
     def consume_button_events(self) -> dict:
+        self._drain_isolated_rx()
         with self._meta_lock:
             out = dict(self._pending_buttons)
             self._pending_buttons.clear()
@@ -531,6 +951,7 @@ class XRoboToolkitPicoSource(TeleopSource):
 
     def telemetry_snapshot(self, now_mono: Optional[float] = None) -> Dict[str, Any]:
         """O(1) non-blocking snapshot of latest PICO raw + retargeted poses & timestamps."""
+        self._drain_isolated_rx()
         now_s = time.monotonic() if now_mono is None else float(now_mono)
         now_ns = time.monotonic_ns()
         size, age_s, _, _ = self.buffer.stats(now_mono=now_s)
@@ -558,3 +979,13 @@ class XRoboToolkitPicoSource(TeleopSource):
             "raw_pos": raw_p,
             "raw_quat_wxyz": raw_q,
         }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    _p = argparse.ArgumentParser(description="Isolated zero-GIL PICO SE(3) retarget worker")
+    _p.add_argument("--worker-cfg", required=True)
+    _p.add_argument("--parent-rx-port", type=int, required=True)
+    _a = _p.parse_args()
+    _pico_retarget_proc_main(json.loads(_a.worker_cfg), int(_a.parent_rx_port))

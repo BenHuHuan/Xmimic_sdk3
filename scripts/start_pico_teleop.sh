@@ -31,7 +31,8 @@ if [ ! -x "$SVC_DIR/RoboticsServiceProcess" ]; then
     exit 1
 fi
 
-# Clean up any stale PICO service from previous runs
+# Clean up any stale PICO service / bridge from previous runs (bracket prevents self-match)
+pkill -TERM -f "[p]ico_to_thor_udp.py" 2>/dev/null || true
 pkill -TERM -f "[R]oboticsServiceProcess" 2>/dev/null || true
 sleep 0.3
 

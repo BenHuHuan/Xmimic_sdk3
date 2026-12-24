@@ -1432,7 +1432,7 @@ class RobotTelemetryRecorder:
             arrays["motor_can_ids"] = np.asarray([cid for cid, _, _ in MOTOR_CATALOG], dtype=np.int32)
             arrays["motor_names"] = np.asarray([name for _, name, _ in MOTOR_CATALOG], dtype=object)
             arrays["sync_channel_names"] = np.asarray(SYNC_CHANNELS, dtype=object)
-            np.savez_compressed(self.out_dir / "synced_telemetry.npz", **arrays)
+            np.savez(self.out_dir / "synced_telemetry.npz", **arrays)
             self._records.clear()
             has_npz = True
 
@@ -1448,7 +1448,12 @@ class RobotTelemetryRecorder:
         return self.out_dir
 
 
-def merge_telemetry_chunks(run_dir: Path | str, *, cleanup_chunks: bool = False) -> Optional[Path]:
+def merge_telemetry_chunks(
+    run_dir: Path | str,
+    *,
+    cleanup_chunks: bool = False,
+    compressed: bool = False,
+) -> Optional[Path]:
     """Merge crash-safe `chunks/part_*.npz` slices into a single `synced_telemetry.npz`."""
     rdir = Path(run_dir)
     cdir = rdir / "chunks"
@@ -1476,7 +1481,10 @@ def merge_telemetry_chunks(run_dir: Path | str, *, cleanup_chunks: bool = False)
     merged["motor_names"] = np.asarray([name for _, name, _ in MOTOR_CATALOG], dtype=object)
     merged["sync_channel_names"] = np.asarray(SYNC_CHANNELS, dtype=object)
     out_npz = rdir / "synced_telemetry.npz"
-    np.savez_compressed(out_npz, **merged)
+    if compressed:
+        np.savez_compressed(out_npz, **merged)
+    else:
+        np.savez(out_npz, **merged)
     if cleanup_chunks:
         for p in parts:
             try:

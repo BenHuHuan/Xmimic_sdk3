@@ -246,6 +246,18 @@ class FSMStateScaleBFM(FSMState):
             )
         self.requested_mode = req_mode
         self.active_mode = self.requested_mode
+        sb_mode = self.settings.get("standby_mode", None)
+        if sb_mode is not None:
+            sb_idx = int(sb_mode)
+            if not (0 <= sb_idx < len(BFM_MODE_NAMES)) or sb_idx in BFM_DISABLED_MODES:
+                raise ValueError(f"Invalid ScaleBFM standby_mode={sb_idx}")
+            self.standby_mode = sb_idx
+        else:
+            self.standby_mode = self.requested_mode
+        self.entry_warm_start_s = max(float(self.settings.get("entry_warm_start_s", 0.0)), 0.0)
+        self.heading_slip_bleed_tau_s = float(self.settings.get("heading_slip_bleed_tau_s", 0.0))
+        self.heading_max_yaw_err_deg = float(self.settings.get("heading_max_yaw_err_deg", 0.0))
+        self.heading_turn_rate_thresh_dps = float(self.settings.get("heading_turn_rate_thresh_dps", 20.0))
         self.l1_fallback_mode = int(self.settings.get("l1_fallback_mode", 2))  # 2 = VR-3
         self.l1_recover_hold_s = float(self.settings.get("l1_recover_hold_s", 0.5))
         self.l2_freeze_timeout_s = float(self.settings.get("l2_freeze_timeout_s", 0.30))
@@ -312,6 +324,9 @@ class FSMStateScaleBFM(FSMState):
         self._pos_offset = np.zeros(3, dtype=np.float32)
         self._quat_offset = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
         self._calibrated = False
+        self._prev_human_yaw: Optional[float] = None
+        self._warm_start_q = self.default_dof_pos.copy()
+        self._warm_start_elapsed_s: float = 0.0
         self._last_ref_pelvis_z: float = 1.0
         self._last_valid_pos_b: Optional[np.ndarray] = None
         self._last_valid_rot_b: Optional[np.ndarray] = None
@@ -363,6 +378,9 @@ class FSMStateScaleBFM(FSMState):
             filter_enabled=bool(rcfg.get("filter_enabled", True)),
             filter_min_cutoff=float(rcfg.get("filter_min_cutoff", 14.0)),
             filter_beta=float(rcfg.get("filter_beta", 0.25)),
+            torso_rot_filter_enabled=bool(rcfg.get("torso_rot_filter_enabled", True)),
+            torso_rot_min_cutoff=float(rcfg.get("torso_rot_min_cutoff", 6.0)),
+            torso_rot_beta=float(rcfg.get("torso_rot_beta", 0.15)),
         )
         retarget_mode = str(rcfg.get("mode", "direct_se3")).lower()
         retargeter: Any = direct
@@ -381,6 +399,8 @@ class FSMStateScaleBFM(FSMState):
             quat_order=str(tcfg.get("quat_order", "xyzw")),
             ankle_timeout_s=float(tcfg.get("ankle_timeout_s", 0.10)),
             stream_timeout_s=self.l2_freeze_timeout_s,
+            retarget_max_hz=(float(tcfg["retarget_max_hz"]) if tcfg.get("retarget_max_hz") is not None else None),
+            process_isolated=bool(tcfg.get("process_isolated", False)),
             cpu_affinity=tcfg.get("cpu_affinity"),
         )
 
@@ -427,6 +447,7 @@ class FSMStateScaleBFM(FSMState):
         human_yaw = _heading_yaw_from_quat_wxyz(ref_pelvis_quat)
         self._pos_offset = ref_pelvis_pos.astype(np.float32)
         self._quat_offset = _yaw_to_quat_wxyz(robot_yaw - human_yaw)
+        self._prev_human_yaw = float(human_yaw)
         self._calibrated = True
         return True
 
@@ -523,6 +544,8 @@ class FSMStateScaleBFM(FSMState):
 
         self.unclamped_target = init_pose.copy()
         self._filtered_target = init_pose.copy()
+        self._warm_start_q = init_pose.copy()
+        self._warm_start_elapsed_s = 0.0
         self.output_raw.fill(0.0)
         self.target = init_pose.astype(np.float32)
         self.robot_data_.joint_kp_s_[:] = self.kp
@@ -533,6 +556,7 @@ class FSMStateScaleBFM(FSMState):
         self._degraded_l2 = False
         self._teleop_paused = self.start_paused
         self._last_toggle_mono = -1e9
+        self._prev_human_yaw = None
         self._standby_yaw_quat = _yaw_to_quat_wxyz(_heading_yaw_from_quat_wxyz(robot_q))
         self._blend_mode = None
         self._blend_elapsed_s = 0.0
@@ -543,7 +567,7 @@ class FSMStateScaleBFM(FSMState):
         self._blend_start_pelvis_z = 0.955
         self._last_sent_pos_h = _CANONICAL_STAND_POS_W.copy()
         self._last_sent_rot_h = _CANONICAL_STAND_QUAT_WXYZ.copy()
-        self.active_mode = self.requested_mode
+        self.active_mode = self.standby_mode if self._teleop_paused else self.requested_mode
         self._force_fallback_state = None
         self._last_ref_pelvis_z = 0.955
         self._last_valid_pos_b = None
@@ -719,8 +743,9 @@ class FSMStateScaleBFM(FSMState):
 
         # Standby / intentional Right-A teleop pause: smoothly return to (and then hold) the
         # EXACT SAME canonical upright standing pose used before entering teleop!
+        # Uses `standby_mode` (e.g. VR-3 = 2 on hardware) so legs are free to step if pushed.
         if self._teleop_paused:
-            self.active_mode = self.requested_mode
+            self.active_mode = self.standby_mode
             home_pos_b, home_rot_b, home_toff = self._build_canonical_stand_task(robot_q)
             if self._blend_mode == "exit_standby" and self._blend_start_pos_h is not None and self._blend_start_rot_h is not None:
                 frac = min(max(self._blend_elapsed_s / max(self._blend_duration_s, 1e-3), 0.0), 1.0)
@@ -813,6 +838,8 @@ class FSMStateScaleBFM(FSMState):
                     self._degraded_l1 = False
                     self.active_mode = self.requested_mode
                     self._l1_recover_since = None
+            else:
+                self.active_mode = self.requested_mode
         else:
             self._degraded_l1 = False
             self.active_mode = self.requested_mode
@@ -825,10 +852,44 @@ class FSMStateScaleBFM(FSMState):
             return None, {"event": "empty_buffer"}
 
         pos_w_k, quat_w_k, toff_k, _valid_mask, age_s = q_res
+
+        # Heading-slip bleed + soft yaw error clamp:
+        #   - When operator is NOT intentionally spinning (`|d_human_yaw/dt| < thresh`), gently
+        #     bleed `_quat_offset` toward live `robot_yaw - human_yaw` so foot yaw slippage on the
+        #     floor never locks in a permanent sideways compass fight.
+        #   - Clamp effective yaw residual to +-`heading_max_yaw_err_deg` so sudden foot slip
+        #     cannot rotate all 14 target bodies sideways while stepping.
+        human_yaw_now = _heading_yaw_from_quat_wxyz(quat_w_k[0, 0])
+        robot_yaw_now = _heading_yaw_from_quat_wxyz(robot_q)
+        if self._prev_human_yaw is None:
+            human_yaw_rate_dps = 0.0
+        else:
+            d_hy = ((human_yaw_now - self._prev_human_yaw + math.pi) % (2.0 * math.pi)) - math.pi
+            human_yaw_rate_dps = abs(math.degrees(d_hy)) / max(float(self.policy_dt), 1e-3)
+        self._prev_human_yaw = float(human_yaw_now)
+
+        if self.heading_slip_bleed_tau_s > 0.0 and human_yaw_rate_dps < self.heading_turn_rate_thresh_dps:
+            cur_off_yaw = _heading_yaw_from_quat_wxyz(self._quat_offset)
+            desired_off_yaw = robot_yaw_now - human_yaw_now
+            err_off = ((desired_off_yaw - cur_off_yaw + math.pi) % (2.0 * math.pi)) - math.pi
+            bleed_alpha = min(1.0, float(self.policy_dt) / max(self.heading_slip_bleed_tau_s, 0.05))
+            self._quat_offset = _yaw_to_quat_wxyz(cur_off_yaw + bleed_alpha * err_off)
+
         # Align human world trajectory to robot calibrated heading + XY zero
         q_off = self._quat_offset[None, None, :]  # (1, 1, 4)
         pos_aligned = _quat_apply_wxyz(q_off, pos_w_k - self._pos_offset[None, None, :])
         quat_aligned = _quat_mul_wxyz(q_off, quat_w_k)
+
+        if self.heading_max_yaw_err_deg > 0.0:
+            aligned_yaw = _heading_yaw_from_quat_wxyz(quat_aligned[0, 0])
+            yaw_err = ((aligned_yaw - robot_yaw_now + math.pi) % (2.0 * math.pi)) - math.pi
+            max_err = math.radians(self.heading_max_yaw_err_deg)
+            if abs(yaw_err) > max_err:
+                trim_yaw = math.copysign(max_err, yaw_err) - yaw_err
+                q_trim = _yaw_to_quat_wxyz(trim_yaw)[None, None, :]
+                pel0 = pos_aligned[0:1, 0:1, :]
+                pos_aligned = pel0 + _quat_apply_wxyz(q_trim, pos_aligned - pel0)
+                quat_aligned = _quat_mul_wxyz(q_trim, quat_aligned)
 
         # Causal-mode optional slot -1 extrapolation (zero_lag_prediction already covers full future_idx)
         eff_toff_k = toff_k.copy()
@@ -958,6 +1019,14 @@ class FSMStateScaleBFM(FSMState):
         else:
             self._filtered_target[:] = self.unclamped_target
             desired_target = self.unclamped_target
+
+        # Smooth raised-cosine entry warm-start (e.g. 0.35 s from FIX -> SCALEBFM) so first-tick
+        # hip/knee/ankle transition never slams motors with a 58 A shock!
+        if self.entry_warm_start_s > 0.0 and self._warm_start_elapsed_s < self.entry_warm_start_s:
+            frac_ws = min(max(self._warm_start_elapsed_s / self.entry_warm_start_s, 0.0), 1.0)
+            u_ws = 0.5 * (1.0 - math.cos(math.pi * frac_ws))
+            desired_target = (1.0 - u_ws) * self._warm_start_q + u_ws * desired_target
+            self._warm_start_elapsed_s += float(self.control_dt)
 
         # Hardware-safe torque clamping (enforces 91 Nm waist / 55 Nm ankle limits!)
         if self.torque_limit_enabled:

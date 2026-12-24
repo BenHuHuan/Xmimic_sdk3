@@ -468,33 +468,36 @@ class RobotInterfaceImpl(RobotInterface):
 
     def _init_ros_interfaces(self):
         """初始化ROS接口"""
-        qos_profile = QoSProfile(
-            # reliability=ReliabilityPolicy.RELIABLE,
-            # history=HistoryPolicy.KEEP_LAST,
-            depth=10)
-
-        # 发布者
+        # 发布者（保持 RELIABLE depth=10，确保电机控制指令可靠送达）
+        cmd_qos = QoSProfile(depth=10)
         self.pub_leg_motor_cmd = self.node.create_publisher(
-            CmdMotorCtrl, '/leg/cmd_ctrl', qos_profile)
+            CmdMotorCtrl, '/leg/cmd_ctrl', cmd_qos)
         self.pub_arm_motor_cmd = self.node.create_publisher(
-            CmdMotorCtrl, '/arm/cmd_ctrl', qos_profile)
+            CmdMotorCtrl, '/arm/cmd_ctrl', cmd_qos)
         self.pub_waist_motor_cmd = self.node.create_publisher(
-            CmdMotorCtrl, '/waist/cmd_ctrl', qos_profile)
+            CmdMotorCtrl, '/waist/cmd_ctrl', cmd_qos)
 
-        # 订阅者
+        # 高频传感器订阅（350–1000 Hz）：使用 BEST_EFFORT + KEEP_LAST(depth=1)
+        # 由 C++ DDS 在底层覆盖保留最新 1 帧（零 Python GIL 积压、零 RELIABLE 重传卡顿，
+        # 且 DDS RxO 规则保证 BEST_EFFORT 订阅同时兼容 RELIABLE 与 BEST_EFFORT 发布端）。
+        sensor_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
         self.sub_leg_state = self.node.create_subscription(
             MotorStatusMsg, '/leg/status', self._leg_motor_status_callback,
-            qos_profile)
+            sensor_qos)
         self.sub_arm_state = self.node.create_subscription(
             MotorStatusMsg, '/arm/status', self._arm_motor_status_callback,
-            qos_profile)
+            sensor_qos)
         self.sub_waist_state = self.node.create_subscription(
             MotorStatusMsg, '/waist/status', self._waist_motor_status_callback,
-            qos_profile)
+            sensor_qos)
 
         #（非电机相关）
         self.sub_imu_xsens = self.node.create_subscription(
-            Imu, '/imu/status', self._imu_status_callback, qos_profile)
+            Imu, '/imu/status', self._imu_status_callback, sensor_qos)
 
     def _init_depth_camera(self):
         # 深度相机（传感器数据用 BEST_EFFORT, 只保留最新一帧）
@@ -664,86 +667,77 @@ class RobotInterfaceImpl(RobotInterface):
             print(f"depth image callback error: {e}")
 
 
+    def _wait_queue_peek(self, q):
+        """Peek latest sensor message; in sync-drain mode pump ROS executor while waiting for startup data."""
+        drain = getattr(self.node, 'drain_ros_once', None)
+        while True:
+            try:
+                return q.peek()
+            except queue.Empty:
+                if drain is not None and getattr(self.node, '_sync_ros_drain', False):
+                    drain(timeout_sec=0.005, max_callbacks=8)
+                else:
+                    time.sleep(0.0002)
+
     # @timing_decorator
     def get_imu_data(self):
         """处理传感器数据（非电机）"""
         # 处理IMU数据
-        while True:
-            try:
-                msg = self.queue_imu_xsens.peek()
-                self.robot_data_.sdk_a_imu_quat = np.array([msg.orientation.w, msg.orientation.x, msg.orientation.y, msg.orientation.z])
-                self.robot_data_.imu_data_[0] = msg.euler.yaw
-                self.robot_data_.imu_data_[1] = msg.euler.pitch
-                self.robot_data_.imu_data_[2] = msg.euler.roll
-                self.robot_data_.imu_data_[3] = msg.angular_velocity.x
-                self.robot_data_.imu_data_[4] = msg.angular_velocity.y
-                self.robot_data_.imu_data_[5] = msg.angular_velocity.z
-                self.robot_data_.imu_data_[6] = msg.linear_acceleration.x
-                self.robot_data_.imu_data_[7] = msg.linear_acceleration.y
-                self.robot_data_.imu_data_[8] = msg.linear_acceleration.z
-                break
-            except queue.Empty:
-                time.sleep(0.0001)
+        msg = self._wait_queue_peek(self.queue_imu_xsens)
+        self.robot_data_.sdk_a_imu_quat = np.array([msg.orientation.w, msg.orientation.x, msg.orientation.y, msg.orientation.z])
+        self.robot_data_.imu_data_[0] = msg.euler.yaw
+        self.robot_data_.imu_data_[1] = msg.euler.pitch
+        self.robot_data_.imu_data_[2] = msg.euler.roll
+        self.robot_data_.imu_data_[3] = msg.angular_velocity.x
+        self.robot_data_.imu_data_[4] = msg.angular_velocity.y
+        self.robot_data_.imu_data_[5] = msg.angular_velocity.z
+        self.robot_data_.imu_data_[6] = msg.linear_acceleration.x
+        self.robot_data_.imu_data_[7] = msg.linear_acceleration.y
+        self.robot_data_.imu_data_[8] = msg.linear_acceleration.z
 
     def update_robot_state(self):
         """读取电机状态数据更新为机器人状态数据"""
         # 处理腿部电机状态
-        while True:
-            try:
-                msg = self.queue_leg_motor_state.peek()
-                if self.debug:
-                    current_time = self.node.get_clock().now().to_msg()
-                    msg_time = msg.header.stamp
-                    time_diff = (current_time.sec -
-                                 msg_time.sec) * 1000000000 + (
-                                     current_time.nanosec - msg_time.nanosec)
-                    time_diff_ms = time_diff / 1000000.0
-                    print(f"Time difference: {time_diff_ms} ms")
-                for status in msg.status:
-                    self.motor_state_to_robot_state(
-                        status, self.first_leg_data_received)
-                break
-            except queue.Empty:
-                time.sleep(0.0001)
+        msg = self._wait_queue_peek(self.queue_leg_motor_state)
+        if self.debug:
+            current_time = self.node.get_clock().now().to_msg()
+            msg_time = msg.header.stamp
+            time_diff = (current_time.sec -
+                         msg_time.sec) * 1000000000 + (
+                             current_time.nanosec - msg_time.nanosec)
+            time_diff_ms = time_diff / 1000000.0
+            print(f"Time difference: {time_diff_ms} ms")
+        for status in msg.status:
+            self.motor_state_to_robot_state(
+                status, self.first_leg_data_received)
 
         # 处理手臂电机状态
-        while True:
-            try:
-                msg = self.queue_arm_motor_state.peek()
-                if self.debug:
-                    current_time = self.node.get_clock().now().to_msg()
-                    msg_time = msg.header.stamp
-                    time_diff = (current_time.sec -
-                                 msg_time.sec) * 1000000000 + (
-                                     current_time.nanosec - msg_time.nanosec)
-                    time_diff_ms = time_diff / 1000000.0
-                    print(f"Time difference: {time_diff_ms} ms")
-                for status in msg.status:
-                    self.motor_state_to_robot_state(
-                        status, self.first_arm_data_received)
-
-                break
-            except queue.Empty:
-                time.sleep(0.0001)
+        msg = self._wait_queue_peek(self.queue_arm_motor_state)
+        if self.debug:
+            current_time = self.node.get_clock().now().to_msg()
+            msg_time = msg.header.stamp
+            time_diff = (current_time.sec -
+                         msg_time.sec) * 1000000000 + (
+                             current_time.nanosec - msg_time.nanosec)
+            time_diff_ms = time_diff / 1000000.0
+            print(f"Time difference: {time_diff_ms} ms")
+        for status in msg.status:
+            self.motor_state_to_robot_state(
+                status, self.first_arm_data_received)
 
         # 处理腰部电机状态
-        while True:
-            try:
-                msg = self.queue_waist_motor_state.peek()
-                if self.debug:
-                    current_time = self.node.get_clock().now().to_msg()
-                    msg_time = msg.header.stamp
-                    time_diff = (current_time.sec -
-                                 msg_time.sec) * 1000000000 + (
-                                     current_time.nanosec - msg_time.nanosec)
-                    time_diff_ms = time_diff / 1000000.0
-                    print(f"Time difference: {time_diff_ms} ms")
-                for status in msg.status:
-                    self.motor_state_to_robot_state(
-                        status, self.first_waist_data_received)
-                break
-            except queue.Empty:
-                time.sleep(0.0001)
+        msg = self._wait_queue_peek(self.queue_waist_motor_state)
+        if self.debug:
+            current_time = self.node.get_clock().now().to_msg()
+            msg_time = msg.header.stamp
+            time_diff = (current_time.sec -
+                         msg_time.sec) * 1000000000 + (
+                             current_time.nanosec - msg_time.nanosec)
+            time_diff_ms = time_diff / 1000000.0
+            print(f"Time difference: {time_diff_ms} ms")
+        for status in msg.status:
+            self.motor_state_to_robot_state(
+                status, self.first_waist_data_received)
 
     def motor_state_to_robot_state(self, status, received_flag: bool):
         index = self.id_map.get_index_by_id(status.name)

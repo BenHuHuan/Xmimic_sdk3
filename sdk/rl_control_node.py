@@ -14,7 +14,7 @@ import signal
 
 import rclpy
 import yaml
-from rclpy.executors import ExternalShutdownException
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 # ROS messages
@@ -169,6 +169,24 @@ class XMIGCSControlNode(Node):
             except Exception as exc:
                 self.get_logger().warn(f"[Telemetry] Auto-recorder/dashboard disabled ({exc})")
 
+        # 零 GIL 抢占同步拉取模式（默认在无 OpenCV 主线程窗口且无进程内录包时启用）:
+        #   避免主线程紧循环 rclpy.spin_once 在 1500-3500 msg/s 的高频传感器回调下
+        #   反复抢占 CPython GIL（导致 50 Hz TRT 推理延迟从 1.3 ms 暴涨至 10-49 ms）。
+        #   配合 sensor_qos (BEST_EFFORT, KEEP_LAST depth=1)，C++ DDS 底层持续覆盖最新
+        #   1 帧，控制线程在每拍推理前同步 drain_ros_once() 仅反序列化 4 条最新帧（~0.25 ms）。
+        self._sync_ros_drain = bool(
+            not getattr(self.robot_interface, 'camera_debug_vis', False)
+            and self.telemetry_recorder is None
+            and os.environ.get('XMIGCS_SYNC_ROS_DRAIN', '1').strip().lower() not in ('0', 'false', 'off', 'no')
+        )
+        self._ros_executor = None
+        if self._sync_ros_drain:
+            self._ros_executor = SingleThreadedExecutor()
+            self._ros_executor.add_node(self)
+            self.get_logger().info(
+                "[Control] Sync-drain ROS executor active (BEST_EFFORT depth=1, zero background GIL contention)"
+            )
+
         # 启动控制线程
         self._start_control_thread()
 
@@ -317,6 +335,22 @@ class XMIGCSControlNode(Node):
         self.control_thread.start()
         self.get_logger().info("Control thread started")
 
+    def drain_ros_once(self, timeout_sec: float = 0.0, max_callbacks: int = 8) -> None:
+        """Synchronously drain the latest depth=1 ROS 2 callbacks on the control thread."""
+        ex = self._ros_executor
+        if ex is None or not rclpy.ok():
+            return
+        t_limit = time.perf_counter() + 0.0025 if timeout_sec <= 0.0 else (time.perf_counter() + timeout_sec + 0.003)
+        for i in range(max(1, int(max_callbacks))):
+            if not rclpy.ok():
+                break
+            try:
+                ex.spin_once(timeout_sec=(timeout_sec if i == 0 else 0.0))
+            except Exception:
+                break
+            if time.perf_counter() >= t_limit:
+                break
+
     def _rl_control_loop(self):
         """主控制循环"""
         self.get_logger().info("RL control loop starting...")
@@ -329,6 +363,8 @@ class XMIGCSControlNode(Node):
 
         # Wait for first sensor feedback and latch initial state (e.g. STOP hold pose)
         # from actual measured joint positions before the first command is sent.
+        if self._sync_ros_drain:
+            self.drain_ros_once(timeout_sec=0.02, max_callbacks=12)
         self._update_robot_data(self.control_flag, time_passed)
         self._first_feedback_ready.set()
         self.robot_fsm.state_objects[self.robot_fsm.get_current_state()].on_enter()
@@ -342,6 +378,10 @@ class XMIGCSControlNode(Node):
 
             # 运行FSM
             loop_start = time.perf_counter()
+            # Pull freshest depth=1 sensor messages synchronously right before inference
+            # (zero background rclpy GIL contention during TensorRT execution).
+            if self._sync_ros_drain:
+                self.drain_ros_once(timeout_sec=0.0, max_callbacks=8)
             # Consume latest feedback immediately before inference, not before the
             # previous tick's sleep (which introduced one full control-tick delay).
             self._process_controller_data()
@@ -365,51 +405,58 @@ class XMIGCSControlNode(Node):
             self.robot_interface.update_param(current_state=self.robot_fsm.get_current_state())
             self._send_control_commands(self.robot_data.control_flag)
             if self.telemetry_sidecar_tx is not None or self.telemetry_recorder is not None:
-                try:
-                    cur_st = self.robot_fsm.get_current_state()
-                    st_obj = self.robot_fsm.state_objects.get(cur_st)
-                    pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
-                    cmode = int(getattr(st_obj, 'active_mode', -1))
-                    pl_stats = getattr(self.robot_interface, 'last_power_limit_stats', None)
-                    pico_snap = None
-                    bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
-                    if bfm_obj is not None and hasattr(bfm_obj, 'telemetry_snapshot'):
-                        if cur_st == FSMStateName.SCALEBFM or getattr(bfm_obj, '_teleop_started', False):
-                            pico_snap = bfm_obj.telemetry_snapshot()
-                    t_mono_ns = time.monotonic_ns()
-                    t_wall_ns = time.time_ns()
-                    if self.telemetry_sidecar_tx is not None:
-                        self.telemetry_sidecar_tx.emit(
-                            ctrl_t_mono_ns=t_mono_ns,
-                            ctrl_t_wall_ns=t_wall_ns,
-                            fsm_state_name=cur_st.name,
-                            fsm_state_id=int(cur_st.value),
-                            fsm_ms=fsm_ms,
-                            policy_infer_ms=pol_ms,
-                            control_mode=cmode,
-                            cmd_q_d_s=self.robot_data.q_d_s_[6:35],
-                            cmd_q_d_p=self.robot_data.q_d_p_[6:35],
-                            cmd_tau_d_p=self.robot_data.tau_d_p_[6:35],
-                            power_limit_stats=pl_stats,
-                            pico_state=pico_snap,
-                        )
-                    if self.telemetry_recorder is not None:
-                        self.telemetry_recorder.record_sync_tick(
-                            robot_data=self.robot_data,
-                            fsm_state_name=cur_st.name,
-                            fsm_state_id=int(cur_st.value),
-                            fsm_ms=fsm_ms,
-                            policy_infer_ms=pol_ms,
-                            control_mode=cmode,
-                            power_limit_stats=pl_stats,
-                            sidecar={
-                                "ctrl_t_mono_ns": t_mono_ns,
-                                "ctrl_t_wall_ns": t_wall_ns,
-                                "pico_state": pico_snap,
-                            } if pico_snap is not None else None,
-                        )
-                except Exception:
-                    pass
+                # Keep blackbox telemetry cleanly at ~50 Hz even when inner ankle loop runs at 100 Hz (dt=0.01)
+                if not hasattr(self, '_telemetry_tick_counter'):
+                    self._telemetry_tick_counter = 0
+                    self._telemetry_decim = max(1, int(round(0.02 / max(float(self.dt or 0.02), 1e-4))))
+                self._telemetry_tick_counter += 1
+                emit_telem = (self._telemetry_tick_counter % self._telemetry_decim) == 0
+                if emit_telem:
+                    try:
+                        cur_st = self.robot_fsm.get_current_state()
+                        st_obj = self.robot_fsm.state_objects.get(cur_st)
+                        pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
+                        cmode = int(getattr(st_obj, 'active_mode', -1))
+                        pl_stats = getattr(self.robot_interface, 'last_power_limit_stats', None)
+                        pico_snap = None
+                        bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
+                        if bfm_obj is not None and hasattr(bfm_obj, 'telemetry_snapshot'):
+                            if cur_st == FSMStateName.SCALEBFM or getattr(bfm_obj, '_teleop_started', False):
+                                pico_snap = bfm_obj.telemetry_snapshot()
+                        t_mono_ns = time.monotonic_ns()
+                        t_wall_ns = time.time_ns()
+                        if self.telemetry_sidecar_tx is not None:
+                            self.telemetry_sidecar_tx.emit(
+                                ctrl_t_mono_ns=t_mono_ns,
+                                ctrl_t_wall_ns=t_wall_ns,
+                                fsm_state_name=cur_st.name,
+                                fsm_state_id=int(cur_st.value),
+                                fsm_ms=fsm_ms,
+                                policy_infer_ms=pol_ms,
+                                control_mode=cmode,
+                                cmd_q_d_s=self.robot_data.q_d_s_[6:35],
+                                cmd_q_d_p=self.robot_data.q_d_p_[6:35],
+                                cmd_tau_d_p=self.robot_data.tau_d_p_[6:35],
+                                power_limit_stats=pl_stats,
+                                pico_state=pico_snap,
+                            )
+                        if self.telemetry_recorder is not None:
+                            self.telemetry_recorder.record_sync_tick(
+                                robot_data=self.robot_data,
+                                fsm_state_name=cur_st.name,
+                                fsm_state_id=int(cur_st.value),
+                                fsm_ms=fsm_ms,
+                                policy_infer_ms=pol_ms,
+                                control_mode=cmode,
+                                power_limit_stats=pl_stats,
+                                sidecar={
+                                    "ctrl_t_mono_ns": t_mono_ns,
+                                    "ctrl_t_wall_ns": t_wall_ns,
+                                    "pico_state": pico_snap,
+                                } if pico_snap is not None else None,
+                            )
+                    except Exception:
+                        pass
             if self._safe_shutdown_requested.is_set():
                 passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
                 if (
@@ -460,8 +507,9 @@ class XMIGCSControlNode(Node):
 
             if not hasattr(self, "control_freq_print_counter"):
                 self.control_freq_print_counter = 0
+                self._freq_print_period = max(1, int(round(6.0 / max(float(self.dt or 0.02), 1e-4))))
             self.control_freq_print_counter += 1
-            if self.control_freq_print_counter >= 300:
+            if self.control_freq_print_counter >= self._freq_print_period:
                 print(
                     f"current control freq: {1/(time.perf_counter() - loop_start):.2f} Hz"
                 )
@@ -592,6 +640,13 @@ class XMIGCSControlNode(Node):
 
         if self.control_thread and self.control_thread.is_alive():
             self.control_thread.join(timeout=1.0)
+        if getattr(self, '_ros_executor', None) is not None:
+            try:
+                self._ros_executor.remove_node(self)
+                self._ros_executor.shutdown(timeout_sec=0.5)
+            except Exception:
+                pass
+            self._ros_executor = None
 
         if getattr(self, 'telemetry_sidecar_tx', None) is not None:
             try:
@@ -632,11 +687,6 @@ class XMIGCSControlNode(Node):
 
 def main(args=None):
     """主函数"""
-    # Lower Python GIL switch interval (default 5 ms -> 0.5 ms) so high-rate ROS 2
-    # sensor callbacks on the spin thread cannot stall the 50 Hz RL control thread.
-    if hasattr(sys, 'setswitchinterval'):
-        sys.setswitchinterval(0.0005)
-
     from rclpy.signals import SignalHandlerOptions
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = None
@@ -672,7 +722,10 @@ def main(args=None):
     try:
         node = XMIGCSControlNode(debug=False)
         while rclpy.ok() and not stop.is_set() and node.control_running:
-            rclpy.spin_once(node, timeout_sec=0.1)
+            if node._sync_ros_drain:
+                stop.wait(timeout=0.05)
+            else:
+                rclpy.spin_once(node, timeout_sec=0.1)
         if stop.is_set() and not force_exit.is_set() and rclpy.ok() and node.begin_safe_shutdown():
             deadline = time.monotonic() + node.safe_shutdown_timeout_s()
             while (
@@ -682,7 +735,10 @@ def main(args=None):
                 and not node._safe_shutdown_done.is_set()
                 and time.monotonic() < deadline
             ):
-                rclpy.spin_once(node, timeout_sec=0.02)
+                if node._sync_ros_drain:
+                    node._safe_shutdown_done.wait(timeout=0.05)
+                else:
+                    rclpy.spin_once(node, timeout_sec=0.02)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     except RuntimeError:

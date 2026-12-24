@@ -245,15 +245,18 @@ def main() -> int:
 
             def _tick_worker() -> None:
                 nt = time.monotonic()
+                last_sc_t = -1e9
+                sc_holdoff_s = max(0.15, 4.0 * dt)
                 while not tick_stop.is_set() and rclpy.ok():
                     sc = sidecar_rx.wait_next(timeout_s=dt) if sidecar_rx is not None else None
+                    now_t = time.monotonic()
                     if sc is not None:
                         recorder.record_sync_tick(sidecar=sc)
-                        nt = time.monotonic() + dt
+                        last_sc_t = now_t
+                        nt = now_t + dt
                         continue
-                    now_t = time.monotonic()
-                    if now_t >= nt:
-                        recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1, sidecar=(sidecar_rx.latest() if sidecar_rx is not None else None))
+                    if (now_t - last_sc_t) >= sc_holdoff_s and now_t >= nt:
+                        recorder.record_sync_tick(fsm_state_name="READ_ONLY", fsm_state_id=-1, sidecar=None)
                         nt += dt
                         if nt < now_t - dt:
                             nt = now_t + dt
@@ -275,6 +278,8 @@ def main() -> int:
                 tick_thread.join(timeout=1.0)
         else:
             next_tick = time.monotonic()
+            last_sidecar_t = -1e9
+            sidecar_holdoff_s = max(0.15, 4.0 * dt)
             last_print = 0.0
             continuous = bool(
                 args.watch
@@ -286,17 +291,19 @@ def main() -> int:
 
             while rclpy.ok():
                 # Tick-lock to 50 Hz control sidecar when active (<0.5ms sensor/command alignment);
-                # automatically falls back to internal 50 Hz timer when no controller is emitting.
-                sc = sidecar_rx.wait_next(timeout_s=min(0.01, max(0.001, next_tick - time.monotonic()))) if sidecar_rx is not None else None
+                # suppress standalone timer while controller sidecar is alive (prevents duplicate
+                # rows on minor jitter) and fall back to 50 Hz READ_ONLY only if sidecar stops.
+                sc = sidecar_rx.wait_next(timeout_s=min(0.02, max(0.002, dt))) if sidecar_rx is not None else None
                 now = time.monotonic()
                 if sc is not None:
                     recorder.record_sync_tick(sidecar=sc)
+                    last_sidecar_t = now
                     next_tick = now + dt
-                elif now >= next_tick:
+                elif (now - last_sidecar_t) >= sidecar_holdoff_s and now >= next_tick:
                     recorder.record_sync_tick(
                         fsm_state_name="READ_ONLY",
                         fsm_state_id=-1,
-                        sidecar=(sidecar_rx.latest() if sidecar_rx is not None else None),
+                        sidecar=None,
                     )
                     next_tick += dt
                     if next_tick < now - dt:

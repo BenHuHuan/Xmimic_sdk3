@@ -814,7 +814,202 @@ def test_scalebfm_yaml_schema_imu_quat_and_transitions() -> None:
     bfm_jit.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
     assert bfm_jit._teleop_paused is False, "Right A was falsely rejected during transient 0.50s Wi-Fi jitter!"
 
+    # 7) Verify Thor uses process_isolated=True with UNTHROTTLED full-rate retargeting (retarget_max_hz=None)
+    thor_cfg = yaml.safe_load((SDK / "config" / "scalebfm_thor_onboard.yaml").read_text())
+    t_teleop = thor_cfg["scalebfm"]["teleop"]
+    assert t_teleop.get("cpu_affinity") is None, "Thor teleop must not pin onto saturated CPU 11"
+    assert t_teleop.get("process_isolated") is True, "Thor teleop must run in isolated OS process (zero GIL impact)"
+    assert t_teleop.get("retarget_max_hz") is None, "Thor teleop must run at full unthrottled 120Hz retarget rate"
+
+    # Verify process_isolated=True delivers full-rate frames, Right-A seq events, and standing calibration
+    pico_iso = XRoboToolkitPicoSource(
+        transport="udp_json",
+        host="127.0.0.1",
+        port=0,
+        process_isolated=True,
+        retarget_max_hz=None,
+        button_debounce_s=0.0,
+    )
+    pico_iso.start()
+    try:
+        assert pico_iso._iso_active is True and pico_iso._bound_port > 0
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # Send 5 full-rate frames + Right-A toggle seq=0 -> 1
+            for k in range(5):
+                tx.sendto(
+                    json.dumps(
+                        {
+                            "timestamp": time.time(),
+                            "body_poses": sample_pose,
+                            "buttons": {"toggle_teleop": (k == 3), "toggle_teleop_seq": (1 if k >= 3 else 0)},
+                        }
+                    ).encode(),
+                    ("127.0.0.1", pico_iso._bound_port),
+                )
+                time.sleep(0.008)
+            time.sleep(0.05)
+            h_iso = pico_iso.health()
+            assert h_iso.connected and h_iso.total_frames >= 4, f"Isolated process dropped frames: {h_iso}"
+            assert pico_iso.consume_button_events().get("toggle_teleop") is True, "Isolated process missed Right-A seq!"
+            assert pico_iso.calibrate_retargeter_standing() is True, "Isolated process standing calibration failed!"
+            assert pico_iso.latest_frame() is not None
+        finally:
+            tx.close()
+    finally:
+        pico_iso.stop()
+
+    # 8) Optional retarget_max_hz cap still preserves 100% immediate Right-A button delivery when enabled
+    pico_cap = XRoboToolkitPicoSource(
+        transport="udp_json", host="127.0.0.1", port=0, retarget_max_hz=20.0, button_debounce_s=0.0
+    )
+    pico_cap.start()
+    try:
+        assert pico_cap._sock is not None
+        cap_port = pico_cap._sock.getsockname()[1]
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 0}}).encode(), ("127.0.0.1", cap_port))
+            time.sleep(0.015)
+            tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 1}}).encode(), ("127.0.0.1", cap_port))
+            time.sleep(0.015)
+            assert pico_cap.consume_button_events().get("toggle_teleop") is True, "retarget_max_hz dropped Right-A button event!"
+            assert pico_cap.buffer.stats()[3] == 1, f"Expected 1 retargeted frame under 20Hz cap, got {pico_cap.buffer.stats()[3]}"
+        finally:
+            tx.close()
+    finally:
+        pico_cap.stop()
+
     print("[PASS] test_scalebfm_yaml_schema_imu_quat_and_transitions")
+
+
+def test_track1_stability_heading_torso_filter_and_warmstart() -> None:
+    """Verify Track 1 stability fixes: 50Hz alignment, torso 1-Euro SLERP, damped future, heading bleed/clamp, warm-start, standby VR-3."""
+    import yaml
+    from common.robot_data import RobotData
+    from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM, _heading_yaw_from_quat_wxyz, _yaw_to_quat_wxyz
+    from teleop.pose_ring_buffer import PoseRingBuffer
+    from teleop.retarget_direct_se3 import DirectSE3Retargeter
+    from teleop.xrobotoolkit_pico import XRoboToolkitPicoSource
+
+    # 1. Verify scalebfm_thor_onboard.yaml Track 1 contract (strict 50Hz dt=0.02 alignment)
+    thor_cfg = yaml.safe_load((SDK / "config" / "scalebfm_thor_onboard.yaml").read_text())
+    assert abs(float(thor_cfg["dt"]) - 0.02) < 1e-9, f"Thor must stay 50Hz (dt=0.02), got {thor_cfg['dt']}"
+    sb = thor_cfg["scalebfm"]
+    assert sb["control_mode"] == 7
+    assert sb["standby_mode"] == 2
+    assert abs(float(sb["entry_warm_start_s"]) - 0.35) < 1e-6
+    assert abs(float(sb["heading_slip_bleed_tau_s"]) - 1.2) < 1e-6
+    assert abs(float(sb["heading_max_yaw_err_deg"]) - 18.0) < 1e-6
+    assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 5]
+    assert sb["teleop"]["retarget"]["torso_rot_filter_enabled"] is True
+
+    # 2. Torso/Pelvis 1-Euro SLERP filter suppresses high-frequency PICO jitter
+    ret_raw = DirectSE3Retargeter(input_frame="pico_yup", filter_enabled=True, torso_rot_filter_enabled=False)
+    ret_flt = DirectSE3Retargeter(
+        input_frame="pico_yup", filter_enabled=True, torso_rot_filter_enabled=True,
+        torso_rot_min_cutoff=6.0, torso_rot_beta=0.15,
+    )
+    raw_angles, flt_angles = [], []
+    valid14 = np.ones(14, dtype=bool)
+    pos14 = np.zeros((14, 3), dtype=np.float32)
+    pos14[:, 1] = 0.90  # PICO Y-up pelvis height
+    for k in range(60):
+        t = k * 0.01
+        ang = np.radians(6.0 * (1.0 if (k % 2 == 0) else -1.0))  # 50 Hz ±6 deg jitter
+        qx, qw = float(np.sin(ang / 2.0)), float(np.cos(ang / 2.0))
+        quat14 = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+        quat14[0] = [qw, qx, 0.0, 0.0]  # pelvis
+        quat14[7] = [qw, qx, 0.0, 0.0]  # torso / waist_pitch_link
+        _, qr, _ = ret_raw.retarget(pos14, quat14, valid14, t_mono=t)
+        _, qf, _ = ret_flt.retarget(pos14, quat14, valid14, t_mono=t)
+        if k >= 10:
+            raw_angles.append(float(2.0 * np.arccos(np.clip(abs(qr[7, 0]), 0.0, 1.0))))
+            flt_angles.append(float(2.0 * np.arccos(np.clip(abs(qf[7, 0]), 0.0, 1.0))))
+    assert np.mean(flt_angles) < 0.55 * np.mean(raw_angles), (
+        f"Torso 1-Euro filter did not attenuate jitter enough: raw={np.degrees(np.mean(raw_angles)):.2f}deg vs flt={np.degrees(np.mean(flt_angles)):.2f}deg"
+    )
+
+    # 3. PoseRingBuffer heading-decomposed velocity damps noisy lateral motion & extrapolates yaw
+    buf = PoseRingBuffer()
+    q_id = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+    for k in range(12):
+        t = 10.0 + k * 0.02
+        pos = np.zeros((14, 3), dtype=np.float32)
+        pos[:, 2] = 0.95
+        # Genuine forward walk (+0.5 m/s X) + noisy lateral drift (+0.4 m/s Y)
+        pos[:, 0] = 0.50 * (k * 0.02)
+        pos[:, 1] = 0.40 * (k * 0.02)
+        buf.append(t, pos, q_id, np.ones(14, dtype=bool))
+    pos_k, quat_k, _, _, _ = buf.query_zero_lag_future((0, 1, 2, 3, 4, 5), 0.02, now_mono=10.22)
+    dx_ext = float(pos_k[-1, 0, 0] - pos_k[0, 0, 0])
+    dy_ext = float(pos_k[-1, 0, 1] - pos_k[0, 0, 1])
+    assert 0.035 < dx_ext < 0.060, f"Forward extrapolation out of range: {dx_ext}"
+    assert abs(dy_ext) < 0.010, f"Lateral noise extrapolation not damped: {dy_ext}"
+
+    # 4. FSM warm-start, standby_mode=2, and heading slip bleed + ±18 deg clamp
+    deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
+    contract = json.loads(deploy_json.read_text())
+    default_q = np.asarray(contract["default_dof_pos"], dtype=np.float64)
+    with tempfile.TemporaryDirectory() as td:
+        cfg_p = Path(td) / "t1.yaml"
+        cfg_p.write_text(
+            "dt: 0.02\nsim: false\nscalebfm:\n"
+            "  control_mode: 7\n"
+            "  standby_mode: 2\n"
+            "  start_paused: true\n"
+            "  entry_warm_start_s: 0.35\n"
+            "  heading_slip_bleed_tau_s: 1.2\n"
+            "  heading_max_yaw_err_deg: 18.0\n"
+            "  future_idx: [0, 1, 2, 3, 4, 5]\n"
+            "  zero_lag_prediction: true\n"
+            "  torque_limit_enabled: false\n"
+            "  toggle_debounce_s: 0.0\n"
+            "  teleop_blend_min_s: 0.0\n"
+            "  teleop_blend_max_s: 0.0\n"
+        )
+        rd = RobotData(29, 35)
+        rd.control_dt_ = 0.02
+        rd.config_file_ = str(cfg_p)
+        # Simulate FIX knee-bent stance differing from policy target on joint 12 (+0.5 rad from _StubBackend)
+        rd.q_a_s_[6:] = default_q.copy()
+        rd.sdk_a_imu_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        pico = XRoboToolkitPicoSource(transport="udp_json", port=0, button_debounce_s=0.0)
+        stub = _StubBackend(default_q.astype(np.float32))
+        state = FSMStateScaleBFM(rd, teleop_source=pico, backend=stub, deploy_json_path=deploy_json)
+        state._teleop_started = True
+        state.on_enter()
+        flag = SimpleNamespace(fsm_state_command="gotoSCALEBFM")
+
+        # Tick 0 in STANDBY: active_mode MUST be 2 (VR-3) and warm-start holds exact init_pose (zero step slam!)
+        state.run(flag)
+        assert state.active_mode == 2 and stub.seen_modes[-1] == 2
+        assert abs(float(rd.q_d_s_[6 + 12] - default_q[12])) < 1e-5, (
+            f"Warm-start tick 0 slammed joint 12: {rd.q_d_s_[6 + 12] - default_q[12]}"
+        )
+        # After 0.40s (20 ticks), warm-start finishes and reaches policy target (+0.5 rad on joint 12)
+        for _ in range(20):
+            state.run(flag)
+        assert abs(float(rd.q_d_s_[6 + 12] - (default_q[12] + 0.5))) < 1e-3
+
+        # Press Right-A -> LIVE switches to WholeBody-14 (7) and clamps +35 deg foot yaw slip to <= 18 deg!
+        sample_pose = [[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]] * 14
+        t_now = time.monotonic()
+        pico.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 0}}, t_mono=t_now - 0.04)
+        pico.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 1}}, t_mono=t_now - 0.02)
+        state.run(flag)
+        assert state._teleop_paused is False and state.active_mode == 7
+
+        # Sudden +35 deg robot foot slip while human stays facing 0 deg
+        rd.sdk_a_imu_quat = _yaw_to_quat_wxyz(np.radians(35.0))
+        pico.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 1}}, t_mono=time.monotonic())
+        state.run(flag)
+        rot_b_pelvis = stub.last_feed["target_body_rot_future_to_robot_base"][0, 0, 0]
+        yaw_resid_deg = abs(np.degrees(_heading_yaw_from_quat_wxyz(rot_b_pelvis)))
+        assert yaw_resid_deg <= 18.5, f"Heading soft clamp failed: residual yaw={yaw_resid_deg:.1f} deg"
+
+    print("[PASS] test_track1_stability_heading_torso_filter_and_warmstart")
 
 
 def main() -> None:
@@ -827,6 +1022,7 @@ def main() -> None:
     test_scalebfm_smooth_exit_to_fix_and_passive()
     test_scalebfm_smooth_exit_to_walk_multiamp()
     test_scalebfm_yaml_schema_imu_quat_and_transitions()
+    test_track1_stability_heading_torso_filter_and_warmstart()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 
