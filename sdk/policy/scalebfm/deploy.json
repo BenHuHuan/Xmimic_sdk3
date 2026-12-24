@@ -2,12 +2,12 @@
   "format": "scalebfm_tiangong3_deploy_v1",
   "robot_name": "tiangong3_v2_29_head_fixed",
   "model_size": "xxxl_6l",
-  "checkpoint_path": "tiangong3_bfm_xxxl6l_v10_sys0_from31750_2gpu/model_32500.pt",
-  "checkpoint_iter": 32500,
-  "checkpoint_sha256": "0d660f9b2880e21b1095c852864ab43add6ff8dfdb81a817305414a9d0ccaf17",
+  "checkpoint_path": "tiangong3_bfm_xxxl6l_v11_power_safe_from32500_1gpu/model_33250.pt",
+  "checkpoint_iter": 33250,
+  "checkpoint_sha256": "193e7e8f69769a49646c733689711f20c9aadf9bb145681776f722e0f9eced02",
   "onnx_file": "policy.onnx",
   "onnx_opset": 17,
-  "onnx_sha256": "77bba61d959ffda94662186e07d4bae875661b27a59794e1fc714fb43a10c53b",
+  "onnx_sha256": "1980caaa462ce0ec5a3b8c63f22ce0af938ab1159420412774810c4f6a7670fa",
   "input_names": [
     "root_quat_buffer",
     "base_ang_vel_buffer",
@@ -390,19 +390,20 @@
   "verification": {
     "fk_pos_max_err_m": 1.73056939223315e-07,
     "fk_quat_max_err": 2.062359898413746e-07,
-    "ort_8mode_max_abs_diff": 1.55e-06
+    "ort_8mode_max_abs_diff": 1.430511474609375e-06
   },
-  "release_tag": "system0_v10_sys0_32500",
-  "training_preset": "v10_sys0",
+  "release_tag": "system0_v11_power_safe_33250",
+  "training_preset": "v11_power_safe",
   "benchmark_500hz_34cases": {
-    "strict_70deg_pass": "31/34 (vs v9_31750 21/34; +10 cases)",
+    "strict_70deg_pass": "34/34 (100% GRAND SLAM vs v10_32500 31/34; +3 kneel latency cases)",
+    "orig18_pass": "18/18",
     "heft_heavy_box_pass": "8/8",
     "teleop_8modes_and_seq_pass": "8/8",
-    "walk_60ms_extreme_latency": "PASS (loc=5.3cm, 330W; v9 FAIL 1213W)",
-    "waist_yaw_rmse_reduction": "-33% to -45% (9.54->5.7 deg walk, 10.30->5.7 deg 10kg box)",
-    "waist_500hz_chatter_reduction": "-60% to -74% (18.9->7.5 Hz walk, 15.7->6.3 Hz 10kg box)",
-    "waist_roll_saturation": "0% (peak 51.3-74.2 Nm vs 91 Nm limit)",
+    "kneel_10kg_dual5kg_off": "50ms 2100W (PredHW 1816W, -33.8% vs v10), LL/RL 30.6/32.2A (50ms 24.2A, -46%), 0.0% clip",
+    "kneel_16kg_extreme_off": "50ms 2490W (PredHW 2154W), LL/RL 37.6/38.3A (50ms 33.5A, -33%), 0.0% clip",
+    "walk_1.54ms_power_reduction": "-44.1% (0kg: 2029->1134W) / -55.1% (10kg: 2584->1160W)",
+    "live_wb14_5kg_mission": "29.52s FULL PASS with 0 self-collisions (v10 terminated at 23.33s)",
     "pelvis_torso_self_collision": "0.00% across all 6 audit cases",
-    "asym_2dof_pendulum_frontier_12cases": "11/12 PASS (up to 20 kg single-wrist pendulum, 460 N shoves, true mu=0.25; limit at mu=0.15 ice + 200 N)"
+    "waist_hf4_chatter_rms": "0.25-0.35 deg, 0.0% torque saturation"
   }
 }
