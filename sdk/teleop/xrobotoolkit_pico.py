@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import socket
 import threading
 import time
@@ -52,6 +53,9 @@ from .protocol import (
 from .retarget_direct_se3 import DirectSE3Retargeter
 
 # Standard PICO / OpenXR XR_BD_body_tracking 24-joint indices mapped to Tiangong 3 14 links.
+# Note: index 9 (Spine3 / upper torso) captures full upper-body yaw/roll/pitch bending;
+# DirectSE3Retargeter kinematic-chain mode anchors waist_pitch_link position to Tiangong 3's
+# exact +0.1622 m socket above pelvis while preserving Spine3's full 3D torso orientation.
 PICO24_TO_TIANGONG14 = (0, 1, 4, 7, 2, 5, 8, 9, 16, 18, 20, 17, 19, 21)
 
 
@@ -121,16 +125,21 @@ def parse_xrobotoolkit_payload(
                     quat[i] = q
                     valid[i] = bool(np.isfinite(p).all() and np.linalg.norm(bp[i, 3:7]) > 0.1)
 
-    # Explicit high-accuracy tracker / controller overrides (PICO controllers + 2 ankle Motion Trackers)
+    # Explicit tracker / controller overrides:
+    # - Always honor explicit pelvis / ankle Motion Trackers (higher accuracy than IK legs).
+    # - Only use handheld left/right_controller when 24-joint body_poses wrists are NOT already valid
+    #   (handheld controller grip frame differs from wrist bone frame by ~7cm & ~50-90 deg).
     named_overrides = (
-        (IDX_PELVIS, ("pelvis", "waist_tracker")),
-        (IDX_WRIST_L, ("left_wrist", "left_hand", "left_controller")),
-        (IDX_WRIST_R, ("right_wrist", "right_hand", "right_controller")),
-        (IDX_ANKLE_L, (ankle_tracker_roles[0], "left_ankle", "left_foot")),
-        (IDX_ANKLE_R, (ankle_tracker_roles[1], "right_ankle", "right_foot")),
+        (IDX_PELVIS, ("pelvis", "waist_tracker"), True),
+        (IDX_WRIST_L, ("left_wrist", "left_hand", "left_controller"), False),
+        (IDX_WRIST_R, ("right_wrist", "right_hand", "right_controller"), False),
+        (IDX_ANKLE_L, (ankle_tracker_roles[0], "left_ankle", "left_foot"), True),
+        (IDX_ANKLE_R, (ankle_tracker_roles[1], "right_ankle", "right_foot"), True),
     )
     trackers = payload.get("motion_trackers") or {}
-    for dst_idx, keys in named_overrides:
+    for dst_idx, keys, force_override in named_overrides:
+        if (not force_override) and bool(valid[dst_idx]):
+            continue
         for k in keys:
             raw = payload.get(k)
             if raw is None and isinstance(trackers, dict):
@@ -166,6 +175,7 @@ class XRoboToolkitPicoSource(TeleopSource):
         poll_hz: float = 90.0,
         cpu_affinity: Optional[Sequence[int]] = None,
         ring_capacity: int = 2000,
+        button_debounce_s: float = 0.30,
     ):
         if transport not in ("udp_json", "sdk"):
             raise ValueError(f"Unsupported XRoboToolkit transport={transport!r}")
@@ -179,6 +189,7 @@ class XRoboToolkitPicoSource(TeleopSource):
         self.stream_timeout_s = float(stream_timeout_s)
         self.poll_dt = 1.0 / max(float(poll_hz), 10.0)
         self.cpu_affinity = list(cpu_affinity) if cpu_affinity is not None else None
+        self.button_debounce_s = max(float(button_debounce_s), 0.0)
 
         self.buffer = PoseRingBuffer(max_frames=ring_capacity, num_bodies=14)
         self._running = threading.Event()
@@ -195,6 +206,8 @@ class XRoboToolkitPicoSource(TeleopSource):
         self._last_retarget_ms = 0.0
         self._pending_buttons: Dict[str, Any] = {}
         self._prev_buttons: Dict[str, bool] = {}
+        self._last_button_seq: Dict[str, int] = {}
+        self._last_button_fire_t: Dict[str, float] = {}
 
     def start(self) -> None:
         if self._running.is_set():
@@ -241,15 +254,77 @@ class XRoboToolkitPicoSource(TeleopSource):
             self._xrt = None
 
     def calibrate_retargeter_standing(self) -> bool:
-        """Calibrate retargeter height scale using the most recent raw PICO standing frame."""
+        """Calibrate retargeter height scale & per-link standing frame offsets, and flush stale frames."""
         with self._meta_lock:
             if self._last_raw_pos is None or self._last_raw_quat is None or self._last_raw_valid is None:
                 return False
             p, q, v = self._last_raw_pos.copy(), self._last_raw_quat.copy(), self._last_raw_valid.copy()
         self.retargeter.calibrate_standing(p, q, v)
+        now = time.monotonic()
+        ret_pos, ret_quat, ret_valid = self.retargeter.retarget(p, q, v, now)
+        # Flush pre-calibration frames from ring buffer so future/current queries immediately
+        # reflect the newly calibrated 0-deg / 0-mm standing alignment.
+        self.buffer.clear()
+        self.buffer.append(now, ret_pos, ret_quat, ret_valid, source_name="xrobotoolkit_pico")
         return True
 
-    def ingest_payload(self, payload: Dict[str, Any], t_mono: Optional[float] = None) -> None:
+    def _process_buttons_locked(self, buttons: Dict[str, Any], now: float) -> None:
+        """Update edge-triggered / monotonic-sequence button state (caller holds `self._meta_lock`).
+
+        Supports two complementary mechanisms:
+          1. Monotonic sequence counters (`<name>_seq`, e.g. `toggle_teleop_seq`): immune to
+             UDP packet drops and burst draining. First observed seq syncs silently so historical
+             presses before startup never false-trigger; any subsequent increase fires exactly once
+             subject to `button_debounce_s`.
+          2. Legacy boolean edge detection (`False -> True`) for senders without `*_seq`, also
+             protected by `button_debounce_s` so switch bounce never double-toggles.
+        """
+        if not buttons:
+            return
+        seq_managed_keys = set()
+        for k, val in buttons.items():
+            if not k.endswith("_seq") or isinstance(val, bool):
+                continue
+            try:
+                seq = int(val)
+            except (TypeError, ValueError):
+                continue
+            base_k = k[:-4]
+            seq_managed_keys.add(base_k)
+            prev_seq = self._last_button_seq.get(base_k)
+            if prev_seq is None:
+                # Sync baseline sequence from sender without firing stale pre-connect presses
+                self._last_button_seq[base_k] = seq
+            elif seq > prev_seq:
+                self._last_button_seq[base_k] = seq
+                if (now - self._last_button_fire_t.get(base_k, -1e9)) >= self.button_debounce_s:
+                    self._pending_buttons[base_k] = True
+                    self._last_button_fire_t[base_k] = now
+            elif seq < prev_seq:
+                # Sender restarted and reset its counter: re-sync silently on 0, or fire if >= 1
+                self._last_button_seq[base_k] = seq
+                if seq > 0 and (now - self._last_button_fire_t.get(base_k, -1e9)) >= self.button_debounce_s:
+                    self._pending_buttons[base_k] = True
+                    self._last_button_fire_t[base_k] = now
+
+        for k, val in buttons.items():
+            if k.endswith("_seq") or k in seq_managed_keys:
+                continue
+            bval = bool(val)
+            if bval and not self._prev_buttons.get(k, False):
+                if k == "pico_switch_a_conflict" or (now - self._last_button_fire_t.get(k, -1e9)) >= self.button_debounce_s:
+                    self._pending_buttons[k] = True
+                    if k != "pico_switch_a_conflict":
+                        self._last_button_fire_t[k] = now
+            self._prev_buttons[k] = bval
+
+    def ingest_payload(
+        self,
+        payload: Dict[str, Any],
+        t_mono: Optional[float] = None,
+        *,
+        _buttons_already_processed: bool = False,
+    ) -> None:
         """Process one decoded XRoboToolkit payload (also callable directly in offline tests)."""
         now = time.monotonic() if t_mono is None else float(t_mono)
         raw_pos, raw_quat, raw_valid, buttons = parse_xrobotoolkit_payload(
@@ -269,12 +344,8 @@ class XRoboToolkitPicoSource(TeleopSource):
             for i in range(14):
                 if bool(ret_valid[i]):
                     self._last_link_ok_t[i] = now
-            # Compute edge-triggered button presses
-            for k, val in buttons.items():
-                bval = bool(val)
-                if bval and not self._prev_buttons.get(k, False):
-                    self._pending_buttons[k] = True
-                self._prev_buttons[k] = bval
+            if not _buttons_already_processed:
+                self._process_buttons_locked(buttons, now)
             effective_valid = (now - self._last_link_ok_t) <= self.ankle_timeout_s
             effective_valid = effective_valid | ret_valid
 
@@ -326,9 +397,7 @@ class XRoboToolkitPicoSource(TeleopSource):
             return None
         buttons = {}
         if hasattr(xrt, "get_A_button"):
-            buttons["calibrate"] = bool(xrt.get_A_button())
-        if hasattr(xrt, "get_B_button"):
-            buttons["estop"] = bool(xrt.get_B_button())
+            buttons["toggle_teleop"] = bool(xrt.get_A_button())
         if buttons:
             payload["buttons"] = buttons
         return payload
@@ -361,10 +430,34 @@ class XRoboToolkitPicoSource(TeleopSource):
                     continue
                 except OSError:
                     break
+                # Drain any queued UDP burst packets (common over 2.4 GHz Wi-Fi hotspots) using
+                # zero-timeout select() so we NEVER block 50ms waiting for a next packet, ALWAYS
+                # retarget only the freshest frame with zero backlog lag, and process button edges
+                # / sequence numbers in EXACT packet arrival order (never swallowing [False, True]!).
+                raw_packets = [data]
+                while select.select([self._sock], [], [], 0.0)[0]:
+                    try:
+                        nxt, _addr2 = self._sock.recvfrom(65535)
+                        raw_packets.append(nxt)
+                    except OSError:
+                        break
                 try:
-                    payload = json.loads(data.decode("utf-8"))
+                    now_rx = time.monotonic()
+                    # Process button transitions in arrival order for any intermediate drained packets
+                    if len(raw_packets) > 1:
+                        for raw_prev in raw_packets[:-1]:
+                            try:
+                                prev_p = json.loads(raw_prev.decode("utf-8"))
+                                if isinstance(prev_p, dict):
+                                    prev_btns = prev_p.get("buttons")
+                                    if isinstance(prev_btns, dict) and prev_btns:
+                                        with self._meta_lock:
+                                            self._process_buttons_locked(prev_btns, now_rx)
+                            except Exception:
+                                pass
+                    payload = json.loads(raw_packets[-1].decode("utf-8"))
                     if isinstance(payload, dict):
-                        self.ingest_payload(payload)
+                        self.ingest_payload(payload, t_mono=now_rx)
                 except Exception:
                     with self._meta_lock:
                         self._dropped_frames += 1
@@ -379,6 +472,14 @@ class XRoboToolkitPicoSource(TeleopSource):
         now_mono: Optional[float] = None,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
         return self.buffer.query_causal_future(future_idx, policy_dt, now_mono=now_mono)
+
+    def query_zero_lag_future(
+        self,
+        future_idx: Sequence[int],
+        policy_dt: float,
+        now_mono: Optional[float] = None,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
+        return self.buffer.query_zero_lag_future(future_idx, policy_dt, now_mono=now_mono)
 
     def health(self, now_mono: Optional[float] = None) -> TeleopHealth:
         now = time.monotonic() if now_mono is None else float(now_mono)

@@ -237,7 +237,11 @@ def main() -> int:
         else:
             next_tick = time.monotonic()
             last_print = 0.0
-            continuous = bool(args.watch or (args.dashboard and args.duration is None))
+            continuous = bool(
+                args.watch
+                or (args.dashboard and args.duration is None)
+                or (args.duration is not None and float(args.duration) <= 0.0)
+            )
             dur = float(args.duration) if args.duration is not None else 3.0
             t_end = time.monotonic() + max(0.5, dur)
 
@@ -265,6 +269,9 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        # Ignore follow-up SIGINT while flushing synced_telemetry.npz / meta.json to disk
+        import signal
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         spin_stop.set()
         if dashboard is not None:
             dashboard.stop()
