@@ -91,6 +91,11 @@ class RobotFSMImpl(RobotFSM):
         self.state_objects[FSMStateName.PASSIVE] = FSMStatePassive(self.robot_data_)
         if self.config.get("sdk_a_only", False):
             self.state_objects[FSMStateName.SDK_A] = FSMStateSDKA(self.robot_data_)
+            # Preload WALK (MULTIAMP) ONNX + warmup BEFORE the 50 Hz control thread starts
+            # so a live free-standing SCALEBFM/SDK-A -> WALK transition never stalls the
+            # real-time loop (~200-500 ms ONNX session init freeze).
+            if self.config.get("enable_scalebfm", False) or self.config.get("preload_walk", True):
+                self.ensure_walk()
             return
         self.state_objects[FSMStateName.WALKAMP] = FSMStateWALKAMP(self.robot_data_)
         # self.state_objects[FSMStateName.BEYONDMIMIC] = FSMStateBeyondMimic(self.robot_data_)

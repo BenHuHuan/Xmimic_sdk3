@@ -384,7 +384,7 @@ def _simulator_mujoco(args,node,RosSim,meta,contract,fixtures,cases,JitterMonito
                 tau_p=np.zeros(4,dtype=np.float64)
                 for k,jn in enumerate(self._ankle_names):
                     c=self.last_raw_joint_commands[jn]
-                    tau_p[k]=float(c['kp'])*(float(c['pos'])-q_p[k])+float(c['kd'])*(float(c['spd'])-dq_p[k])+float(c['tor'])
+                    tau_p[k]=float(np.clip(float(c['kp'])*(float(c['pos'])-q_p[k])+float(c['kd'])*(float(c['spd'])-dq_p[k])+float(c['tor']),-50.0,50.0))
                 sp=self._ankle_sp
                 sp.set_p_est(q_p,dq_p,tau_p)
                 sp.calcFK();sp.calcIK()

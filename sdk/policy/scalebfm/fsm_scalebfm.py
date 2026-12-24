@@ -269,13 +269,27 @@ class FSMStateScaleBFM(FSMState):
         )
 
     def _read_robot_imu(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Read Tiangong 3 pelvis quaternion (wxyz) and body-frame angular velocity (xyz)."""
+        """Read Tiangong 3 pelvis quaternion (wxyz) and body-frame angular velocity (xyz).
+
+        Preference order matches SDK-A hardware contract (`prefer_imu_quat: true`):
+          1. `sdk_a_pelvis_quat` (explicitly mounted pelvis quat when provided by harness)
+          2. `sdk_a_imu_quat` (direct unit quaternion from `/imu/status` `msg.orientation`,
+             immune to Euler gimbal lock during deep crouch / kneel)
+          3. `get_robot_quat()` (Euler fallback when quaternion field is absent)
+        """
         d = self.robot_data_
-        if hasattr(d, "sdk_a_pelvis_quat") and np.linalg.norm(d.sdk_a_pelvis_quat) > 0.9:
-            q = np.asarray(d.sdk_a_pelvis_quat, dtype=np.float32)
-            q = q / max(float(np.linalg.norm(q)), 1e-8)
-            gyro = np.asarray(getattr(d, "sdk_a_gyro", d.get_angular_velocity()), dtype=np.float32)
-            return q, gyro
+        if hasattr(d, "sdk_a_pelvis_quat"):
+            q_pel = np.asarray(d.sdk_a_pelvis_quat, dtype=np.float32)
+            n_pel = float(np.linalg.norm(q_pel))
+            if np.isfinite(q_pel).all() and n_pel > 0.9:
+                gyro = np.asarray(getattr(d, "sdk_a_gyro", d.get_angular_velocity()), dtype=np.float32)
+                return q_pel / n_pel, gyro
+        if hasattr(d, "sdk_a_imu_quat"):
+            q_imu = np.asarray(d.sdk_a_imu_quat, dtype=np.float32)
+            n_imu = float(np.linalg.norm(q_imu))
+            if np.isfinite(q_imu).all() and n_imu > 0.9:
+                gyro = np.asarray(d.get_angular_velocity(), dtype=np.float32)
+                return q_imu / n_imu, gyro
         q = np.asarray(d.get_robot_quat(), dtype=np.float32)
         q = q / max(float(np.linalg.norm(q)), 1e-8)
         gyro = np.asarray(d.get_angular_velocity(), dtype=np.float32)

@@ -1129,8 +1129,6 @@ class RobotInterfaceImpl(RobotInterface):
                 effort_limit=self.effective_effort_limits,
                 q_dot_d=rd.q_dot_d_p_[tail],
                 tau_d=rd.tau_d_p_[tail],
-                branch_current_limits_a=self.power_limit_branch_limits_a,
-                bus_voltage_v=self.power_limit_bus_volt_v,
             )
             rd.q_d_p_[tail] = q_d_safe
             rd.tau_d_p_[tail] = tau_d_safe

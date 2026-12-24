@@ -77,6 +77,9 @@ def start_state_terminal(controller):
         fd=os.environ.get('TG_CONSOLE_FD')
         ui=os.fdopen(os.dup(int(fd)),'w',buffering=1) if fd else sys.stdout
         commands='STOP / ZERO / PASSIVE / FIX / SDK-A / FILTER [ON|OFF|alpha] / REF STAND|DANCE|FULL / WALK / VEL vx vy [wz]'
+        from FSM.fsm_base import FSMStateName
+        if getattr(controller,'fsm',None) is not None and FSMStateName.SCALEBFM in getattr(controller.fsm,'state_objects',{}):
+            commands+=' / SCALEBFM / BFMMODE <0|1|2|3|5|6|7> / CALIB'
         has_sim_fix=getattr(controller,'simulation_fix',None) is not None
         if has_sim_fix:
             commands+=' / HANG ON|OFF|UP|DOWN|STRONGER|WEAKER'

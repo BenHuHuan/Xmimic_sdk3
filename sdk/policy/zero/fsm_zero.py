@@ -102,6 +102,8 @@ class FSMStateZero(FSMState):
         """检查状态转换"""
         if flag.fsm_state_command == "gotoSDK_A":
             return FSMStateName.SDK_A
+        elif flag.fsm_state_command == "gotoSCALEBFM":
+            return FSMStateName.SCALEBFM
         elif flag.fsm_state_command == "gotoDEXAMP":
             return FSMStateName.DEXAMP
         elif flag.fsm_state_command == "gotoDEXDELTA":
