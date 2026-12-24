@@ -454,6 +454,135 @@ def test_xrobotoolkit_sdk_live_compat() -> None:
     print(f"[PASS] test_xrobotoolkit_sdk_live_compat ({sdk_msg})")
 
 
+def test_scalebfm_smooth_exit_to_fix_and_passive() -> None:
+    """Verify torque-continuous raised-cosine handoff for SCALEBFM -> FIX and SCALEBFM -> PASSIVE."""
+    from common.robot_data import RobotData
+    from FSM.fsm_base import FSMStateName
+    from policy.fix.fsm_fix import FSMStateFix
+    from policy.passive.fsm_passive import FSMStatePassive
+    from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
+    from teleop.file_replay_source import FileReplayTeleopSource
+
+    deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
+    contract = json.loads(deploy_json.read_text())
+    bfm_kp = np.asarray(contract["kp"], dtype=np.float64)
+    bfm_kd = np.asarray(contract["kd"], dtype=np.float64)
+
+    with tempfile.TemporaryDirectory() as td:
+        npz = _make_sample_motion_npz(Path(td) / "sample.npz", n_frames=100)
+        cfg_path = Path(td) / "test_exit_cfg.yaml"
+        cfg_path.write_text(
+            "dt: 0.02\nsim: true\nscalebfm:\n"
+            "  control_mode: 7\n"
+            "  require_fix_entry: false\n"
+        )
+
+        # Simulated crouched + arms-raised pose with non-zero gravity-comp offset (q_d != q_a)
+        qa_crouch = np.asarray(contract["default_dof_pos"], dtype=np.float64).copy()
+        qa_crouch[3] = 1.10   # left knee bent
+        qa_crouch[9] = 1.10   # right knee bent
+        qa_crouch[15] = -1.20 # left shoulder raised
+        qa_crouch[22] = -1.20 # right shoulder raised
+        qd_bfm = qa_crouch.copy()
+        qd_bfm[3] += 0.08     # knee gravity-compensation torque offset
+        qd_bfm[9] += 0.08
+        qd_bfm[15] -= 0.05
+
+        # --- 1) SCALEBFM -> FIX ---
+        rd = RobotData(29, 35)
+        rd.control_dt_ = 0.02
+        rd.config_file_ = str(cfg_path)
+        rd.q_a_s_[6:] = qa_crouch
+        rd.q_d_s_[6:] = qd_bfm
+        rd.joint_kp_s_[:29] = bfm_kp
+        rd.joint_kd_s_[:29] = bfm_kd
+
+        fix = FSMStateFix(rd)
+        fix.prepare_transition(FSMStateName.SCALEBFM, SimpleNamespace(fsm_state_command="gotoFIX"))
+        fix.on_enter()
+        # Angle-adaptive duration must lengthen above 2.5s for large arm/knee delta (>1.2 rad)
+        assert fix.effective_duration > fix.duration, f"Expected adaptive duration > {fix.duration}s, got {fix.effective_duration}"
+        assert fix.effective_duration <= 5.0
+
+        # Tick 0: exact torque & gain continuity with last SCALEBFM command (0 Nm step jump!)
+        fix.run(SimpleNamespace(fsm_state_command="gotoFIX"))
+        assert np.allclose(rd.q_d_s_[6:], qd_bfm, atol=1e-9), "SCALEBFM -> FIX tick 0 jumped q_d!"
+        assert np.allclose(rd.joint_kp_s_[:29], bfm_kp, atol=1e-9), "SCALEBFM -> FIX tick 0 jumped kp!"
+        assert np.allclose(rd.joint_kd_s_[:29], bfm_kd, atol=1e-9), "SCALEBFM -> FIX tick 0 jumped kd!"
+
+        # Run full interpolation to completion and verify smooth max per-tick step + exact final target/gains
+        prev_q = rd.q_d_s_[6:].copy()
+        max_step = 0.0
+        n_ticks = int(round(fix.effective_duration / 0.02)) + 5
+        for _ in range(n_ticks):
+            fix.run(SimpleNamespace(fsm_state_command="gotoFIX"))
+            max_step = max(max_step, float(np.max(np.abs(rd.q_d_s_[6:] - prev_q))))
+            prev_q = rd.q_d_s_[6:].copy()
+        assert max_step < 0.025, f"SCALEBFM -> FIX per-tick jump too large: {max_step:.4f} rad"
+        assert np.allclose(rd.q_d_s_[6:], fix.target, atol=1e-6)
+        assert np.allclose(rd.joint_kp_s_[:29], fix.kp, atol=1e-6)
+        assert np.allclose(rd.joint_kd_s_[:29], fix.kd, atol=1e-6)
+
+        # --- 2) SCALEBFM -> PASSIVE ---
+        rd2 = RobotData(29, 35)
+        rd2.control_dt_ = 0.02
+        rd2.config_file_ = str(cfg_path)
+        rd2.q_a_s_[6:] = qa_crouch
+        rd2.q_d_s_[6:] = qd_bfm
+        rd2.joint_kp_s_[:29] = bfm_kp
+        rd2.joint_kd_s_[:29] = bfm_kd
+
+        # Verify SCALEBFM check_transition explicitly recognizes gotoPASSIVE
+        src = FileReplayTeleopSource(npz, manual_step=True)
+        bfm = FSMStateScaleBFM(rd2, teleop_source=src, backend=_StubBackend(qa_crouch.astype(np.float32)), deploy_json_path=deploy_json)
+        assert bfm.check_transition(SimpleNamespace(fsm_state_command="gotoPASSIVE")) == FSMStateName.PASSIVE
+
+        pas = FSMStatePassive(rd2)
+        pas.prepare_transition(FSMStateName.SCALEBFM, SimpleNamespace(fsm_state_command="gotoPASSIVE"))
+        pas.on_enter()
+        assert pas.total_duration_s > pas.stow_duration_s + pas.fade_duration_s
+
+        # Tick 0: ZERO ankle kp (55/38) or waist kd (12/14) cliff, ZERO q_d jump!
+        pas.run(SimpleNamespace(fsm_state_command="gotoPASSIVE"))
+        assert pas.stage == "STOW"
+        assert np.allclose(rd2.q_d_s_[6:], qd_bfm, atol=1e-9), "SCALEBFM -> PASSIVE tick 0 jumped q_d!"
+        assert np.allclose(rd2.joint_kp_s_[:29], bfm_kp, atol=1e-9), "SCALEBFM -> PASSIVE tick 0 clipped ankle/waist kp!"
+        assert np.allclose(rd2.joint_kd_s_[:29], bfm_kd, atol=1e-9), "SCALEBFM -> PASSIVE tick 0 clipped waist kd!"
+
+        # Step through Stage 1 (STOW) -> Stage 2 (FADE) -> Stage 3 (PASSIVE) and verify continuous gains
+        seen_stages = {pas.stage}
+        prev_kp = rd2.joint_kp_s_[:29].copy()
+        prev_kd = rd2.joint_kd_s_[:29].copy()
+        max_kp_step = 0.0
+        max_kd_step = 0.0
+        n_total = int(round(pas.total_duration_s / 0.02)) + 10
+        for _ in range(n_total):
+            pas.run(SimpleNamespace(fsm_state_command="gotoPASSIVE"))
+            seen_stages.add(pas.stage)
+            max_kp_step = max(max_kp_step, float(np.max(np.abs(rd2.joint_kp_s_[:29] - prev_kp))))
+            max_kd_step = max(max_kd_step, float(np.max(np.abs(rd2.joint_kd_s_[:29] - prev_kd))))
+            prev_kp = rd2.joint_kp_s_[:29].copy()
+            prev_kd = rd2.joint_kd_s_[:29].copy()
+
+        assert seen_stages == {"STOW", "FADE", "PASSIVE"}, f"Missing passive stages: {seen_stages}"
+        assert max_kp_step < 12.0, f"Discontinuous kp jump during SCALEBFM -> PASSIVE: {max_kp_step:.2f}"
+        assert max_kd_step < 0.8, f"Discontinuous kd jump during SCALEBFM -> PASSIVE: {max_kd_step:.3f}"
+        assert pas.is_complete is True
+        assert np.allclose(rd2.q_d_s_[6:], pas.target_, atol=1e-6)
+        assert np.allclose(rd2.joint_kp_s_[:29], 0.0, atol=1e-9)
+        assert np.allclose(rd2.joint_kd_s_[:29], pas.default_kd_ * pas.kd_end_scale, atol=1e-6)
+        assert pas.check_transition(SimpleNamespace(fsm_state_command="gotoSCALEBFM")) == FSMStateName.SCALEBFM
+
+        # Zero-damping safe shutdown follow-up
+        pas.request_zero_damping_exit()
+        for _ in range(int(round(pas.fade_duration_s / 0.02)) + 5):
+            pas.run(SimpleNamespace(fsm_state_command="gotoPASSIVE"))
+        assert pas.zero_damping_active is True
+        assert np.allclose(rd2.joint_kd_s_[:29], 0.0, atol=1e-9)
+
+    print("[PASS] test_scalebfm_smooth_exit_to_fix_and_passive")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -461,6 +590,7 @@ def main() -> None:
     test_direct_se3_retarget_and_udp_pico()
     test_xrobotoolkit_sdk_live_compat()
     test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp()
+    test_scalebfm_smooth_exit_to_fix_and_passive()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 

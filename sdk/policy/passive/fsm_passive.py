@@ -32,6 +32,12 @@ def _cosine_ease(u: float) -> float:
 class FSMStatePassive(FSMState):
     """Two-stage raised-cosine stow -> gain-fade passive state."""
 
+    _BFM_MAX_JOINT_VEL_RAD_S = 0.60
+    _BFM_MAX_STOW_DURATION_S = 5.0
+    _BFM_QD_CLAMP_RAD = 0.60
+    _MAX_HANDOFF_KP = 500.0
+    _MAX_HANDOFF_KD = 50.0
+
     def __init__(self, robot_data: RobotData):
         super().__init__(robot_data)
         self.current_state_name = FSMStateName.PASSIVE
@@ -67,6 +73,10 @@ class FSMStatePassive(FSMState):
         self.start_q_ = self.target_.copy()
         self.start_kp_ = self.default_kp_.copy()
         self.start_kd_ = self.default_kd_.copy()
+        self.fade_start_kp_ = self.default_kp_.copy()
+        self.fade_start_kd_ = self.default_kd_.copy()
+        self._effective_stow_duration_s = self.stow_duration_s
+        self._prev_state = None
         self.elapsed_s_ = 0.0
         self.stage = "PASSIVE"
         self.is_complete = False
@@ -74,14 +84,17 @@ class FSMStatePassive(FSMState):
         self._zero_damping_override = False
         self._last_printed_stage = None
 
+    def prepare_transition(self, prev_state: FSMStateName, flag: ControlFlag | None = None):
+        self._prev_state = prev_state
+
     def request_zero_damping_exit(self):
         """Force Stage 2/3 to fade kd all the way to zero for clean process exit."""
         self._zero_damping_override = True
         if self.stage == "PASSIVE" and not self.zero_damping_active:
             # Re-enter a quick gain fade from current passive kd down to zero.
-            self.start_kp_ = np.zeros(self.motor_num_, dtype=np.float64)
-            self.start_kd_ = self.robot_data_.joint_kd_s_[: self.motor_num_].copy()
-            self.elapsed_s_ = self.stow_duration_s
+            self.fade_start_kp_ = np.zeros(self.motor_num_, dtype=np.float64)
+            self.fade_start_kd_ = self.robot_data_.joint_kd_s_[: self.motor_num_].copy()
+            self.elapsed_s_ = self._effective_stow_duration_s
             self.stage = "FADE"
             self.is_complete = False
             self._last_printed_stage = None
@@ -92,36 +105,72 @@ class FSMStatePassive(FSMState):
 
     @property
     def total_duration_s(self) -> float:
-        return self.stow_duration_s + self.fade_duration_s
+        return self._effective_stow_duration_s + self.fade_duration_s
 
     def on_enter(self):
-        qa = self.robot_data_.q_a_s_[-self.motor_num_ :]
-        qd = self.robot_data_.q_d_s_[-self.motor_num_ :]
-        self.start_q_ = (qa if np.any(qa) else qd).astype(np.float64).copy()
+        qa = np.asarray(self.robot_data_.q_a_s_[-self.motor_num_ :], dtype=np.float64)
+        qd = np.asarray(self.robot_data_.q_d_s_[-self.motor_num_ :], dtype=np.float64)
+        has_qa = bool(np.isfinite(qa).all() and np.any(qa))
+        has_qd = bool(np.isfinite(qd).all() and np.any(qd))
 
-        # Start fading from the actual previous state's gains per joint when positive
-        # and finite, falling back to deploy.json gains so no single joint goes limp on entry.
+        if self._prev_state == FSMStateName.SCALEBFM and has_qd:
+            # Torque-continuous handoff from SCALEBFM: start stow from last commanded q_d
+            # (safety-clamped near measured q_a) so legs/arms do not buckle on tick 0.
+            if has_qa:
+                self.start_q_ = np.clip(qd, qa - self._BFM_QD_CLAMP_RAD, qa + self._BFM_QD_CLAMP_RAD).copy()
+            else:
+                self.start_q_ = qd.copy()
+        else:
+            self.start_q_ = (qa if has_qa else qd).copy()
+
+        # Preserve actual previous state's positive gains (including SCALEBFM ankle kp=55/38
+        # and waist kd=12/14) without abruptly clipping them down on tick 0; Stage 1 smoothly
+        # interpolates gains from start_kp_/kd_ -> default_kp_/kd_ alongside posture stow.
         prev_kp = np.asarray(self.robot_data_.joint_kp_s_[: self.motor_num_], dtype=np.float64)
         prev_kd = np.asarray(self.robot_data_.joint_kd_s_[: self.motor_num_], dtype=np.float64)
+        kp_hi = np.maximum(self.default_kp_, self._MAX_HANDOFF_KP)
+        kd_hi = np.maximum(self.default_kd_, self._MAX_HANDOFF_KD)
         self.start_kp_ = np.where(
             np.isfinite(prev_kp) & (prev_kp > 0.0),
-            np.clip(prev_kp, 0.0, self.default_kp_),
+            np.clip(prev_kp, 0.0, kp_hi),
             self.default_kp_,
         ).copy()
         self.start_kd_ = np.where(
             np.isfinite(prev_kd) & (prev_kd > 0.0),
-            np.clip(prev_kd, 0.0, self.default_kd_),
+            np.clip(prev_kd, 0.0, kd_hi),
             self.default_kd_,
         ).copy()
 
+        max_err_rad = float(np.max(np.abs(self.target_ - self.start_q_)))
+        if self._prev_state == FSMStateName.SCALEBFM and self.stow_duration_s > 0.0:
+            self._effective_stow_duration_s = min(
+                self._BFM_MAX_STOW_DURATION_S,
+                max(self.stow_duration_s, (0.5 * math.pi * max_err_rad) / self._BFM_MAX_JOINT_VEL_RAD_S),
+            )
+        else:
+            self._effective_stow_duration_s = self.stow_duration_s
+
+        # Stage 2 (FADE) starts from the exact gains present at the end of Stage 1 (STOW).
+        self.fade_start_kp_ = (
+            self.default_kp_.copy() if self._effective_stow_duration_s > 0.0 else self.start_kp_.copy()
+        )
+        self.fade_start_kd_ = (
+            self.default_kd_.copy() if self._effective_stow_duration_s > 0.0 else self.start_kd_.copy()
+        )
+
         self.elapsed_s_ = 0.0
-        self.stage = "STOW" if self.stow_duration_s > 0.0 else ("FADE" if self.fade_duration_s > 0.0 else "PASSIVE")
+        self.stage = (
+            "STOW"
+            if self._effective_stow_duration_s > 0.0
+            else ("FADE" if self.fade_duration_s > 0.0 else "PASSIVE")
+        )
         self.is_complete = self.stage == "PASSIVE"
         self.zero_damping_active = self.is_complete and (self._effective_kd_end_scale == 0.0)
         self._last_printed_stage = None
-        max_err_deg = float(np.rad2deg(np.max(np.abs(self.target_ - self.start_q_))))
+        max_err_deg = float(np.rad2deg(max_err_rad))
+        src_tag = "SCALEBFM -> PASSIVE (torque-continuous)" if self._prev_state == FSMStateName.SCALEBFM else "soft-release"
         print(
-            f"[PASSIVE] Enter soft-release: stow={self.stow_duration_s:.2f}s "
+            f"[PASSIVE] Enter {src_tag}: stow={self._effective_stow_duration_s:.2f}s "
             f"(max delta={max_err_deg:.1f} deg) -> fade={self.fade_duration_s:.2f}s "
             f"(kd_end_scale={self._effective_kd_end_scale:.2f})",
             flush=True,
@@ -134,20 +183,20 @@ class FSMStatePassive(FSMState):
         kd_scale_end = self._effective_kd_end_scale
         kd_end = self.default_kd_ * kd_scale_end
 
-        if self.elapsed_s_ < self.stow_duration_s:
+        if self.elapsed_s_ < self._effective_stow_duration_s:
             self.stage = "STOW"
-            u = _cosine_ease(self.elapsed_s_ / max(self.stow_duration_s, 1e-9))
+            u = _cosine_ease(self.elapsed_s_ / max(self._effective_stow_duration_s, 1e-9))
             q_cmd = (1.0 - u) * self.start_q_ + u * self.target_
-            kp_cmd = self.start_kp_
-            kd_cmd = self.start_kd_
+            kp_cmd = (1.0 - u) * self.start_kp_ + u * self.default_kp_
+            kd_cmd = (1.0 - u) * self.start_kd_ + u * self.default_kd_
             self.is_complete = False
             self.zero_damping_active = False
         elif self.elapsed_s_ < self.total_duration_s:
             self.stage = "FADE"
-            u = _cosine_ease((self.elapsed_s_ - self.stow_duration_s) / max(self.fade_duration_s, 1e-9))
+            u = _cosine_ease((self.elapsed_s_ - self._effective_stow_duration_s) / max(self.fade_duration_s, 1e-9))
             q_cmd = self.target_
-            kp_cmd = (1.0 - u) * self.start_kp_
-            kd_cmd = (1.0 - u) * self.start_kd_ + u * kd_end
+            kp_cmd = (1.0 - u) * self.fade_start_kp_
+            kd_cmd = (1.0 - u) * self.fade_start_kd_ + u * kd_end
             self.is_complete = False
             self.zero_damping_active = False
         else:
@@ -174,6 +223,7 @@ class FSMStatePassive(FSMState):
         self.elapsed_s_ += dt
 
     def on_exit(self):
+        self._prev_state = None
         self._zero_damping_override = False
         self.is_complete = False
         self.zero_damping_active = False
@@ -187,5 +237,6 @@ class FSMStatePassive(FSMState):
             "gotoSDK_A": FSMStateName.SDK_A,
             "gotoMULTIAMP": FSMStateName.MULTIAMP,
             "gotoDEXAMP": FSMStateName.DEXAMP,
+            "gotoSCALEBFM": FSMStateName.SCALEBFM,
             "gotoPASSIVE": FSMStateName.PASSIVE,
         }.get(flag.fsm_state_command)

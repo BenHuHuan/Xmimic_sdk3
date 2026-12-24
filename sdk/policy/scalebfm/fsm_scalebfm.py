@@ -588,6 +588,7 @@ class FSMStateScaleBFM(FSMState):
             "gotoSTOP": FSMStateName.STOP,
             "gotoZERO": FSMStateName.ZERO,
             "gotoFIX": FSMStateName.FIX,
+            "gotoPASSIVE": FSMStateName.PASSIVE,
             "gotoSDK_A": FSMStateName.SDK_A,
             "gotoMULTIAMP": FSMStateName.MULTIAMP,
             "gotoDEXAMP": FSMStateName.DEXAMP,
