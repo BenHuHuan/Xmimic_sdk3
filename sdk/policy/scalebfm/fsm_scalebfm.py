@@ -382,6 +382,7 @@ class FSMStateScaleBFM(FSMState):
             ankle_timeout_s=float(tcfg.get("ankle_timeout_s", 0.10)),
             stream_timeout_s=self.l2_freeze_timeout_s,
             retarget_max_hz=(float(tcfg["retarget_max_hz"]) if tcfg.get("retarget_max_hz") is not None else None),
+            process_isolated=bool(tcfg.get("process_isolated", False)),
             cpu_affinity=tcfg.get("cpu_affinity"),
         )
 

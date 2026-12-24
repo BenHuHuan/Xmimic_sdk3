@@ -814,11 +814,52 @@ def test_scalebfm_yaml_schema_imu_quat_and_transitions() -> None:
     bfm_jit.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
     assert bfm_jit._teleop_paused is False, "Right A was falsely rejected during transient 0.50s Wi-Fi jitter!"
 
-    # 7) Verify retarget_max_hz throttles retargeting while keeping 100% immediate Right-A button delivery
+    # 7) Verify Thor uses process_isolated=True with UNTHROTTLED full-rate retargeting (retarget_max_hz=None)
     thor_cfg = yaml.safe_load((SDK / "config" / "scalebfm_thor_onboard.yaml").read_text())
     t_teleop = thor_cfg["scalebfm"]["teleop"]
-    assert t_teleop.get("cpu_affinity") is None, "Thor teleop must not pin GIL-holding thread onto saturated CPU 11"
-    assert float(t_teleop.get("retarget_max_hz", 0.0)) == 60.0
+    assert t_teleop.get("cpu_affinity") is None, "Thor teleop must not pin onto saturated CPU 11"
+    assert t_teleop.get("process_isolated") is True, "Thor teleop must run in isolated OS process (zero GIL impact)"
+    assert t_teleop.get("retarget_max_hz") is None, "Thor teleop must run at full unthrottled 120Hz retarget rate"
+
+    # Verify process_isolated=True delivers full-rate frames, Right-A seq events, and standing calibration
+    pico_iso = XRoboToolkitPicoSource(
+        transport="udp_json",
+        host="127.0.0.1",
+        port=0,
+        process_isolated=True,
+        retarget_max_hz=None,
+        button_debounce_s=0.0,
+    )
+    pico_iso.start()
+    try:
+        assert pico_iso._iso_active is True and pico_iso._bound_port > 0
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # Send 5 full-rate frames + Right-A toggle seq=0 -> 1
+            for k in range(5):
+                tx.sendto(
+                    json.dumps(
+                        {
+                            "timestamp": time.time(),
+                            "body_poses": sample_pose,
+                            "buttons": {"toggle_teleop": (k == 3), "toggle_teleop_seq": (1 if k >= 3 else 0)},
+                        }
+                    ).encode(),
+                    ("127.0.0.1", pico_iso._bound_port),
+                )
+                time.sleep(0.008)
+            time.sleep(0.05)
+            h_iso = pico_iso.health()
+            assert h_iso.connected and h_iso.total_frames >= 4, f"Isolated process dropped frames: {h_iso}"
+            assert pico_iso.consume_button_events().get("toggle_teleop") is True, "Isolated process missed Right-A seq!"
+            assert pico_iso.calibrate_retargeter_standing() is True, "Isolated process standing calibration failed!"
+            assert pico_iso.latest_frame() is not None
+        finally:
+            tx.close()
+    finally:
+        pico_iso.stop()
+
+    # 8) Optional retarget_max_hz cap still preserves 100% immediate Right-A button delivery when enabled
     pico_cap = XRoboToolkitPicoSource(
         transport="udp_json", host="127.0.0.1", port=0, retarget_max_hz=20.0, button_debounce_s=0.0
     )
@@ -828,10 +869,8 @@ def test_scalebfm_yaml_schema_imu_quat_and_transitions() -> None:
         cap_port = pico_cap._sock.getsockname()[1]
         tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            # Packet 1 triggers retarget + syncs seq=0
             tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 0}}).encode(), ("127.0.0.1", cap_port))
             time.sleep(0.015)
-            # Packet 2 arrives 15ms later (<50ms retarget cap) with seq=1 -> retarget skipped, button MUST still fire!
             tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 1}}).encode(), ("127.0.0.1", cap_port))
             time.sleep(0.015)
             assert pico_cap.consume_button_events().get("toggle_teleop") is True, "retarget_max_hz dropped Right-A button event!"

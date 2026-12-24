@@ -397,7 +397,8 @@ scalebfm:
     port: 9765
     quat_order: xyzw
     ankle_timeout_s: 0.1
-    retarget_max_hz: 60.0
+    process_isolated: true
+    retarget_max_hz: null
     cpu_affinity: null
     retarget:
       mode: direct_se3
