@@ -31,6 +31,7 @@ from common.control_timing import TickDecimator
 from common.torque_limiter import clamp_pd_target_by_torque
 from FSM.fsm_base import FSMState, FSMStateName
 from teleop.file_replay_source import FileReplayTeleopSource
+from teleop.pose_ring_buffer import batch_slerp_wxyz
 from teleop.protocol import (
     BFM_DISABLED_MODES,
     BFM_MODE_ANKLE_REQUIRED,
@@ -87,6 +88,85 @@ def _tilt_deg_from_quat_wxyz(q: np.ndarray) -> float:
     g_body = _quat_apply_wxyz(_quat_conj_wxyz(q), np.array([0.0, 0.0, -1.0], dtype=np.float32))
     cos_tilt = float(np.clip(-g_body[2], -1.0, 1.0))
     return math.degrees(math.acos(cos_tilt))
+
+
+def _console_notice(msg: str) -> None:
+    """Print to runtime log AND mirror directly to clean operator console (TG_CONSOLE_FD) if present."""
+    print(msg, flush=True)
+    fd_env = os.environ.get("TG_CONSOLE_FD")
+    if fd_env:
+        try:
+            os.write(int(fd_env), (msg + "\n").encode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+
+# Strictly L/R mirror-symmetric canonical upright standing 14-link pose for Tiangong 3
+# at `default_dof_pos` (pelvis-relative world coordinates, facing +X, Z-up; verified via MuJoCo FK).
+_CANONICAL_STAND_POS_W = np.array(
+    [
+        [0.00000, 0.00000, 0.00000],    # 0: pelvis
+        [0.00403, 0.14506, -0.15758],   # 1: hip_roll_l_link
+        [0.04784, 0.14546, -0.53978],   # 2: knee_pitch_l_link
+        [-0.01281, 0.14312, -0.93515],  # 3: ankle_roll_l_link
+        [0.00403, -0.14506, -0.15758],  # 4: hip_roll_r_link
+        [0.04784, -0.14546, -0.53978],  # 5: knee_pitch_r_link
+        [-0.01281, -0.14312, -0.93515], # 6: ankle_roll_r_link
+        [0.00000, 0.00000, 0.16222],    # 7: waist_pitch_link
+        [0.00000, 0.21306, 0.35477],    # 8: shoulder_roll_l_link
+        [0.02000, 0.27418, 0.10205],    # 9: elbow_pitch_l_link
+        [0.09050, 0.33328, -0.14237],   # 10: wrist_roll_l_link
+        [0.00000, -0.21306, 0.35477],   # 11: shoulder_roll_r_link
+        [0.02000, -0.27418, 0.10205],   # 12: elbow_pitch_r_link
+        [0.09050, -0.33328, -0.14237],  # 13: wrist_roll_r_link
+    ],
+    dtype=np.float32,
+)
+_CANONICAL_STAND_QUAT_WXYZ = np.array(
+    [
+        [1.00000, 0.00000, 0.00000, 0.00000],
+        [0.99719, 0.00000, -0.07379, 0.01301],
+        [0.99702, -0.00195, 0.07605, 0.01286],
+        [0.99991, -0.00097, 0.00113, 0.01297],
+        [0.99719, 0.00000, -0.07379, -0.01301],
+        [0.99702, 0.00195, 0.07605, -0.01286],
+        [0.99991, 0.00097, 0.00113, -0.01297],
+        [1.00000, 0.00000, 0.00000, 0.00000],
+        [0.99297, 0.11835, 0.00000, 0.00000],
+        [0.97781, 0.11655, -0.17288, -0.02060],
+        [0.97781, 0.11655, -0.17288, -0.02060],
+        [0.99297, -0.11835, 0.00000, 0.00000],
+        [0.97781, -0.11655, -0.17288, 0.02060],
+        [0.97781, -0.11655, -0.17288, 0.02060],
+    ],
+    dtype=np.float32,
+)
+
+
+def _blend_se3_task(
+    pos_a: np.ndarray,
+    rot_a: np.ndarray,
+    pos_b: np.ndarray,
+    rot_b: np.ndarray,
+    u: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Smoothly interpolate (1, K, 14, 3)/(4) SE(3) target sequences via linear pos + vectorized SLERP."""
+    u_c = float(np.clip(u, 0.0, 1.0))
+    pos_out = ((1.0 - u_c) * pos_a + u_c * pos_b).astype(np.float32)
+    flat_a = rot_a.reshape(-1, 4)
+    flat_b = rot_b.reshape(-1, 4)
+    rot_out = batch_slerp_wxyz(flat_a, flat_b, u_c).reshape(rot_a.shape).astype(np.float32)
+    return pos_out, rot_out
+
+
+def _max_se3_delta(
+    pos_a: np.ndarray, rot_a: np.ndarray, pos_b: np.ndarray, rot_b: np.ndarray
+) -> Tuple[float, float]:
+    """Return (max_pos_delta_m, max_rot_delta_deg) across all 14 links at frame 0."""
+    p_err = float(np.max(np.linalg.norm(pos_b[0, 0] - pos_a[0, 0], axis=-1)))
+    dots = np.clip(np.abs(np.sum(rot_a[0, 0] * rot_b[0, 0], axis=-1)), 0.0, 1.0)
+    r_err_deg = float(np.degrees(2.0 * np.arccos(float(np.min(dots)))))
+    return p_err, r_err_deg
 
 
 class FSMStateScaleBFM(FSMState):
@@ -148,6 +228,13 @@ class FSMStateScaleBFM(FSMState):
         self.future_idx: Tuple[int, ...] = tuple(
             int(x) for x in self.settings.get("future_idx", self.contract.get("default_future_idx", [0, 1, 2, 3, 4, 10]))
         )
+        # Zero-artificial-delay predictive lookahead (anchors slot 0 at exact latest_t = 0 ms lag,
+        # predicting slots 1..K-1 over future_idx via damped pelvis/limb velocity extrapolation).
+        self.zero_lag_prediction = bool(self.settings.get("zero_lag_prediction", False))
+        # Optional low-latency velocity horizon extrapolation for slot -1 (causal mode only)
+        self.extrapolate_horizon_s = float(self.settings.get("extrapolate_horizon_s", 0.0))
+        self.extrapolate_vel_deadzone_mps = float(self.settings.get("extrapolate_vel_deadzone_mps", 0.04))
+        self.extrapolate_vel_max_mps = float(self.settings.get("extrapolate_vel_max_mps", 1.20))
         self.reference_forcing = bool(self.settings.get("reference_forcing", True))
 
         # Control mode & L1/L2/L3 safety parameters
@@ -171,6 +258,19 @@ class FSMStateScaleBFM(FSMState):
         self.low_pose_blend_span_m = max(float(self.settings.get("low_pose_blend_span_m", 0.15)), 1e-3)
         self.max_low_pose_tilt_deg = float(self.settings.get("max_low_pose_tilt_deg", 85.0))
         self.require_fix_entry = bool(self.settings.get("require_fix_entry", self.hardware))
+        _teleop_kind = str((self.settings.get("teleop") or {}).get("source", "pico")).lower()
+        # Hardware PICO safety default: enter SCALEBFM in upright balanced STANDBY holding
+        # canonical standing pose, ignoring human movement until operator presses Right A.
+        self.start_paused = bool(self.settings.get("start_paused", self.hardware and _teleop_kind == "pico"))
+        # Smooth SE(3) cosine+SLERP transition durations for Right A enter (STANDBY -> LIVE)
+        # and Right A exit (LIVE -> STANDBY returning to identical canonical home pose).
+        self.teleop_blend_min_s = float(self.settings.get("teleop_blend_min_s", 0.30))
+        self.teleop_exit_blend_min_s = float(self.settings.get("teleop_exit_blend_min_s", 0.55))
+        self.teleop_blend_max_s = float(self.settings.get("teleop_blend_max_s", 1.40))
+        self.teleop_blend_pos_speed_mps = float(self.settings.get("teleop_blend_pos_speed_mps", 0.50))
+        self.teleop_blend_rot_speed_dps = float(self.settings.get("teleop_blend_rot_speed_dps", 100.0))
+        self.toggle_debounce_s = max(float(self.settings.get("toggle_debounce_s", 0.30)), 0.0)
+        self.right_a_max_frame_age_s = max(float(self.settings.get("right_a_max_frame_age_s", 1.50)), self.l2_freeze_timeout_s)
 
         # Backend (TensorRT .engine -> ORT TRT/CUDA/CPU)
         if backend is not None:
@@ -220,6 +320,19 @@ class FSMStateScaleBFM(FSMState):
         self._degraded_l1 = False
         self._l1_recover_since: Optional[float] = None
         self._degraded_l2 = False
+        self._teleop_paused = False
+        self._last_toggle_mono: float = -1e9
+        self._standby_yaw_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        # Smooth SE(3) transition state (for Right A enter & Right A exit back to canonical home)
+        self._blend_mode: Optional[str] = None  # None | "enter_live" | "exit_standby"
+        self._blend_elapsed_s: float = 0.0
+        self._blend_duration_s: float = 1.0
+        self._blend_duration_locked: bool = False
+        self._blend_start_pos_h: Optional[np.ndarray] = None  # (14, 3) gravity-aligned heading frame
+        self._blend_start_rot_h: Optional[np.ndarray] = None  # (14, 4) gravity-aligned heading frame
+        self._blend_start_pelvis_z: float = 0.955
+        self._last_sent_pos_h: np.ndarray = _CANONICAL_STAND_POS_W.copy()
+        self._last_sent_rot_h: np.ndarray = _CANONICAL_STAND_QUAT_WXYZ.copy()
         self._force_fallback_state: Optional[FSMStateName] = None
         self.last_block_reason: str = ""
 
@@ -245,8 +358,11 @@ class FSMStateScaleBFM(FSMState):
             input_frame=str(rcfg.get("input_frame", "pico_yup")),
             scale_factor=float(rcfg.get("scale_factor", 1.0)),
             auto_height_scale=bool(rcfg.get("auto_height_scale", True)),
+            kinematic_chain=rcfg.get("kinematic_chain", None),
             remove_hip_yaw=bool(rcfg.get("remove_hip_yaw", True)),
             filter_enabled=bool(rcfg.get("filter_enabled", True)),
+            filter_min_cutoff=float(rcfg.get("filter_min_cutoff", 14.0)),
+            filter_beta=float(rcfg.get("filter_beta", 0.25)),
         )
         retarget_mode = str(rcfg.get("mode", "direct_se3")).lower()
         retargeter: Any = direct
@@ -330,6 +446,12 @@ class FSMStateScaleBFM(FSMState):
     def request_recalibrate(self) -> None:
         self._calibrated = False
 
+    def ensure_teleop_started(self) -> None:
+        """Start teleop receiver early (e.g. UDP:9765) so ring buffer is warm before entering SCALEBFM."""
+        if not self._teleop_started:
+            self.teleop.start()
+            self._teleop_started = True
+
     def can_enter_from(self, current_state: FSMStateName, _flag: Any = None) -> bool:
         if self.require_fix_entry and current_state != FSMStateName.FIX:
             self.last_block_reason = f"ScaleBFM requires entering from FIX (standing), not {current_state.name}"
@@ -337,10 +459,11 @@ class FSMStateScaleBFM(FSMState):
         if not self._teleop_started:
             self.teleop.start()
             self._teleop_started = True
-        h = self.teleop.health()
-        if not h.connected:
-            self.last_block_reason = f"Teleop source {h.source_name!r} not connected (age={h.frame_age_s:.2f}s)"
-            return False
+        if not self.start_paused:
+            h = self.teleop.health()
+            if not h.connected:
+                self.last_block_reason = f"Teleop source {h.source_name!r} not connected (age={h.frame_age_s:.2f}s)"
+                return False
         robot_q, _ = self._read_robot_imu()
         tilt = _tilt_deg_from_quat_wxyz(robot_q)
         if tilt > self.max_entry_tilt_deg:
@@ -376,13 +499,33 @@ class FSMStateScaleBFM(FSMState):
         self._degraded_l1 = False
         self._l1_recover_since = None
         self._degraded_l2 = False
+        self._teleop_paused = self.start_paused
+        self._last_toggle_mono = -1e9
+        self._standby_yaw_quat = _yaw_to_quat_wxyz(_heading_yaw_from_quat_wxyz(robot_q))
+        self._blend_mode = None
+        self._blend_elapsed_s = 0.0
+        self._blend_duration_s = self.teleop_blend_min_s
+        self._blend_duration_locked = False
+        self._blend_start_pos_h = None
+        self._blend_start_rot_h = None
+        self._blend_start_pelvis_z = 0.955
+        self._last_sent_pos_h = _CANONICAL_STAND_POS_W.copy()
+        self._last_sent_rot_h = _CANONICAL_STAND_QUAT_WXYZ.copy()
         self.active_mode = self.requested_mode
         self._force_fallback_state = None
-        self._last_ref_pelvis_z = 1.0
+        self._last_ref_pelvis_z = 0.955
         self._last_valid_pos_b = None
         self._last_valid_rot_b = None
         self._last_valid_toff = None
-        self._calibrate_alignment(robot_q)
+        # Clear any stale button press recorded before entering SCALEBFM
+        self.teleop.consume_button_events()
+        if self._teleop_paused:
+            _console_notice(
+                "[ScaleBFM] STANDBY (teleop paused): holding upright balanced stand. "
+                "Stand upright with PICO and press Right A to start live teleop!"
+            )
+        else:
+            self._calibrate_alignment(robot_q)
 
     def effective_run_tilt_limit_deg(self, ref_pelvis_z: Optional[float] = None) -> Optional[float]:
         """Return effective runtime tilt limit (deg), or None if tilt guard is disabled.
@@ -401,21 +544,135 @@ class FSMStateScaleBFM(FSMState):
         alpha = float(np.clip((z - self.low_pose_pelvis_z_m) / self.low_pose_blend_span_m, 0.0, 1.0))
         return low_limit + alpha * (float(self.max_run_tilt_deg) - low_limit)
 
+    def _heading_pose_to_robot_base(
+        self, pos_h: np.ndarray, rot_h: np.ndarray, robot_q: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Express a gravity-aligned, robot-heading-frame 14-link pose in the live robot base frame.
+
+        Uses LIVE heading yaw (`_yaw_to_quat_wxyz(_heading_yaw_from_quat_wxyz(robot_q))`) so
+        `q_rel = conj(robot_q) * live_yaw_q` applies pure gravity leveling (roll + pitch) with
+        exact 0.0 deg yaw twist — eliminating sideways waist lean from floor/gantry yaw drift!
+        """
+        k_len = len(self.future_idx)
+        live_yaw_q = _yaw_to_quat_wxyz(_heading_yaw_from_quat_wxyz(robot_q))
+        q_rel = _quat_mul_wxyz(_quat_conj_wxyz(robot_q), live_yaw_q)[None, :]  # (1, 4)
+        pos_b_1 = _quat_apply_wxyz(q_rel, pos_h)  # (14, 3)
+        rot_b_1 = _quat_mul_wxyz(q_rel, rot_h)    # (14, 4)
+        t_pos_b = np.repeat(pos_b_1[None, None, :, :], k_len, axis=1).astype(np.float32)
+        t_rot_b = np.repeat(rot_b_1[None, None, :, :], k_len, axis=1).astype(np.float32)
+        toff_b = (np.asarray(self.future_idx, dtype=np.float32) * float(self.policy_dt))[None, :, None]
+        return t_pos_b, t_rot_b, toff_b
+
+    def _robot_base_to_heading_pose(
+        self, pos_b_14: np.ndarray, rot_b_14: np.ndarray, robot_q: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Convert a single robot-base-frame 14-link pose into gravity-aligned live-heading frame."""
+        live_yaw_q = _yaw_to_quat_wxyz(_heading_yaw_from_quat_wxyz(robot_q))
+        q_inv_rel = _quat_mul_wxyz(_quat_conj_wxyz(live_yaw_q), robot_q)[None, :]  # (1, 4)
+        pos_h = _quat_apply_wxyz(q_inv_rel, pos_b_14).astype(np.float32)
+        rot_h = _quat_mul_wxyz(q_inv_rel, rot_b_14).astype(np.float32)
+        return pos_h, rot_h
+
+    def _compute_adaptive_blend_duration(
+        self,
+        pos_a: np.ndarray,
+        rot_a: np.ndarray,
+        pos_b: np.ndarray,
+        rot_b: np.ndarray,
+        *,
+        min_s: Optional[float] = None,
+    ) -> Tuple[float, float, float]:
+        """Compute raised-cosine blend duration scaled by max SE(3) pose delta."""
+        lo = self.teleop_blend_min_s if min_s is None else float(min_s)
+        p_err, r_err_deg = _max_se3_delta(pos_a, rot_a, pos_b, rot_b)
+        dur = max(
+            lo,
+            p_err / max(self.teleop_blend_pos_speed_mps, 0.05),
+            r_err_deg / max(self.teleop_blend_rot_speed_dps, 5.0),
+        )
+        return float(np.clip(dur, lo, self.teleop_blend_max_s)), p_err, r_err_deg
+
+    def _begin_exit_to_standby(self, robot_q: np.ndarray, reason: str) -> None:
+        """Start smooth SE(3) cosine+SLERP return to the canonical upright STANDBY pose."""
+        self._teleop_paused = True
+        self._degraded_l2 = False
+        self._blend_mode = "exit_standby"
+        self._blend_elapsed_s = 0.0
+        self._blend_start_pos_h = self._last_sent_pos_h.copy()
+        self._blend_start_rot_h = self._last_sent_rot_h.copy()
+        self._blend_start_pelvis_z = float(self._last_ref_pelvis_z)
+        start_pos_b, start_rot_b, _ = self._heading_pose_to_robot_base(
+            self._blend_start_pos_h, self._blend_start_rot_h, robot_q
+        )
+        home_pos_b, home_rot_b, _ = self._build_canonical_stand_task(robot_q)
+        dur, p_err, r_err = self._compute_adaptive_blend_duration(
+            start_pos_b, start_rot_b, home_pos_b, home_rot_b, min_s=self.teleop_exit_blend_min_s
+        )
+        self._blend_duration_s = dur
+        self._blend_duration_locked = True
+        _console_notice(
+            f"[ScaleBFM] {reason}: smoothly returning to canonical upright STANDBY "
+            f"over {dur:.2f}s (pos_delta={p_err*100:.1f}cm, rot_delta={r_err:.1f}deg)"
+        )
+
+    def _build_canonical_stand_task(self, robot_q: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return canonical upright standing 14-link target in the live robot base frame."""
+        return self._heading_pose_to_robot_base(_CANONICAL_STAND_POS_W, _CANONICAL_STAND_QUAT_WXYZ, robot_q)
+
     def _update_mode_and_safety(
         self, now_mono: float, robot_q: np.ndarray
     ) -> Tuple[Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]], Dict[str, Any]]:
         """Evaluate L1/L2/L3 safety state and return (pos_b, rot_b, toff) for GPU inference."""
-        # Edge-triggered PICO controller buttons
+        # Edge-triggered PICO controller button:
+        #   ONLY Right A (`toggle_teleop`) is bound: toggles teleop pause/resume with smooth
+        #   SE(3) cosine+SLERP interpolation into live PICO (enter) and back to the exact same
+        #   canonical upright standby home pose (exit). ScaleBFM stays active at 50 Hz throughout.
         btns = self.teleop.consume_button_events()
-        if btns.get("estop"):
-            self._force_fallback_state = FSMStateName.STOP
-            return None, {"event": "pico_estop"}
-        if btns.get("calibrate"):
-            self._calibrate_alignment(robot_q)
+        if btns.get("pico_switch_a_conflict"):
+            _console_notice(
+                "[ScaleBFM] WARNING: PICO stream froze while Right A=True! "
+                "Please UNCHECK 'Switch w/ A Button' in the PICO XRoboToolkit App and keep 'Send' ON!"
+            )
+        if btns.get("toggle_teleop") and (now_mono - self._last_toggle_mono) >= self.toggle_debounce_s:
+            if self._teleop_paused:
+                h_check = self.teleop.health(now_mono=now_mono)
+                has_usable_frame = (
+                    self.teleop.latest_frame() is not None
+                    and h_check.frame_age_s <= self.right_a_max_frame_age_s
+                )
+                if not has_usable_frame:
+                    _console_notice(
+                        f"[ScaleBFM] Right A ignored: no fresh PICO stream (age={h_check.frame_age_s:.2f}s > "
+                        f"{self.right_a_max_frame_age_s:.1f}s). Ensure PICO App 'Send' is ON and "
+                        "'Switch w/ A Button' is UNCHECKED; staying in upright STANDBY."
+                    )
+                else:
+                    self._last_toggle_mono = now_mono
+                    self._teleop_paused = False
+                    self._calibrate_alignment(robot_q)
+                    self._blend_mode = "enter_live"
+                    self._blend_elapsed_s = 0.0
+                    self._blend_duration_s = self.teleop_blend_min_s
+                    self._blend_duration_locked = False
+                    self._blend_start_pos_h = self._last_sent_pos_h.copy()
+                    self._blend_start_rot_h = self._last_sent_rot_h.copy()
+                    self._blend_start_pelvis_z = float(self._last_ref_pelvis_z)
+                    _console_notice(
+                        "[ScaleBFM] Right A -> Teleop LIVE (smooth SE(3) cosine+SLERP entry into live PICO)"
+                    )
+            else:
+                self._last_toggle_mono = now_mono
+                self._begin_exit_to_standby(robot_q, "Right A -> Teleop PAUSED")
 
-        latest_for_tilt = self.teleop.latest_frame()
-        if latest_for_tilt is not None and np.isfinite(latest_for_tilt.body_pos_w[0, 2]):
-            self._last_ref_pelvis_z = float(latest_for_tilt.body_pos_w[0, 2])
+        if not self._teleop_paused:
+            latest_for_tilt = self.teleop.latest_frame()
+            if latest_for_tilt is not None and np.isfinite(latest_for_tilt.body_pos_w[0, 2]):
+                self._last_ref_pelvis_z = float(latest_for_tilt.body_pos_w[0, 2])
+        elif self._blend_mode == "exit_standby":
+            u_z = 0.5 * (1.0 - math.cos(math.pi * min(self._blend_elapsed_s / max(self._blend_duration_s, 1e-3), 1.0)))
+            self._last_ref_pelvis_z = (1.0 - u_z) * self._blend_start_pelvis_z + u_z * 0.955
+        else:
+            self._last_ref_pelvis_z = 0.955
 
         tilt_deg = _tilt_deg_from_quat_wxyz(robot_q)
         eff_tilt_limit = self.effective_run_tilt_limit_deg(self._last_ref_pelvis_z)
@@ -428,10 +685,70 @@ class FSMStateScaleBFM(FSMState):
                 "ref_pelvis_z": self._last_ref_pelvis_z,
             }
 
+        # Standby / intentional Right-A teleop pause: smoothly return to (and then hold) the
+        # EXACT SAME canonical upright standing pose used before entering teleop!
+        if self._teleop_paused:
+            self.active_mode = self.requested_mode
+            home_pos_b, home_rot_b, home_toff = self._build_canonical_stand_task(robot_q)
+            if self._blend_mode == "exit_standby" and self._blend_start_pos_h is not None and self._blend_start_rot_h is not None:
+                frac = min(max(self._blend_elapsed_s / max(self._blend_duration_s, 1e-3), 0.0), 1.0)
+                u = 0.5 * (1.0 - math.cos(math.pi * frac))
+                start_pos_b, start_rot_b, _ = self._heading_pose_to_robot_base(
+                    self._blend_start_pos_h, self._blend_start_rot_h, robot_q
+                )
+                out_pos_b, out_rot_b = _blend_se3_task(start_pos_b, start_rot_b, home_pos_b, home_rot_b, u)
+                self._blend_elapsed_s += float(self.policy_dt)
+                if frac >= 1.0:
+                    self._blend_mode = None
+                    self._blend_start_pos_h = None
+                    self._blend_start_rot_h = None
+                    _console_notice("[ScaleBFM] Returned to canonical upright STANDBY pose.")
+                self._last_sent_pos_h, self._last_sent_rot_h = self._robot_base_to_heading_pose(
+                    out_pos_b[0, 0], out_rot_b[0, 0], robot_q
+                )
+                return (out_pos_b, out_rot_b, home_toff), {
+                    "teleop_paused": True,
+                    "standby_canonical": False,
+                    "blend_mode": "exit_standby",
+                    "blend_u": u,
+                    "tilt_deg": tilt_deg,
+                    "effective_tilt_limit_deg": eff_tilt_limit,
+                    "ref_pelvis_z": self._last_ref_pelvis_z,
+                }
+
+            self._last_sent_pos_h = _CANONICAL_STAND_POS_W.copy()
+            self._last_sent_rot_h = _CANONICAL_STAND_QUAT_WXYZ.copy()
+            return (home_pos_b, home_rot_b, home_toff), {
+                "teleop_paused": True,
+                "standby_canonical": True,
+                "tilt_deg": tilt_deg,
+                "effective_tilt_limit_deg": eff_tilt_limit,
+                "ref_pelvis_z": self._last_ref_pelvis_z,
+            }
+
         h = self.teleop.health(now_mono=now_mono)
 
-        # L3: Prolonged disconnect -> safe fallback to FIX
+        # L3: Prolonged disconnect:
+        #   - In hardware standby-capable mode (`start_paused=True`), NEVER bounce through FIX
+        #     (FIX immediately re-enters SCALEBFM when flag.fsm_state_command stays gotoSCALEBFM!);
+        #     instead smoothly cosine+SLERP back to canonical upright STANDBY while staying active.
+        #   - Otherwise (non-standby / offline replay), fall back to FIX as before.
         if h.frame_age_s > self.l3_disconnect_timeout_s:
+            if self.start_paused:
+                self._begin_exit_to_standby(
+                    robot_q,
+                    f"PICO stream lost ({h.frame_age_s:.1f}s > {self.l3_disconnect_timeout_s:.1f}s)",
+                )
+                start_pos_b, start_rot_b, start_toff = self._heading_pose_to_robot_base(
+                    self._blend_start_pos_h, self._blend_start_rot_h, robot_q
+                )
+                return (start_pos_b, start_rot_b, start_toff), {
+                    "teleop_paused": True,
+                    "blend_mode": "exit_standby",
+                    "blend_u": 0.0,
+                    "event": f"l3_standby:{h.frame_age_s:.2f}s",
+                    "tilt_deg": tilt_deg,
+                }
             self._force_fallback_state = FSMStateName.FIX
             return None, {"event": f"l3_disconnect:{h.frame_age_s:.2f}s"}
 
@@ -468,7 +785,10 @@ class FSMStateScaleBFM(FSMState):
             self._degraded_l1 = False
             self.active_mode = self.requested_mode
 
-        q_res = self.teleop.query_causal_future(self.future_idx, self.policy_dt, now_mono=now_mono)
+        if self.zero_lag_prediction and hasattr(self.teleop, "query_zero_lag_future"):
+            q_res = self.teleop.query_zero_lag_future(self.future_idx, self.policy_dt, now_mono=now_mono)
+        else:
+            q_res = self.teleop.query_causal_future(self.future_idx, self.policy_dt, now_mono=now_mono)
         if q_res is None:
             return None, {"event": "empty_buffer"}
 
@@ -478,22 +798,69 @@ class FSMStateScaleBFM(FSMState):
         pos_aligned = _quat_apply_wxyz(q_off, pos_w_k - self._pos_offset[None, None, :])
         quat_aligned = _quat_mul_wxyz(q_off, quat_w_k)
 
+        # Causal-mode optional slot -1 extrapolation (zero_lag_prediction already covers full future_idx)
+        eff_toff_k = toff_k.copy()
+        if (not self.zero_lag_prediction) and self.extrapolate_horizon_s > 0.0 and len(eff_toff_k) >= 2:
+            cur_h = float(eff_toff_k[-1, 0])
+            dt_ext = self.extrapolate_horizon_s - cur_h
+            if dt_ext > 1e-3 and cur_h >= 0.04:
+                v_xy = (pos_aligned[-1, 0, :2] - pos_aligned[0, 0, :2]) / cur_h
+                speed = float(np.linalg.norm(v_xy))
+                if speed < self.extrapolate_vel_deadzone_mps:
+                    v_xy = np.zeros(2, dtype=np.float32)
+                elif speed > self.extrapolate_vel_max_mps:
+                    v_xy = v_xy * (self.extrapolate_vel_max_mps / speed)
+                pos_aligned = pos_aligned.copy()
+                pos_aligned[-1, :, :2] += v_xy[None, :] * float(dt_ext)
+                eff_toff_k[-1, 0] = float(self.extrapolate_horizon_s)
+
         # reference_forcing=True: anchor robot root_pos to current reference pelvis pos_aligned[0, 0]
         root_pos_ref = pos_aligned[0, 0] if self.reference_forcing else np.zeros(3, dtype=np.float32)
         q_robot_inv = _quat_conj_wxyz(robot_q)[None, None, :]
         t_pos_b = _quat_apply_wxyz(q_robot_inv, pos_aligned - root_pos_ref[None, None, :])[None].astype(np.float32)
         t_rot_b = _quat_mul_wxyz(q_robot_inv, quat_aligned)[None].astype(np.float32)
-        toff_b = toff_k[None].astype(np.float32)
+        toff_b = eff_toff_k[None].astype(np.float32)
+
+        blend_u = 1.0
+        blend_tag: Optional[str] = None
+        if self._blend_mode == "enter_live" and self._blend_start_pos_h is not None and self._blend_start_rot_h is not None:
+            start_pos_b, start_rot_b, _ = self._heading_pose_to_robot_base(
+                self._blend_start_pos_h, self._blend_start_rot_h, robot_q
+            )
+            if not self._blend_duration_locked:
+                dur, p_err, r_err = self._compute_adaptive_blend_duration(
+                    start_pos_b, start_rot_b, t_pos_b, t_rot_b
+                )
+                self._blend_duration_s = dur
+                self._blend_duration_locked = True
+                _console_notice(
+                    f"[ScaleBFM] Smooth STANDBY -> LIVE blend over {dur:.2f}s "
+                    f"(initial pos_delta={p_err*100:.1f}cm, rot_delta={r_err:.1f}deg)"
+                )
+            frac = min(max(self._blend_elapsed_s / max(self._blend_duration_s, 1e-3), 0.0), 1.0)
+            blend_u = 0.5 * (1.0 - math.cos(math.pi * frac))
+            t_pos_b, t_rot_b = _blend_se3_task(start_pos_b, start_rot_b, t_pos_b, t_rot_b, blend_u)
+            blend_tag = "enter_live"
+            self._blend_elapsed_s += float(self.policy_dt)
+            if frac >= 1.0:
+                self._blend_mode = None
+                self._blend_start_pos_h = None
+                self._blend_start_rot_h = None
 
         self._last_valid_pos_b = t_pos_b
         self._last_valid_rot_b = t_rot_b
         self._last_valid_toff = toff_b
+        self._last_sent_pos_h, self._last_sent_rot_h = self._robot_base_to_heading_pose(
+            t_pos_b[0, 0], t_rot_b[0, 0], robot_q
+        )
         return (t_pos_b, t_rot_b, toff_b), {
             "age_s": age_s,
             "tilt_deg": tilt_deg,
             "effective_tilt_limit_deg": eff_tilt_limit,
             "ref_pelvis_z": self._last_ref_pelvis_z,
             "retarget_ms": h.retarget_ms,
+            "blend_mode": blend_tag,
+            "blend_u": blend_u,
         }
 
     def run(self, flag: Any) -> None:
@@ -547,6 +914,7 @@ class FSMStateScaleBFM(FSMState):
                 "active_mode": BFM_MODE_NAMES[self.active_mode],
                 "degraded_l1": self._degraded_l1,
                 "degraded_l2": self._degraded_l2,
+                "teleop_paused": self._teleop_paused,
                 "calibrated": self._calibrated,
                 **safety_info,
             }

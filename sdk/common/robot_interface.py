@@ -1379,7 +1379,27 @@ class RobotInterfaceImpl(RobotInterface):
         self.fun_s2p.calc_joint_tor_des()
         success, q_d_p, qdot_d_p, tor_d_p = self.fun_s2p.get_p_des()
         if not success or any(np.asarray(x).shape != (4,) or not np.isfinite(x).all() for x in (q_d_p, qdot_d_p, tor_d_p)):
-            raise RuntimeError("sptlib get_p_des failed or returned invalid/non-finite ankle command")
+            # Retry once with radially shrunk serial ankle target inside diamond before safe hold
+            self.fun_s2p.set_s_des(q_d_s_ik * 0.85, np.zeros(4), tor_d_s_proj * 0.5)
+            self.fun_s2p.calc_joint_pos_ref()
+            self.fun_s2p.calc_joint_tor_des()
+            success, q_d_p, qdot_d_p, tor_d_p = self.fun_s2p.get_p_des()
+        if not success or any(np.asarray(x).shape != (4,) or not np.isfinite(x).all() for x in (q_d_p, qdot_d_p, tor_d_p)):
+            # Never crash the real-time 50 Hz control thread on an extreme ankle edge pose:
+            # safely hold current measured parallel actuator positions with zero torque feedforward.
+            ankle_idx_fb = np.concatenate((self.left_ankle_indices, self.right_ankle_indices))
+            q_d_p = self.robot_data_.q_a_p_[ankle_idx_fb].copy()
+            qdot_d_p = np.zeros(4, dtype=np.float64)
+            tor_d_p = np.zeros(4, dtype=np.float64)
+            if not hasattr(self, "_ankle_fb_warn_cnt"):
+                self._ankle_fb_warn_cnt = 0
+            self._ankle_fb_warn_cnt += 1
+            if self._ankle_fb_warn_cnt <= 5 or self._ankle_fb_warn_cnt % 50 == 0:
+                print(
+                    f"[parallel_ankle] WARNING #{self._ankle_fb_warn_cnt}: extreme ankle pose "
+                    f"(q_d_s_ik={np.round(np.degrees(q_d_s_ik), 1)} deg) -> safe hold",
+                    flush=True,
+                )
 
         if tl_active and ankle_lim is not None:
             tor_d_p, p_clipped = clamp_parallel_ankle_torque(tor_d_p, motor_lim_p)

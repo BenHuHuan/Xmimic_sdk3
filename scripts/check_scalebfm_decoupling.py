@@ -725,6 +725,95 @@ def test_scalebfm_yaml_schema_imu_quat_and_transitions() -> None:
     assert FSMStateStop(rd).check_transition(flag) == FSMStateName.SCALEBFM
     assert FSMStateZero(rd).check_transition(flag) == FSMStateName.SCALEBFM
 
+    # Verify PICO start_paused=True enters in upright canonical STANDBY (ignoring human pose)
+    # until Right A is pressed, then Right A toggles pause/resume while ScaleBFM keeps running!
+    from teleop.xrobotoolkit_pico import XRoboToolkitPicoSource
+    rd.sdk_a_imu_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    pico_src = XRoboToolkitPicoSource(transport="udp_json", port=0, button_debounce_s=0.30)
+    bfm_btn = FSMStateScaleBFM(rd, teleop_source=pico_src, backend=stub_backend)
+    bfm_btn.start_paused = True
+    bfm_btn.toggle_debounce_s = 0.0  # unit test exercises rapid synchronous run() ticks; debounce tested below
+    bfm_btn._teleop_started = True
+    # Can enter SCALEBFM in safe upright STANDBY even before PICO frames arrive
+    assert bfm_btn.can_enter_from(FSMStateName.FIX)
+    bfm_btn.on_enter()
+    assert bfm_btn._teleop_paused is True
+    bfm_btn.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
+    assert bfm_btn.last_telemetry.get("teleop_paused") is True
+    assert bfm_btn.last_telemetry.get("standby_canonical") is True
+    assert bfm_btn.check_transition(SimpleNamespace(fsm_state_command="gotoSCALEBFM")) == FSMStateName.SCALEBFM
+    # Now PICO streams and operator presses Right A -> enters live teleop tracking!
+    sample_pose = [[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]] * 14
+    t_now = time.monotonic()
+    pico_src.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False}}, t_mono=t_now - 0.50)
+    pico_src.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": True}}, t_mono=t_now - 0.45)
+    bfm_btn.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
+    assert bfm_btn._teleop_paused is False
+    assert bfm_btn.check_transition(SimpleNamespace(fsm_state_command="gotoSCALEBFM")) == FSMStateName.SCALEBFM
+    # Contact bounce within 50 ms must be ignored (must NOT immediately exit LIVE back to STANDBY!)
+    pico_src.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False}}, t_mono=t_now - 0.42)
+    pico_src.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": True}}, t_mono=t_now - 0.40)
+    bfm_btn.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
+    assert bfm_btn._teleop_paused is False, "50ms contact bounce falsely double-toggled teleop!"
+    # Release & press Right A after debounce (>0.30s) -> teleop paused smoothly back to STANDBY
+    pico_src.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False}}, t_mono=t_now - 0.05)
+    pico_src.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": True}}, t_mono=t_now)
+    bfm_btn.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
+    assert bfm_btn._teleop_paused is True
+    assert bfm_btn.last_telemetry.get("teleop_paused") is True
+    assert bfm_btn.check_transition(SimpleNamespace(fsm_state_command="gotoSCALEBFM")) == FSMStateName.SCALEBFM
+
+    # Verify monotonic toggle_teleop_seq + UDP burst-drain ordering + dropped-pulse resilience!
+    pico_seq = XRoboToolkitPicoSource(transport="udp_json", port=0, button_debounce_s=0.30)
+    # 1) Historical seq=5 on initial connect must sync silently (no bogus press!)
+    pico_seq.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 5}}, t_mono=10.0)
+    assert not pico_seq.consume_button_events().get("toggle_teleop"), "Stale historical seq fired falsely!"
+    # 2) First real press increments seq 5->6, even if the A=True packet dropped and next packet has A=False!
+    pico_seq.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 6}}, t_mono=10.5)
+    assert pico_seq.consume_button_events().get("toggle_teleop") is True, "Dropped A=True pulse lost despite seq 5->6!"
+    # 3) Repeated packets carrying seq=6 must NOT double-trigger
+    pico_seq.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 6}}, t_mono=11.0)
+    assert not pico_seq.consume_button_events().get("toggle_teleop")
+    # 4) Sender restart resets seq 6->0 silently, then first press 0->1 fires immediately
+    pico_seq.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 0}}, t_mono=12.0)
+    assert not pico_seq.consume_button_events().get("toggle_teleop")
+    pico_seq.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 1}}, t_mono=12.5)
+    assert pico_seq.consume_button_events().get("toggle_teleop") is True
+    # 5) Real loopback UDP burst [True, False, True] drained in one worker tick must NOT swallow edge!
+    pico_udp = XRoboToolkitPicoSource(transport="udp_json", host="127.0.0.1", port=0, button_debounce_s=0.0)
+    pico_udp.start()
+    try:
+        assert pico_udp._sock is not None
+        udp_port = pico_udp._sock.getsockname()[1]
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # First packet leaves _prev_buttons["toggle_teleop"] = True
+            tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": True}}).encode(), ("127.0.0.1", udp_port))
+            time.sleep(0.05)
+            assert pico_udp.consume_button_events().get("toggle_teleop") is True
+            # Now send [False, True] back-to-back in a single burst — old OR-merge swallowed this!
+            tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": False}}).encode(), ("127.0.0.1", udp_port))
+            tx.sendto(json.dumps({"body_poses": sample_pose, "buttons": {"toggle_teleop": True}}).encode(), ("127.0.0.1", udp_port))
+            time.sleep(0.05)
+            assert pico_udp.consume_button_events().get("toggle_teleop") is True, "UDP burst [False, True] swallowed rising edge!"
+        finally:
+            tx.close()
+    finally:
+        pico_udp.stop()
+    # 6) Transient 0.50s Wi-Fi jitter (> l2_freeze_timeout_s=0.35s, < right_a_max_frame_age_s=1.5s)
+    #    must NOT falsely reject Right A entry!
+    pico_jit = XRoboToolkitPicoSource(transport="udp_json", port=0, stream_timeout_s=0.35, button_debounce_s=0.30)
+    bfm_jit = FSMStateScaleBFM(rd, teleop_source=pico_jit, backend=stub_backend)
+    bfm_jit.start_paused = True
+    bfm_jit._teleop_started = True
+    bfm_jit.on_enter()
+    t_jit = time.monotonic()
+    pico_jit.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": False, "toggle_teleop_seq": 0}}, t_mono=t_jit - 0.55)
+    pico_jit.ingest_payload({"body_poses": sample_pose, "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 1}}, t_mono=t_jit - 0.50)
+    assert not pico_jit.health(now_mono=t_jit).connected  # age 0.50s > 0.35s
+    bfm_jit.run(SimpleNamespace(fsm_state_command="gotoSCALEBFM"))
+    assert bfm_jit._teleop_paused is False, "Right A was falsely rejected during transient 0.50s Wi-Fi jitter!"
+
     print("[PASS] test_scalebfm_yaml_schema_imu_quat_and_transitions")
 
 

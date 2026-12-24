@@ -357,8 +357,8 @@ scalebfm:
   control_mode: 7
   l1_fallback_mode: 2
   l1_recover_hold_s: 0.5
-  l2_freeze_timeout_s: 0.3
-  l3_disconnect_timeout_s: 2.0
+  l2_freeze_timeout_s: 0.35
+  l3_disconnect_timeout_s: 6.0
   future_idx:
   - 0
   - 1
@@ -366,8 +366,15 @@ scalebfm:
   - 3
   - 4
   - 10
+  zero_lag_prediction: true
   reference_forcing: true
   require_fix_entry: true
+  start_paused: true
+  teleop_blend_min_s: 0.30
+  teleop_exit_blend_min_s: 0.55
+  teleop_blend_max_s: 1.40
+  teleop_blend_pos_speed_mps: 0.50
+  teleop_blend_rot_speed_dps: 100.0
   max_entry_tilt_deg: 15.0
   max_run_tilt_deg: 35.0
   tilt_guard_enabled: true
@@ -386,12 +393,15 @@ scalebfm:
     quat_order: xyzw
     ankle_timeout_s: 0.1
     cpu_affinity:
-    - 2
-    - 3
+    - 11
+    - 12
     retarget:
       mode: direct_se3
       input_frame: pico_yup
       scale_factor: 1.0
       auto_height_scale: true
+      kinematic_chain: true
       remove_hip_yaw: true
       filter_enabled: true
+      filter_min_cutoff: 24.0
+      filter_beta: 0.50

@@ -229,6 +229,15 @@ class XMIGCSControlNode(Node):
                 self.state_terminal_thread = start_state_terminal(self.websocket_controller)
 
 
+        # If ScaleBFM uses live PICO UDP/SDK teleop, start the receiver early so the
+        # ring buffer is warm and ready before the operator enters SCALEBFM from FIX.
+        _bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
+        if _bfm_obj is not None and str((_bfm_obj.settings.get('teleop') or {}).get('source', '')).lower() == 'pico':
+            try:
+                _bfm_obj.ensure_teleop_started()
+            except Exception as _exc:
+                self.get_logger().warn(f"[ScaleBFM] Early PICO teleop listener start skipped: {_exc}")
+
         # 控制标志
         self.control_running = False
         self.control_thread = None
@@ -555,6 +564,10 @@ class XMIGCSControlNode(Node):
 
 def main(args=None):
     """主函数"""
+    # Lower Python GIL switch interval (default 5 ms -> 0.5 ms) so high-rate ROS 2
+    # sensor callbacks on the spin thread cannot stall the 50 Hz RL control thread.
+    if hasattr(sys, 'setswitchinterval'):
+        sys.setswitchinterval(0.0005)
 
     from rclpy.signals import SignalHandlerOptions
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
