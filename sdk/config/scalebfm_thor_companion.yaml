@@ -114,7 +114,7 @@ scalebfm:
   ort_intra_threads: 2
 
   # Control mode: 7 = WholeBody-14 (default for PICO + 2 ankle trackers full 24-joint skeleton),
-  #               4 = VR-5 (sparse 5-point tracker-only), 2 = VR-3 (L1 fallback if ankles drop)
+  #               2 = VR-3 (L1 fallback if ankles drop; mode 4 VR-5 is disabled)
   control_mode: 7
   l1_fallback_mode: 2               # Instant 0-delay hot-switch WholeBody-14 -> VR-3 if an ankle tracker disconnects
   l1_recover_hold_s: 0.5
@@ -148,7 +148,7 @@ scalebfm:
     ankle_timeout_s: 0.10
     cpu_affinity: [2, 3]
     retarget:
-      mode: direct_se3              # direct_se3 (<0.15ms, VR-5/UMI-4) | mink_ik (2-4ms async, WholeBody-14)
+      mode: direct_se3              # direct_se3 (<0.15ms, UMI-4/VR-3/WB-14) | mink_ik (2-4ms async, WholeBody-14)
       input_frame: pico_yup
       scale_factor: 1.0
       auto_height_scale: true

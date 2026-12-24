@@ -67,7 +67,13 @@ def test_default_sdk_a_zero_import_decoupling() -> None:
     assert parse_terminal_command("SDK-A") == ("run_policy", 2)
     assert parse_terminal_command("FIX") == ("fix", 2)
     assert parse_terminal_command("SCALEBFM") == ("scalebfm", 2)
-    assert parse_terminal_command("BFMMODE 4") == ("terminal_bfm_mode", 4)
+    assert parse_terminal_command("BFMMODE 7") == ("terminal_bfm_mode", 7)
+    assert parse_terminal_command("BFMMODE 2") == ("terminal_bfm_mode", 2)
+    try:
+        parse_terminal_command("BFMMODE 4")
+        raise AssertionError("Expected BFMMODE 4 (VR-5) to raise ValueError")
+    except ValueError:
+        pass
     assert parse_terminal_command("CALIB") == ("terminal_bfm_calib", 1)
 
     assert FSMStateName.SCALEBFM.value == 18
@@ -144,7 +150,7 @@ def test_direct_se3_retarget_and_udp_pico() -> None:
 
 
 def test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp() -> None:
-    """Verify entry guards, L1 ankle fallback VR-5->VR-3->VR-5, L2 freeze, L3 fallback, and 91 Nm waist clamp."""
+    """Verify entry guards, VR-5 rejection, L1 fallback WB-14->VR-3->WB-14, L2 freeze, L3 fallback, and waist clamp."""
     from common.robot_data import RobotData
     from FSM.fsm_base import FSMStateName
     from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
@@ -158,7 +164,7 @@ def test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp() -> None:
         cfg_path = Path(td) / "test_cfg.yaml"
         cfg_path.write_text(
             "dt: 0.02\nsim: true\nscalebfm:\n"
-            "  control_mode: 4\n"
+            "  control_mode: 7\n"
             "  l1_fallback_mode: 2\n"
             "  l1_recover_hold_s: 0.2\n"
             "  l2_freeze_timeout_s: 0.25\n"
@@ -175,6 +181,13 @@ def test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp() -> None:
         stub = _StubBackend(np.asarray(contract["default_dof_pos"], dtype=np.float32))
         state = FSMStateScaleBFM(rd, teleop_source=src, backend=stub, deploy_json_path=deploy_json)
 
+        # 0. Verify disabled VR-5 (mode 4) is explicitly rejected
+        try:
+            state.set_requested_mode(4)
+            raise AssertionError("Expected ValueError when selecting disabled mode 4 (VR-5)")
+        except ValueError:
+            pass
+
         # 1. Entry guard rejects STOP (require_fix_entry=True) and disconnected teleop
         assert not state.can_enter_from(FSMStateName.STOP)
         assert not state.can_enter_from(FSMStateName.FIX)
@@ -188,30 +201,30 @@ def test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp() -> None:
         state.on_enter()
         flag = SimpleNamespace(fsm_state_command="gotoSCALEBFM")
 
-        # 2. Normal VR-5 step + verify 91 Nm waist torque clamp & unclipped raw action history
+        # 2. Normal WholeBody-14 step + verify 91 Nm waist torque clamp & unclipped raw action history
         src.push_next_frame(t_mono=time.monotonic())
         state.run(flag)
-        assert state.active_mode == 4
-        assert stub.seen_modes[-1] == 4
+        assert state.active_mode == 7
+        assert stub.seen_modes[-1] == 7
         assert state.torque_limit_telemetry is not None
         assert state.torque_limit_telemetry["max_cmd_effort_ratio"] <= 1.0001
         assert state.output_raw[12] == 2.0  # Unclipped raw action preserved!
         assert state.check_transition(flag) == FSMStateName.SCALEBFM
 
-        # 3. L1 ankle tracker drop -> immediate 0-delay hot-switch VR-5 (4) -> VR-3 (2)!
+        # 3. L1 ankle tracker drop -> immediate 0-delay hot-switch WholeBody-14 (7) -> VR-3 (2)!
         src.drop_ankles_window_s = (0.0, 999.0)
         src.push_next_frame(t_mono=time.monotonic())
         state.run(flag)
         assert state.active_mode == 2 and state._degraded_l1 is True
         assert stub.seen_modes[-1] == 2
 
-        # 4. Ankle recovery -> recovers to VR-5 after l1_recover_hold_s (0.2s)
+        # 4. Ankle recovery -> recovers to WholeBody-14 (7) after l1_recover_hold_s (0.2s)
         src.drop_ankles_window_s = None
         for _ in range(14):
             time.sleep(0.02)
             src.push_next_frame(t_mono=time.monotonic())
             state.run(flag)
-        assert state.active_mode == 4 and state._degraded_l1 is False
+        assert state.active_mode == 7 and state._degraded_l1 is False
 
         # 5. L2 short disconnect (>0.25s, <0.6s) -> frozen safe pose, still in SCALEBFM
         time.sleep(0.30)

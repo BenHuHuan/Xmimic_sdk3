@@ -7,7 +7,7 @@ Product-grade implementation:
   - Non-blocking standing calibration (yaw heading + horizontal offset alignment, keeping Z).
   - `reference_forcing = True`: tracks relative future displacement without external Vive on robot.
   - 3-level industrial safety & graceful degradation:
-      L1: Ankle tracker loss (>100ms) -> instant 0-delay hot-switch VR-5/UMI-4/WB-14 -> VR-3
+      L1: Ankle tracker loss (>100ms) -> instant 0-delay hot-switch UMI-4/WB-14 -> VR-3
       L2: Full PICO disconnect (>300ms) -> freeze last valid target safely (no zero/NaN shock)
       L3: Disconnect >2.0s / tilt >35 deg / non-finite / PICO E-stop -> fallback to FIX or STOP
   - Reuses Xmimic_sdk3's `TickDecimator`, optional EMA action filter, and `clamp_pd_target_by_torque`
@@ -32,6 +32,7 @@ from common.torque_limiter import clamp_pd_target_by_torque
 from FSM.fsm_base import FSMState, FSMStateName
 from teleop.file_replay_source import FileReplayTeleopSource
 from teleop.protocol import (
+    BFM_DISABLED_MODES,
     BFM_MODE_ANKLE_REQUIRED,
     BFM_MODE_NAMES,
     TeleopSource,
@@ -150,7 +151,13 @@ class FSMStateScaleBFM(FSMState):
         self.reference_forcing = bool(self.settings.get("reference_forcing", True))
 
         # Control mode & L1/L2/L3 safety parameters
-        self.requested_mode = int(self.settings.get("control_mode", 7))  # Default 7 = WholeBody-14 (PICO + 2 ankle trackers full skeleton)
+        req_mode = int(self.settings.get("control_mode", 7))  # Default 7 = WholeBody-14 (PICO + 2 ankle trackers full skeleton)
+        if not (0 <= req_mode < len(BFM_MODE_NAMES)) or req_mode in BFM_DISABLED_MODES:
+            raise ValueError(
+                f"Invalid/disabled ScaleBFM control_mode={req_mode} (mode 4 VR-5 is disabled; "
+                "use 7=WholeBody-14 or 2=VR-3)"
+            )
+        self.requested_mode = req_mode
         self.active_mode = self.requested_mode
         self.l1_fallback_mode = int(self.settings.get("l1_fallback_mode", 2))  # 2 = VR-3
         self.l1_recover_hold_s = float(self.settings.get("l1_recover_hold_s", 0.5))
@@ -297,6 +304,10 @@ class FSMStateScaleBFM(FSMState):
         idx = int(mode_idx)
         if not (0 <= idx < len(BFM_MODE_NAMES)):
             raise ValueError(f"control_mode must be in 0..{len(BFM_MODE_NAMES) - 1}, got {idx}")
+        if idx in BFM_DISABLED_MODES:
+            raise ValueError(
+                f"control_mode {idx} (VR-5) is disabled; use 7 (WholeBody-14) or 2 (VR-3)"
+            )
         self.requested_mode = idx
         if not self._degraded_l1:
             self.active_mode = idx

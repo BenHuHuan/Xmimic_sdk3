@@ -33,16 +33,23 @@ IDX_WAIST = 7
 IDX_WRIST_L = 10
 IDX_WRIST_R = 13
 
-# Exact 8 ScaleBFM sparse-to-dense control modes (index = control_mode tensor value).
+# ScaleBFM control modes (index = ONNX control_mode tensor value).
+# Note: Slot 4 ("VR-5") is intentionally disabled in runtime & future training;
+# slot 4 is kept in this table strictly to preserve ONNX index alignment for modes 5..7.
 BFM_MODE_NAMES: Tuple[str, ...] = (
     "Pelvis-1",
     "UMI-2",
     "VR-3",
     "UMI-4",
-    "VR-5",
+    "VR-5 (disabled)",
     "UpperBody-6",
     "UpperBody-Mobile-7",
     "WholeBody-14",
+)
+
+BFM_DISABLED_MODES = frozenset({4})
+BFM_ENABLED_MODES: Tuple[int, ...] = tuple(
+    i for i in range(len(BFM_MODE_NAMES)) if i not in BFM_DISABLED_MODES
 )
 
 BFM_MODE_LINKS: Tuple[Tuple[int, ...], ...] = (
@@ -50,14 +57,14 @@ BFM_MODE_LINKS: Tuple[Tuple[int, ...], ...] = (
     (10, 13),                                       # 1: UMI-2 (2 wrists)
     (0, 10, 13),                                    # 2: VR-3 (pelvis + 2 wrists)
     (3, 6, 10, 13),                                 # 3: UMI-4 (2 wrists + 2 ankles)
-    (0, 3, 6, 10, 13),                              # 4: VR-5 (pelvis + 2 wrists + 2 ankles)
+    (0, 3, 6, 10, 13),                              # 4: VR-5 (disabled; reserved slot)
     (8, 9, 10, 11, 12, 13),                         # 5: UpperBody-6
     (0, 8, 9, 10, 11, 12, 13),                      # 6: UpperBody-Mobile-7
     tuple(range(14)),                               # 7: WholeBody-14
 )
 
 # Modes that depend on PICO ankle Motion Trackers (eligible for L1 fallback -> VR-3).
-BFM_MODE_ANKLE_REQUIRED = frozenset({3, 4, 7})
+BFM_MODE_ANKLE_REQUIRED = frozenset({3, 7})
 
 
 @dataclass(frozen=True)

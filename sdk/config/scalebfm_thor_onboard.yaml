@@ -122,7 +122,7 @@ scalebfm:
   ort_intra_threads: 2
 
   # Control mode: 7 = WholeBody-14 (PICO + 2 ankle trackers full 24-joint skeleton),
-  #               4 = VR-5 (sparse 5-point), 2 = VR-3 (instant L1 fallback if ankles drop)
+  #               2 = VR-3 (instant L1 fallback if ankles drop; mode 4 VR-5 is disabled)
   control_mode: 7
   l1_fallback_mode: 2
   l1_recover_hold_s: 0.5

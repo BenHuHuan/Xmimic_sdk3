@@ -74,7 +74,7 @@ class _OneEuroPosFilter:
 
 
 class DirectSE3Retargeter(Retargeter):
-    """Zero-IK SE(3) retargeter for VR-5 / UMI-4 / VR-3 / WholeBody-14."""
+    """Zero-IK SE(3) retargeter for WholeBody-14 / UMI-4 / VR-3."""
 
     TIANGONG3_NOMINAL_PELVIS_Z = 0.999
 

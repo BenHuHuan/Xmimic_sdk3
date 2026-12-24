@@ -50,13 +50,15 @@ def parse_terminal_command(text):
         raise ValueError('Usage: REF STAND | DANCE | FULL | <start_frame> <end_frame>')
     if parts and parts[0].upper() == 'BFMMODE':
         if len(parts) != 2:
-            raise ValueError('Usage: BFMMODE <0..7> (0=Pelvis-1, 2=VR-3, 3=UMI-4, 4=VR-5, 7=WholeBody-14)')
+            raise ValueError('Usage: BFMMODE <0|1|2|3|5|6|7> (0=Pelvis-1, 2=VR-3, 3=UMI-4, 5=UpperBody-6, 6=UpperBody-Mobile-7, 7=WholeBody-14)')
         try:
             mode_idx = int(parts[1])
         except ValueError:
-            raise ValueError('BFMMODE expects an integer 0..7')
+            raise ValueError('BFMMODE expects an integer in {0,1,2,3,5,6,7}')
+        if mode_idx == 4:
+            raise ValueError('BFMMODE 4 (VR-5) is disabled; use 7=WholeBody-14 or 2=VR-3')
         if not (0 <= mode_idx <= 7):
-            raise ValueError('BFMMODE must be in 0..7')
+            raise ValueError('BFMMODE must be in {0,1,2,3,5,6,7}')
         return 'terminal_bfm_mode', mode_idx
     if parts and parts[0].upper() == 'CALIB':
         return 'terminal_bfm_calib', 1
