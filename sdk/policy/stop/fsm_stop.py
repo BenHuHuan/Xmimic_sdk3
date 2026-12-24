@@ -78,6 +78,8 @@ class FSMStateStop(FSMState):
         """检查状态转换"""
         if flag.fsm_state_command == "gotoSDK_A":
             return FSMStateName.SDK_A
+        if flag.fsm_state_command == "gotoSCALEBFM":
+            return FSMStateName.SCALEBFM
         if flag.fsm_state_command == "gotoMULTIAMP":
             return FSMStateName.MULTIAMP
         if flag.fsm_state_command == "gotoDEXAMP":

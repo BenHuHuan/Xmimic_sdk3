@@ -263,7 +263,7 @@ p=argparse.ArgumentParser(prog='xrobot3',description=__doc__);sub=p.add_subparse
 r=sub.add_parser('run',help='Run local simulation, wired offboard, onboard, or SSH remote control');r.add_argument('--target',choices=['sim','real'],help=argparse.SUPPRESS);r.add_argument('--mode',choices=['onboard','offboard'],default='onboard',help=argparse.SUPPRESS);r.add_argument('--domain',type=int);r.add_argument('--interface',help='Network adapter: lo starts simulation; any other adapter connects to the robot');r.add_argument('--robot-ip');r.add_argument('--headless',action='store_true');r.add_argument('--seconds',type=float,default=5);r.add_argument('--dry-run',action='store_true')
 r.add_argument('--physics',choices=['mujoco','raisim','4.0','3.3.7','dev','stable'],default='mujoco',help='Simulator physics backend: mujoco (default) or raisim; legacy 4.0/3.3.7/dev/stable aliases select MuJoCo version')
 r.add_argument('--profile',choices=['sdk_a','scalebfm','scalebfm_thor','scalebfm_orin'],default='sdk_a',help='Parallel policy profile: sdk_a (default), scalebfm (companion), scalebfm_thor (all-on-Thor), or scalebfm_orin (Orin 32G/64G)')
-r.add_argument('--hil',choices=['auto','hybrid','shadow','off'],default='auto',help='ScaleBFM real-hardware-telemetry HIL simulation: auto (detect wired motherboard or Wi-Fi edge board), hybrid, shadow, or off')
+r.add_argument('--hil',choices=['auto','ros','hybrid','shadow','off'],default='auto',help='HIL simulation mode: auto (detect wired motherboard or Wi-Fi edge board), ros (full ROS 2 lo rl_control_node + real parallel-ankle + live body_control seed), hybrid, shadow, or off')
 r.add_argument('--hil-url',default=None,help='Explicit read-only robot telemetry URL for HIL sim (e.g. http://192.168.41.1:8766 or http://172.20.10.14:8766)')
 r.add_argument('--teleop',choices=['auto','pico','file','standing'],default='auto',help='ScaleBFM teleop input source in HIL sim mode')
 r.add_argument('--onnx',default=None,help='Optional ScaleBFM ONNX policy path override for HIL sim')
@@ -431,7 +431,7 @@ if pl_override is not None:
 if tls_override is not None:
  env['XMIGCS_TORQUE_LIMIT_SCALE']=tls_override
 if a.target=='sim':
- if a.profile.startswith('scalebfm') and a.hil!='off':
+ if a.profile.startswith('scalebfm') and a.hil not in ('off','ros'):
   sys.path.insert(0,str(ROOT/'sdk'))
   from common.hil_telemetry_bridge import detect_real_hardware_endpoint
   ep=detect_real_hardware_endpoint(explicit_url=a.hil_url,timeout=0.65)
@@ -484,7 +484,7 @@ if a.target=='sim':
   print('Physics: mujoco','(MuJoCo 4.0)' if use_mj4 else '(MuJoCo 3.3.7)',flush=True)
  if not a.headless:gpu_render_check()
  command=[python,str(ROOT/'sdk/policy/sdk_a_to/run_chain.py'),'pair','--standard-sdk','--output',str(out)]
- if (not a.profile.startswith('scalebfm')) and (not use_raisim):
+ if ((not a.profile.startswith('scalebfm')) or a.hil=='ros' or a.real_ankle) and (not use_raisim):
   hil_ep=None
   if a.hil!='off':
    sys.path.insert(0,str(ROOT/'sdk'))
@@ -494,7 +494,8 @@ if a.target=='sim':
    if hil_ep is not None:
     try:
      import urllib.request as _ur
-     with _ur.urlopen(f'{hil_ep.url}/api/snapshot',timeout=1.0) as _resp:
+     _no_proxy=_ur.build_opener(_ur.ProxyHandler({}))
+     with _no_proxy.open(f'{hil_ep.url}/api/snapshot',timeout=1.0) as _resp:
       _snap=json.loads(_resp.read().decode('utf-8','replace')).get('snapshot',{})
      _at=_snap.get('active_topics') or {}
      for _req_topic in ('/leg/status','/imu/status'):

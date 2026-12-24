@@ -650,6 +650,84 @@ def test_scalebfm_smooth_exit_to_walk_multiamp() -> None:
     print("[PASS] test_scalebfm_smooth_exit_to_walk_multiamp")
 
 
+def test_scalebfm_yaml_schema_imu_quat_and_transitions() -> None:
+    """Verify all 4 scalebfm_*.yaml match RobotInterfaceImpl schema, IMU quat preference, and FSM transitions."""
+    import math
+    import yaml
+    from common.robot_data import RobotData
+    from FSM.fsm_base import FSMStateName
+    from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
+    from policy.stop.fsm_stop import FSMStateStop
+    from policy.zero.fsm_zero import FSMStateZero
+
+    req_ri_keys = (
+        "zero_pos",
+        "ct_scale",
+        "xsense_data_roll_offset",
+        "disable_joints",
+        "joint_limits",
+        "ankle_kp_p",
+        "ankle_kd_p",
+        "legs_control_status",
+        "waist_control_status",
+        "arms_control_status",
+        "left_arm_only_status",
+        "right_arm_only_status",
+        "torque_limit_states",
+        "power_limit",
+        "depth",
+    )
+    for cfg_name in (
+        "scalebfm_sim.yaml",
+        "scalebfm_thor_onboard.yaml",
+        "scalebfm_thor_companion.yaml",
+        "scalebfm_orin.yaml",
+    ):
+        cfg = yaml.safe_load((SDK / "config" / cfg_name).read_text())
+        ri = cfg.get("robot_interface") or {}
+        for k in req_ri_keys:
+            assert k in ri, f"{cfg_name} missing robot_interface.{k}"
+        assert len(ri["zero_pos"]) == 29, f"{cfg_name} zero_pos != 29"
+        assert len(ri["ct_scale"]) == 29, f"{cfg_name} ct_scale != 29"
+        assert "SCALEBFM" in ri["waist_control_status"], f"{cfg_name} SCALEBFM missing from waist_control_status"
+        assert "SCALEBFM" in ri["arms_control_status"], f"{cfg_name} SCALEBFM missing from arms_control_status"
+        assert "SCALEBFM" in ri["power_limit"]["states"], f"{cfg_name} SCALEBFM missing from power_limit.states"
+        for top_k in ("websocket", "multi_amp", "passive", "safe_shutdown", "sdk_a"):
+            assert top_k in cfg, f"{cfg_name} missing top-level {top_k}"
+        if cfg_name == "scalebfm_sim.yaml":
+            npz_rel = cfg["scalebfm"]["teleop"]["motion_npz"]
+            npz_p = Path(npz_rel) if Path(npz_rel).is_absolute() else (SDK / "policy" / "scalebfm" / npz_rel)
+            assert npz_p.is_file(), f"scalebfm_sim.yaml motion_npz not found: {npz_p}"
+
+    # Verify FSMStateScaleBFM._read_robot_imu prefers direct sdk_a_imu_quat over Euler fallback
+    rd = RobotData(29, 35)
+    rd.control_dt_ = 0.02
+    rd.config_file_ = str(SDK / "config" / "scalebfm_sim.yaml")
+    rd.imu_data_[:] = 0.0  # Euler reports identity
+    # Set sdk_a_imu_quat to a 60 deg forward pitch (w,x,y,z)
+    q_60 = np.array([math.cos(math.radians(30.0)), 0.0, math.sin(math.radians(30.0)), 0.0], dtype=np.float32)
+    rd.sdk_a_imu_quat = q_60.copy()
+    from teleop.file_replay_source import FileReplayTeleopSource
+
+    with tempfile.TemporaryDirectory() as td:
+        npz = _make_sample_motion_npz(Path(td) / "sample.npz", n_frames=10)
+        stub_backend = SimpleNamespace(
+            active_backend="stub",
+            last_infer_ms=0.0,
+            run=lambda _feed: (np.zeros((1, 29), dtype=np.float32), np.zeros((1, 29), dtype=np.float32)),
+        )
+        bfm = FSMStateScaleBFM(rd, teleop_source=FileReplayTeleopSource(npz), backend=stub_backend)
+        q_read, _ = bfm._read_robot_imu()
+        assert np.allclose(q_read, q_60, atol=1e-5), f"Expected sdk_a_imu_quat {q_60}, got {q_read}"
+
+    # Verify STOP & ZERO forward gotoSCALEBFM cleanly
+    flag = SimpleNamespace(fsm_state_command="gotoSCALEBFM")
+    assert FSMStateStop(rd).check_transition(flag) == FSMStateName.SCALEBFM
+    assert FSMStateZero(rd).check_transition(flag) == FSMStateName.SCALEBFM
+
+    print("[PASS] test_scalebfm_yaml_schema_imu_quat_and_transitions")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -659,6 +737,7 @@ def main() -> None:
     test_fsm_scalebfm_l1_l2_l3_safety_and_torque_clamp()
     test_scalebfm_smooth_exit_to_fix_and_passive()
     test_scalebfm_smooth_exit_to_walk_multiamp()
+    test_scalebfm_yaml_schema_imu_quat_and_transitions()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 

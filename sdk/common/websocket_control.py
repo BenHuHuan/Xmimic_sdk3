@@ -88,6 +88,8 @@ COMMAND_TO_STATE_ID = {
     "gotoSTOP": 1,
     "gotoZERO": 2,
     "gotoPASSIVE": 7,
+    "gotoFIX": 8,
+    "gotoSCALEBFM": 9,
     "gotoWALKAMP": 3,
     "gotoWALKDEPTH": 4,
     "gotoWALKDEPTH100HZ": 5,
@@ -237,6 +239,8 @@ class WebsocketController:
                     {"id": 5, "name": "fsm_stand"},
                     {"id": 6, "name": "fsm_multiamp"},
                     {"id": 7, "name": "fsm_passive"},
+                    {"id": 8, "name": "fsm_fix"},
+                    {"id": 9, "name": "fsm_scalebfm"},
                 ]
             }
         )

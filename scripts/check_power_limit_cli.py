@@ -181,9 +181,28 @@ def check_robot_interface_env_and_validation() -> None:
         ri_on.node = _DummyNode()
         ri_on.load_config()
         assert ri_on.power_limit_enabled is True and ri_on.power_limit_peak_w == 3000.0
+        # Exercise send_motor_commands with BOTH torque_limit and power_limit active
+        from FSM.fsm_base import FSMStateName as _FSN
+        for _test_cfg, _test_st in (
+            (cfg_path, _FSN.FIX),
+            (str(ROOT / "sdk/config/scalebfm_sim.yaml"), _FSN.SCALEBFM),
+        ):
+            _ri = RobotInterfaceImpl(RobotData(29, 35), _test_cfg)
+            _ri.node = _DummyNode()
+            _ri.load_config()
+            _ri.sim = True
+            _ri.initialized = True
+            _ri.current_state = _test_st
+            _ri.robot_data_.joint_kp_s_[:] = 200.0
+            _ri.robot_data_.joint_kd_s_[:] = 10.0
+            _ri.robot_data_.q_d_s_[6:] = 0.5
+            _ri.publish_motor_commands = lambda _flag: None
+            _ri.send_motor_commands(None)
+            assert _ri.last_torque_limit_stats.get("active") is True, f"torque_limit inactive in {_test_st.name}"
+            assert _ri.last_power_limit_stats.get("active") is True, f"power_limit inactive in {_test_st.name}"
 
         # Verify default power_limit.states includes SCALEBFM when omitted from YAML
-        from common.fsm_state_name import FSMStateName
+        from FSM.fsm_base import FSMStateName
         no_states_cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
         no_states_cfg["robot_interface"]["power_limit"].pop("states", None)
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf_ns:
