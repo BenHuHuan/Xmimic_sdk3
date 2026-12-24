@@ -405,51 +405,58 @@ class XMIGCSControlNode(Node):
             self.robot_interface.update_param(current_state=self.robot_fsm.get_current_state())
             self._send_control_commands(self.robot_data.control_flag)
             if self.telemetry_sidecar_tx is not None or self.telemetry_recorder is not None:
-                try:
-                    cur_st = self.robot_fsm.get_current_state()
-                    st_obj = self.robot_fsm.state_objects.get(cur_st)
-                    pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
-                    cmode = int(getattr(st_obj, 'active_mode', -1))
-                    pl_stats = getattr(self.robot_interface, 'last_power_limit_stats', None)
-                    pico_snap = None
-                    bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
-                    if bfm_obj is not None and hasattr(bfm_obj, 'telemetry_snapshot'):
-                        if cur_st == FSMStateName.SCALEBFM or getattr(bfm_obj, '_teleop_started', False):
-                            pico_snap = bfm_obj.telemetry_snapshot()
-                    t_mono_ns = time.monotonic_ns()
-                    t_wall_ns = time.time_ns()
-                    if self.telemetry_sidecar_tx is not None:
-                        self.telemetry_sidecar_tx.emit(
-                            ctrl_t_mono_ns=t_mono_ns,
-                            ctrl_t_wall_ns=t_wall_ns,
-                            fsm_state_name=cur_st.name,
-                            fsm_state_id=int(cur_st.value),
-                            fsm_ms=fsm_ms,
-                            policy_infer_ms=pol_ms,
-                            control_mode=cmode,
-                            cmd_q_d_s=self.robot_data.q_d_s_[6:35],
-                            cmd_q_d_p=self.robot_data.q_d_p_[6:35],
-                            cmd_tau_d_p=self.robot_data.tau_d_p_[6:35],
-                            power_limit_stats=pl_stats,
-                            pico_state=pico_snap,
-                        )
-                    if self.telemetry_recorder is not None:
-                        self.telemetry_recorder.record_sync_tick(
-                            robot_data=self.robot_data,
-                            fsm_state_name=cur_st.name,
-                            fsm_state_id=int(cur_st.value),
-                            fsm_ms=fsm_ms,
-                            policy_infer_ms=pol_ms,
-                            control_mode=cmode,
-                            power_limit_stats=pl_stats,
-                            sidecar={
-                                "ctrl_t_mono_ns": t_mono_ns,
-                                "ctrl_t_wall_ns": t_wall_ns,
-                                "pico_state": pico_snap,
-                            } if pico_snap is not None else None,
-                        )
-                except Exception:
-                    pass
+                # Keep blackbox telemetry cleanly at ~50 Hz even when inner ankle loop runs at 100 Hz (dt=0.01)
+                if not hasattr(self, '_telemetry_tick_counter'):
+                    self._telemetry_tick_counter = 0
+                    self._telemetry_decim = max(1, int(round(0.02 / max(float(self.dt or 0.02), 1e-4))))
+                self._telemetry_tick_counter += 1
+                emit_telem = (self._telemetry_tick_counter % self._telemetry_decim) == 0
+                if emit_telem:
+                    try:
+                        cur_st = self.robot_fsm.get_current_state()
+                        st_obj = self.robot_fsm.state_objects.get(cur_st)
+                        pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
+                        cmode = int(getattr(st_obj, 'active_mode', -1))
+                        pl_stats = getattr(self.robot_interface, 'last_power_limit_stats', None)
+                        pico_snap = None
+                        bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
+                        if bfm_obj is not None and hasattr(bfm_obj, 'telemetry_snapshot'):
+                            if cur_st == FSMStateName.SCALEBFM or getattr(bfm_obj, '_teleop_started', False):
+                                pico_snap = bfm_obj.telemetry_snapshot()
+                        t_mono_ns = time.monotonic_ns()
+                        t_wall_ns = time.time_ns()
+                        if self.telemetry_sidecar_tx is not None:
+                            self.telemetry_sidecar_tx.emit(
+                                ctrl_t_mono_ns=t_mono_ns,
+                                ctrl_t_wall_ns=t_wall_ns,
+                                fsm_state_name=cur_st.name,
+                                fsm_state_id=int(cur_st.value),
+                                fsm_ms=fsm_ms,
+                                policy_infer_ms=pol_ms,
+                                control_mode=cmode,
+                                cmd_q_d_s=self.robot_data.q_d_s_[6:35],
+                                cmd_q_d_p=self.robot_data.q_d_p_[6:35],
+                                cmd_tau_d_p=self.robot_data.tau_d_p_[6:35],
+                                power_limit_stats=pl_stats,
+                                pico_state=pico_snap,
+                            )
+                        if self.telemetry_recorder is not None:
+                            self.telemetry_recorder.record_sync_tick(
+                                robot_data=self.robot_data,
+                                fsm_state_name=cur_st.name,
+                                fsm_state_id=int(cur_st.value),
+                                fsm_ms=fsm_ms,
+                                policy_infer_ms=pol_ms,
+                                control_mode=cmode,
+                                power_limit_stats=pl_stats,
+                                sidecar={
+                                    "ctrl_t_mono_ns": t_mono_ns,
+                                    "ctrl_t_wall_ns": t_wall_ns,
+                                    "pico_state": pico_snap,
+                                } if pico_snap is not None else None,
+                            )
+                    except Exception:
+                        pass
             if self._safe_shutdown_requested.is_set():
                 passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
                 if (
@@ -500,8 +507,9 @@ class XMIGCSControlNode(Node):
 
             if not hasattr(self, "control_freq_print_counter"):
                 self.control_freq_print_counter = 0
+                self._freq_print_period = max(1, int(round(6.0 / max(float(self.dt or 0.02), 1e-4))))
             self.control_freq_print_counter += 1
-            if self.control_freq_print_counter >= 300:
+            if self.control_freq_print_counter >= self._freq_print_period:
                 print(
                     f"current control freq: {1/(time.perf_counter() - loop_start):.2f} Hz"
                 )

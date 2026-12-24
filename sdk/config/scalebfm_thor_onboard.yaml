@@ -360,6 +360,11 @@ scalebfm:
   trt_fp16: true
   ort_intra_threads: 2
   control_mode: 7
+  standby_mode: 2
+  entry_warm_start_s: 0.35
+  heading_slip_bleed_tau_s: 1.2
+  heading_max_yaw_err_deg: 18.0
+  heading_turn_rate_thresh_dps: 20.0
   l1_fallback_mode: 2
   l1_recover_hold_s: 0.5
   l2_freeze_timeout_s: 0.35
@@ -370,7 +375,7 @@ scalebfm:
   - 2
   - 3
   - 4
-  - 10
+  - 5
   zero_lag_prediction: true
   reference_forcing: true
   require_fix_entry: true
@@ -410,3 +415,6 @@ scalebfm:
       filter_enabled: true
       filter_min_cutoff: 24.0
       filter_beta: 0.50
+      torso_rot_filter_enabled: true
+      torso_rot_min_cutoff: 6.0
+      torso_rot_beta: 0.15

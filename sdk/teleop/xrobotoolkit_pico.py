@@ -187,6 +187,9 @@ def _serialize_retargeter_cfg(retargeter: Retargeter) -> Optional[Dict[str, Any]
         "filter_enabled": retargeter.filter_enabled,
         "filter_min_cutoff": retargeter._pos_filter.min_cutoff,
         "filter_beta": retargeter._pos_filter.beta,
+        "torso_rot_filter_enabled": getattr(retargeter, "torso_rot_filter_enabled", True),
+        "torso_rot_min_cutoff": getattr(getattr(retargeter, "_torso_rot_filter", None), "min_cutoff", 6.0),
+        "torso_rot_beta": getattr(getattr(retargeter, "_torso_rot_filter", None), "beta", 0.15),
     }
 
 

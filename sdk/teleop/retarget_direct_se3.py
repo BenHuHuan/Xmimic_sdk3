@@ -73,6 +73,57 @@ class _OneEuroPosFilter:
         return x_hat
 
 
+class _OneEuroQuatFilter:
+    """1-Euro SLERP orientation filter for suppressing PICO pelvis/torso high-freq jitter."""
+
+    def __init__(self, min_cutoff: float = 6.0, beta: float = 0.15, d_cutoff: float = 1.0):
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self._q_prev: Optional[np.ndarray] = None  # (N, 4) wxyz
+        self._omega_prev: Optional[np.ndarray] = None  # (N,) rad/s
+        self._t_prev: Optional[float] = None
+
+    def reset(self) -> None:
+        self._q_prev = None
+        self._omega_prev = None
+        self._t_prev = None
+
+    def __call__(self, q_wxyz: np.ndarray, t_mono: float) -> np.ndarray:
+        q = np.asarray(q_wxyz, dtype=np.float64)
+        qn = np.linalg.norm(q, axis=-1, keepdims=True).clip(min=1e-8)
+        q = q / qn
+        if self._q_prev is None or self._t_prev is None or t_mono <= self._t_prev:
+            self._q_prev = q.copy()
+            self._omega_prev = np.zeros(q.shape[:-1], dtype=np.float64)
+            self._t_prev = float(t_mono)
+            return q.copy()
+        dt = min(max(t_mono - self._t_prev, 1e-4), 0.1)
+        dot = np.sum(self._q_prev * q, axis=-1, keepdims=True)
+        q_adj = np.where(dot < 0.0, -q, q)
+        dot_abs = np.clip(np.abs(dot[..., 0]), 0.0, 1.0)
+        angle = 2.0 * np.arccos(dot_abs)  # rad
+        omega = angle / dt
+        a_d = _one_euro_alpha(dt, self.d_cutoff)
+        omega_hat = a_d * omega + (1.0 - a_d) * self._omega_prev
+        cutoff = self.min_cutoff + self.beta * omega_hat
+        tau = 1.0 / (2.0 * math.pi * np.maximum(cutoff, 1e-4))
+        alpha = (1.0 / (1.0 + tau / dt))[..., None]
+        # Vectorized shortest-arc SLERP between self._q_prev and q_adj
+        theta = np.arccos(np.clip(np.sum(self._q_prev * q_adj, axis=-1, keepdims=True), -1.0, 1.0))
+        sin_t = np.sin(theta)
+        close = sin_t < 1e-4
+        sin_safe = np.where(close, 1.0, sin_t)
+        q_slerp = (np.sin((1.0 - alpha) * theta) / sin_safe) * self._q_prev + (np.sin(alpha * theta) / sin_safe) * q_adj
+        q_lerp = (1.0 - alpha) * self._q_prev + alpha * q_adj
+        q_hat = np.where(close, q_lerp, q_slerp)
+        q_hat = q_hat / np.linalg.norm(q_hat, axis=-1, keepdims=True).clip(min=1e-8)
+        self._q_prev = q_hat.copy()
+        self._omega_prev = omega_hat
+        self._t_prev = float(t_mono)
+        return q_hat
+
+
 # Tiangong 3 exact canonical standing 14-link pose (pelvis-relative Z-up, facing +X,
 # computed via MuJoCo FK at default_dof_pos). Used by calibrate_standing() to automatically
 # remove PICO 24-joint T-pose local bone-frame offsets (~90 deg on arms) and static body
@@ -297,6 +348,9 @@ class DirectSE3Retargeter(Retargeter):
         filter_enabled: bool = True,
         filter_min_cutoff: float = 14.0,
         filter_beta: float = 0.25,
+        torso_rot_filter_enabled: bool = True,
+        torso_rot_min_cutoff: float = 6.0,
+        torso_rot_beta: float = 0.15,
     ):
         if input_frame not in ("pico_yup", "robot_zup"):
             raise ValueError(f"Unsupported input_frame={input_frame!r}")
@@ -310,6 +364,8 @@ class DirectSE3Retargeter(Retargeter):
         self.remove_hip_yaw = bool(remove_hip_yaw)
         self.filter_enabled = bool(filter_enabled)
         self._pos_filter = _OneEuroPosFilter(min_cutoff=filter_min_cutoff, beta=filter_beta)
+        self.torso_rot_filter_enabled = bool(torso_rot_filter_enabled)
+        self._torso_rot_filter = _OneEuroQuatFilter(min_cutoff=torso_rot_min_cutoff, beta=torso_rot_beta)
 
         self._r_frame = Rotation.from_matrix(R_PICO_YUP_TO_ROBOT_ZUP) if input_frame == "pico_yup" else None
         self._explicit_link_offsets = link_rot_offsets_wxyz is not None
@@ -351,6 +407,7 @@ class DirectSE3Retargeter(Retargeter):
         valid_mask: np.ndarray,
     ) -> None:
         self._pos_filter.reset()
+        self._torso_rot_filter.reset()
         if not bool(valid_mask[IDX_PELVIS]):
             return
         pos_zup, quat_zup = self._to_robot_zup(human_pos, human_quat_wxyz)
@@ -527,6 +584,13 @@ class DirectSE3Retargeter(Retargeter):
 
         if self.filter_enabled:
             pos_scaled = self._pos_filter(pos_scaled, t_mono)
+        if self.torso_rot_filter_enabled and bool(valid_mask[IDX_PELVIS]):
+            # Smooth pelvis (0) and waist/torso (7) orientations to reject PICO 24-joint
+            # Spine3/Pelvis high-frequency jitter without adding lag to arms/wrists.
+            q_pt = self._torso_rot_filter(quat_out[[0, 7]], t_mono)
+            quat_out[0] = q_pt[0]
+            if bool(valid_mask[7]):
+                quat_out[7] = q_pt[1]
 
         return (
             pos_scaled.astype(np.float32),
