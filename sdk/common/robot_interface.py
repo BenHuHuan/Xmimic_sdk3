@@ -296,7 +296,7 @@ class RobotInterfaceImpl(RobotInterface):
             )
         tl_state_names = interface_config.get(
             'torque_limit_states',
-            ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP', 'SCALEBFM'],
+            ['SDK_A', 'FIX', 'ZERO', 'PASSIVE', 'WALKAMP', 'MULTIAMP', 'DEXAMP', 'SCALEBFM'],
         )
         state_map = FSMStateName.__members__
         self.torque_limit_states = {
