@@ -70,6 +70,7 @@ robot_interface:
     - DEXAMP
   torque_limit_states:
     - SCALEBFM
+    - MULTIAMP
     - SDK_A
     - FIX
     - ZERO
@@ -80,6 +81,7 @@ robot_interface:
     - PASSIVE
     - FIX
     - SDK_A
+    - MULTIAMP
     - SCALEBFM
   arms_control_status:
     - STOP
@@ -87,6 +89,7 @@ robot_interface:
     - PASSIVE
     - FIX
     - SDK_A
+    - MULTIAMP
     - SCALEBFM
 
 scalebfm:

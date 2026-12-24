@@ -46,6 +46,14 @@ MOTOR_JOINTS = (
 
 
 class FSMStateMULTIAMP(FSMState):
+    # Gentle torque-continuous SCALEBFM -> WALK (MULTIAMP) raised-cosine handoff defaults:
+    # legs blend fast enough to preserve free-standing balance; waist/arms float gently down.
+    _BFM_DEFAULT_LEG_WARM_S = 0.45
+    _BFM_DEFAULT_UPPER_WARM_S = 1.20
+    _BFM_MAX_UPPER_WARM_S = 2.00
+    _BFM_UPPER_MAX_VEL_RAD_S = 1.20
+    _BFM_QD_CLAMP_RAD = 0.60
+
     def __init__(self, robot_data):
         super().__init__(robot_data)
         root = Path(__file__).resolve().parent
@@ -125,13 +133,25 @@ class FSMStateMULTIAMP(FSMState):
         default_upper_warm = 0.80 if self._sdk_a_only else default_warm
         self.warm_start_time = float(ma_override.get("warm_start_time", default_warm))
         self.upper_warm_start_time = float(ma_override.get("upper_warm_start_time", max(self.warm_start_time, default_upper_warm)))
+        self.scalebfm_warm_start_time = float(
+            ma_override.get("scalebfm_warm_start_time", max(self.warm_start_time, self._BFM_DEFAULT_LEG_WARM_S))
+        )
+        self.scalebfm_upper_warm_start_time = float(
+            ma_override.get(
+                "scalebfm_upper_warm_start_time",
+                max(self.scalebfm_warm_start_time, self.upper_warm_start_time, self._BFM_DEFAULT_UPPER_WARM_S),
+            )
+        )
         if (
             not np.isfinite(self.warm_start_time) or self.warm_start_time < 0
             or not np.isfinite(self.upper_warm_start_time) or self.upper_warm_start_time < 0
+            or not np.isfinite(self.scalebfm_warm_start_time) or self.scalebfm_warm_start_time < 0
+            or not np.isfinite(self.scalebfm_upper_warm_start_time) or self.scalebfm_upper_warm_start_time < 0
         ):
             raise ValueError("MULTIAMP warm_start_time must be finite and nonnegative")
         # Match WALKDEPTH: ramp on policy inference ticks, not main-loop ticks.
-        period_s = self.dt * self.decimation
+        self._policy_period_s = self.dt * self.decimation
+        period_s = self._policy_period_s
         self._warm_start_steps = (
             max(1, int(round(self.warm_start_time / period_s)))
             if self.warm_start_time > 0 else 0
@@ -141,6 +161,11 @@ class FSMStateMULTIAMP(FSMState):
             if self.upper_warm_start_time > 0 else 0
         )
         self._max_warm_start_steps = max(self._warm_start_steps, self._upper_warm_start_steps)
+        self._active_leg_steps = self._warm_start_steps
+        self._active_upper_steps = self._upper_warm_start_steps
+        self._active_max_steps = self._max_warm_start_steps
+        self._prev_state = None
+        self._exact_zero_start = False
         # Motor indices 0..11 are legs (need fast balance handoff); 12..28 are waist + arms (slow cosine stow).
         self._is_leg_mask = self.policy_to_motor < 12
         self._warmup_inference_counter = 0
@@ -186,14 +211,57 @@ class FSMStateMULTIAMP(FSMState):
             raise ValueError("Expected a finite 29-vector")
         return a
 
+    def prepare_transition(self, prev_state, flag=None):
+        self._prev_state = prev_state
+
     def on_enter(self):
         self.clock.reset()
         self._warmup_inference_counter = 0
-        if self._max_warm_start_steps:
-            # Snapshot serial feedback in policy order; fallback to q_d when q_a is all-zero.
-            qa = np.asarray(self.robot_data_.get_joint_pos(), dtype=np.float64)
-            qd = np.asarray(self.robot_data_.get_serial_joint_pos_desired(), dtype=np.float64)
-            self._warm_start_pose[:] = (qa if np.any(qa) else qd)[self.policy_to_motor]
+        from_bfm = self._prev_state == FSMStateName.SCALEBFM
+        self._exact_zero_start = from_bfm
+
+        qa = np.asarray(self.robot_data_.get_joint_pos(), dtype=np.float64)
+        qd = np.asarray(self.robot_data_.get_serial_joint_pos_desired(), dtype=np.float64)
+        has_qa = bool(np.isfinite(qa).all() and np.any(qa))
+        has_qd = bool(np.isfinite(qd).all() and np.any(qd))
+
+        if from_bfm:
+            # Torque-continuous handoff from SCALEBFM: latch last commanded q_d (bounded near q_a)
+            # so active leg/arm gravity-comp torque does not drop to 0 Nm on tick 0.
+            if has_qd:
+                start_serial = (
+                    np.clip(qd, qa - self._BFM_QD_CLAMP_RAD, qa + self._BFM_QD_CLAMP_RAD)
+                    if has_qa
+                    else qd
+                )
+            else:
+                start_serial = qa
+            start_policy = start_serial[self.policy_to_motor]
+
+            # Scale upper-body blend time smoothly if arms/waist are far from neutral pose
+            upper_mask = ~self._is_leg_mask
+            upper_delta = float(np.max(np.abs(start_policy[upper_mask] - self.offset[upper_mask].astype(np.float64))))
+            eff_leg_s = self.scalebfm_warm_start_time
+            eff_upper_s = min(
+                self._BFM_MAX_UPPER_WARM_S,
+                max(
+                    self.scalebfm_upper_warm_start_time,
+                    (0.5 * math.pi * upper_delta) / self._BFM_UPPER_MAX_VEL_RAD_S,
+                ),
+            )
+            self._active_leg_steps = max(2, int(round(eff_leg_s / self._policy_period_s)) + 1) if eff_leg_s > 0 else 0
+            self._active_upper_steps = max(2, int(round(eff_upper_s / self._policy_period_s)) + 1) if eff_upper_s > 0 else 0
+            self._active_max_steps = max(self._active_leg_steps, self._active_upper_steps)
+        else:
+            start_policy = (qa if has_qa else qd)[self.policy_to_motor]
+            eff_leg_s = self.warm_start_time
+            eff_upper_s = self.upper_warm_start_time
+            self._active_leg_steps = self._warm_start_steps
+            self._active_upper_steps = self._upper_warm_start_steps
+            self._active_max_steps = self._max_warm_start_steps
+
+        if self._active_max_steps:
+            self._warm_start_pose[:] = start_policy
             prev_kp = np.asarray(self.robot_data_.joint_kp_s_[: self.motor_num], dtype=np.float64)[self.policy_to_motor]
             prev_kd = np.asarray(self.robot_data_.joint_kd_s_[: self.motor_num], dtype=np.float64)[self.policy_to_motor]
             target_kp = self.kp.astype(np.float64)
@@ -215,10 +283,11 @@ class FSMStateMULTIAMP(FSMState):
         # Entry also starts the window, so a double-click cannot enter then
         # immediately switch mode. Rejected requests never extend this window.
         self._last_mode_change_ns = time.monotonic_ns()
+        src_tag = "SCALEBFM -> WALK (torque-continuous)" if from_bfm else "cosine warm-start"
         print(
             f"[MULTIAMP] enter: {self.mode} "
-            f"(cosine warm-start: legs={self.warm_start_time:.2f}s/{self._warm_start_steps}t, "
-            f"upper={self.upper_warm_start_time:.2f}s/{self._upper_warm_start_steps}t)"
+            f"({src_tag}: legs={eff_leg_s:.2f}s/{self._active_leg_steps}t, "
+            f"upper={eff_upper_s:.2f}s/{self._active_upper_steps}t)"
         )
 
     def on_reselect(self, flag):
@@ -290,10 +359,17 @@ class FSMStateMULTIAMP(FSMState):
                 0
             ]  # Graph includes normalization and clip exactly once.
             q_target = (self.offset + self.scale * self.action).astype(np.float64)
-            if self._warmup_inference_counter < self._max_warm_start_steps:
-                self._warmup_inference_counter += 1
-                u_leg = min(1.0, self._warmup_inference_counter / float(self._warm_start_steps)) if self._warm_start_steps > 0 else 1.0
-                u_up = min(1.0, self._warmup_inference_counter / float(self._upper_warm_start_steps)) if self._upper_warm_start_steps > 0 else 1.0
+            if self._warmup_inference_counter < self._active_max_steps:
+                if self._exact_zero_start:
+                    # Tick 0 uses u=0.0 so q_target, kp, kd match SCALEBFM's exact last command (0 Nm step)
+                    step_idx = self._warmup_inference_counter
+                    self._warmup_inference_counter += 1
+                    u_leg = min(1.0, step_idx / float(max(self._active_leg_steps - 1, 1))) if self._active_leg_steps > 0 else 1.0
+                    u_up = min(1.0, step_idx / float(max(self._active_upper_steps - 1, 1))) if self._active_upper_steps > 0 else 1.0
+                else:
+                    self._warmup_inference_counter += 1
+                    u_leg = min(1.0, self._warmup_inference_counter / float(self._active_leg_steps)) if self._active_leg_steps > 0 else 1.0
+                    u_up = min(1.0, self._warmup_inference_counter / float(self._active_upper_steps)) if self._active_upper_steps > 0 else 1.0
                 b_leg = 0.5 * (1.0 - math.cos(math.pi * u_leg))
                 b_up = 0.5 * (1.0 - math.cos(math.pi * u_up))
                 blend = np.where(self._is_leg_mask, b_leg, b_up)
@@ -322,6 +398,7 @@ class FSMStateMULTIAMP(FSMState):
         rd.joint_kd_s_[self.policy_to_motor] = self._active_kd
 
     def on_exit(self):
+        self._prev_state = None
         print("[MULTIAMP] exit")
 
     def check_transition(self, flag):

@@ -132,6 +132,8 @@ class RobotFSMImpl(RobotFSM):
 
         # 如果需要状态转换
         if next_state is not None and next_state != self.current_state:
+            if next_state == FSMStateName.MULTIAMP and next_state not in self.state_objects:
+                self.ensure_walk()
             if next_state in self.state_objects:
                 next_state_obj = self.state_objects[next_state]
                 if hasattr(
