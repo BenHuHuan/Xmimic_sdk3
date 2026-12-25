@@ -1259,7 +1259,7 @@ def test_keyboard_hold_teleop_vr3_roundtrip() -> None:
         dot_q = abs(float(np.dot(ret_q0[idx], TIANGONG3_CANONICAL_STAND_QUAT_WXYZ[idx])))
         assert dot_q > 0.9998, f"Link {idx} quat mismatch: dot={dot_q}"
 
-    # Verify translated + rotated pose (+0.40 m X, -0.20 m Y, +30 deg yaw) round-trips cleanly
+    # Verify translated + rotated pose (+0.40 m X, -0.20 m Y, +30 deg yaw) + athletic posture cue round-trip
     pkt1 = kbd.build_pico_yup_packet(0.40, -0.20, np.radians(30.0), 1)
     raw_p1, raw_q1, raw_v1, btns1 = parse_xrobotoolkit_payload(pkt1, quat_order="xyzw")
     ret_p1, ret_q1, _ = ret.retarget(raw_p1, raw_q1, raw_v1, 0.02)
@@ -1267,6 +1267,15 @@ def test_keyboard_hold_teleop_vr3_roundtrip() -> None:
     w, x, y, z = ret_q1[0]
     yaw_out = np.degrees(np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
     assert abs(yaw_out - 30.0) < 0.5 and btns1["toggle_teleop_seq"] == 1
+
+    # Verify athletic posture cue (bent-elbow swing + crouch) round-trips cleanly & stays finite
+    pkt_ath = kbd.build_pico_yup_packet(0.10, 0.0, 0.0, 1, posture_cue=(1.0, 1.0, 1.2, 0.55, 0.0))
+    ra_p, ra_q, ra_v, _ = parse_xrobotoolkit_payload(pkt_ath, quat_order="xyzw")
+    ret_ap, ret_aq, _ = ret.retarget(ra_p, ra_q, ra_v, 0.04)
+    assert np.isfinite(ret_ap).all() and np.isfinite(ret_aq).all()
+    # Pelvis dropped ~2-3.5 cm & wrists swung forward in athletic ready stance
+    assert 0.91 < float(ret_ap[0, 2]) < 0.95
+    assert float(ret_ap[10, 0]) > 0.15 or float(ret_ap[13, 0]) > 0.15
     print("[PASS] test_keyboard_hold_teleop_vr3_roundtrip")
 
 

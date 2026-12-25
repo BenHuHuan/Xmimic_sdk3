@@ -9,15 +9,15 @@ locomotion transformer generates natural balanced small steps and plants both fe
 immediately on key release!
 
 Key bindings (hold to move, release to stop immediately):
-  Numpad 8 / KP_Up    (or Up / W)   : Gentle walk forward  (+vx, default 0.25 m/s)
-  Numpad 2 / KP_Down  (or Down / S) : Gentle walk backward (-vx, default 0.25 m/s)
-  Numpad 4 / KP_Left  (or Left / A) : Gentle strafe left   (+vy, default 0.35 m/s)
-  Numpad 6 / KP_Right (or Right / D): Gentle strafe right  (-vy, default 0.35 m/s)
-  F1                                : Gentle turn CCW/left (+wz, default 0.35 rad/s = 20 deg/s)
-  F2                                : Gentle turn CW/right (-wz, default 0.35 rad/s = 20 deg/s)
-  Space / Numpad 5                  : Instant stop (zero all velocities)
+  Numpad 8 / KP_Up    (or Up / W)   : Brisk walk forward  (+vx, default 0.55 m/s + athletic gait posture)
+  Numpad 2 / KP_Down  (or Down / S) : Walk backward       (-vx, default 0.45 m/s + athletic gait posture)
+  Numpad 4 / KP_Left  (or Left / A) : Strafe left         (+vy, default 0.50 m/s)
+  Numpad 6 / KP_Right (or Right / D): Strafe right        (-vy, default 0.50 m/s)
+  F1                                : Turn CCW / left     (+wz, default 0.60 rad/s = 34 deg/s)
+  F2                                : Turn CW  / right    (-wz, default 0.60 rad/s = 34 deg/s)
+  Space / Numpad 5                  : Instant stop (zero all velocities & return upright)
   Enter / KP_Enter / T              : Toggle STANDBY <-> LIVE (same as PICO Right-A)
-  - / + (or KP_Subtract / KP_Add)   : Adjust gentle speed scale (0.6x .. 1.3x)
+  - / + (or KP_Subtract / KP_Add)   : Adjust speed scale live (0.50x .. 2.00x, step 0.15x)
   Esc / Q                           : Return to STANDBY and exit cleanly
 """
 
@@ -48,6 +48,11 @@ from teleop.retarget_direct_se3 import (  # noqa: E402
     TIANGONG3_CANONICAL_STAND_POS,
     TIANGONG3_CANONICAL_STAND_QUAT_WXYZ,
     _PICO_FIXED_ARM_ROT_OFFSETS_WXYZ,
+    _TG3_LEN_FOREARM,
+    _TG3_LEN_UPPER_ARM,
+    _TG3_PELVIS_TO_WAIST,
+    _TG3_WAIST_TO_SHDR_L,
+    _TG3_WAIST_TO_SHDR_R,
 )
 
 # Inverse of R_PICO_YUP_TO_ROBOT_ZUP (orthogonal matrix -> transpose)
@@ -79,6 +84,21 @@ def _quat_apply_wxyz(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     uv = np.cross(qv, v)
     uuv = np.cross(qv, uv)
     return v + 2.0 * (q[..., :1] * uv + uuv)
+
+
+def _euler_xyz_to_quat_wxyz(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    cr, sr = math.cos(0.5 * roll), math.sin(0.5 * roll)
+    cp, sp = math.cos(0.5 * pitch), math.sin(0.5 * pitch)
+    cy, sy = math.cos(0.5 * yaw), math.sin(0.5 * yaw)
+    return np.array(
+        [
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        ],
+        dtype=np.float64,
+    )
 
 
 def _rotmat_to_quat_wxyz(m: np.ndarray) -> np.ndarray:
@@ -182,22 +202,26 @@ TERM_SEQ_TO_ACTION: Dict[str, str] = {
 
 
 class KeyboardTeleopState:
-    """Thread-safe virtual operator pose integrator with instant-stop dead-man semantics."""
+    """Thread-safe virtual operator pose integrator with athletic walking posture & instant stop."""
 
     def __init__(
         self,
         *,
-        vx_mps: float = 0.25,
-        vy_mps: float = 0.35,
-        wz_rps: float = 0.35,
-        min_scale: float = 0.60,
-        max_scale: float = 1.30,
+        vx_mps: float = 0.55,
+        vx_back_mps: Optional[float] = None,
+        vy_mps: float = 0.50,
+        wz_rps: float = 0.60,
+        min_scale: float = 0.50,
+        max_scale: float = 2.00,
+        athletic_posture: bool = True,
     ):
         self.base_vx = float(vx_mps)
+        self.base_vx_back = float(vx_back_mps) if vx_back_mps is not None else min(float(vx_mps), 0.45)
         self.base_vy = float(vy_mps)
         self.base_wz = float(wz_rps)
         self.min_scale = float(min_scale)
         self.max_scale = float(max_scale)
+        self.athletic_posture = bool(athletic_posture)
 
         self._lock = threading.Lock()
         self.scale: float = 1.0
@@ -208,6 +232,9 @@ class KeyboardTeleopState:
         self.cur_vx: float = 0.0
         self.cur_vy: float = 0.0
         self.cur_wz: float = 0.0
+        self.gait_phase: float = 0.0
+        self.move_env: float = 0.0
+        self.swing_env: float = 0.0
         self.toggle_teleop_seq: int = 0
         self.live_hint: bool = False
         self.packets_sent: int = 0
@@ -258,21 +285,45 @@ class KeyboardTeleopState:
         dt_c = min(max(float(dt), 0.0), 0.05)
         with self._lock:
             s = self.scale
-            vx = ((1.0 if ACT_FWD in self.held_actions else 0.0) - (1.0 if ACT_BACK in self.held_actions else 0.0)) * self.base_vx * s
+            fwd_v = self.base_vx * s if ACT_FWD in self.held_actions else 0.0
+            back_v = self.base_vx_back * s if ACT_BACK in self.held_actions else 0.0
+            vx = fwd_v - back_v
             vy = ((1.0 if ACT_LEFT in self.held_actions else 0.0) - (1.0 if ACT_RIGHT in self.held_actions else 0.0)) * self.base_vy * s
             wz = ((1.0 if ACT_CCW in self.held_actions else 0.0) - (1.0 if ACT_CW in self.held_actions else 0.0)) * self.base_wz * s
-            # Cap combined diagonal planar speed so holding 2 keys never exceeds gentle speed
+            # Cap combined diagonal planar speed so holding 2 keys never exceeds brisk safe speed
             v_norm = math.hypot(vx, vy)
             v_cap = max(self.base_vx, self.base_vy) * s
             if v_norm > v_cap and v_norm > 1e-6:
                 vx *= v_cap / v_norm
                 vy *= v_cap / v_norm
             self.cur_vx, self.cur_vy, self.cur_wz = vx, vy, wz
+
+            # Smooth athletic walking posture envelope (fast 0.12s rise, instant 0.07s brake decay)
+            move_tgt = min(1.0, math.hypot(vx, vy) / 0.45 + abs(wz) / 0.55)
+            swing_tgt = min(1.0, abs(vx) / 0.45 + abs(wz) / 0.55)  # keep arms neutral on pure lateral strafe
+            if dt_c > 0.0:
+                a_m = 1.0 - math.exp(-dt_c / (0.10 if move_tgt > self.move_env else 0.06))
+                a_s = 1.0 - math.exp(-dt_c / (0.10 if swing_tgt > self.swing_env else 0.06))
+                self.move_env += (move_tgt - self.move_env) * a_m
+                self.swing_env += (swing_tgt - self.swing_env) * a_s
+                if self.move_env > 0.02:
+                    self.gait_phase = (self.gait_phase + 2.0 * math.pi * 1.65 * dt_c) % (2.0 * math.pi)
+                else:
+                    self.move_env = 0.0
+                    self.swing_env = 0.0
+
             self.op_yaw += wz * dt_c
             cy, sy = math.cos(self.op_yaw), math.sin(self.op_yaw)
             self.op_x += (cy * vx - sy * vy) * dt_c
             self.op_y += (sy * vx + cy * vy) * dt_c
             return self.op_x, self.op_y, self.op_yaw, vx, vy, wz, self.toggle_teleop_seq
+
+    def posture_cue(self) -> Tuple[float, float, float, float, float]:
+        """Return `(move_env, swing_env, gait_phase, cur_vx, cur_vy)` for athletic gait tracking."""
+        with self._lock:
+            if not self.athletic_posture:
+                return 0.0, 0.0, 0.0, 0.0, 0.0
+            return self.move_env, self.swing_env, self.gait_phase, self.cur_vx, self.cur_vy
 
     def snapshot(self) -> Dict[str, object]:
         with self._lock:
@@ -298,18 +349,57 @@ def build_pico_yup_packet(
     toggle_teleop_seq: int,
     *,
     timestamp_s: Optional[float] = None,
+    posture_cue: Tuple[float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0),
 ) -> Dict[str, object]:
-    """Encode virtual operator `(op_x, op_y, op_yaw)` into an XRoboToolkit UDP JSON dict.
+    """Encode virtual operator `(op_x, op_y, op_yaw)` + optional athletic walking posture into UDP JSON.
 
-    Applies the exact inverse of `DirectSE3Retargeter` (`pico_yup` + `_PICO_FIXED_ARM_ROT_OFFSETS_WXYZ`)
-    so Thor's existing retargeter reconstructs bit-exact Tiangong 3 Z-up canonical poses, while
-    `valid_mask` masks legs/ankles to trigger automatic L1 hot-switch to `VR-3` (mode=2).
+    When moving (`move_env > 0`), applies a kinematically exact Tiangong-3 brisk walking posture
+    (gentle -2.5 cm athletic crouch + step bob, slight lean into travel direction, and exact 2-link
+    bent-elbow opposite-phase arm swing on forward/back/turn) so the tracking transformer strides
+    briskly and straight, then decays cleanly to exact canonical standing on key release.
     """
+    move_env, swing_env, gait_phase, cur_vx, cur_vy = posture_cue
+    loc_pos = _CANON_ZUP_POS.copy()
+    loc_quat = _CANON_ZUP_QUAT.copy()
+
+    if move_env > 1e-3:
+        # 1. Athletic pelvis crouch (-2.5 cm) + subtle double-frequency step bob (+1.2 cm)
+        dz = (-0.025 + 0.012 * math.cos(2.0 * gait_phase)) * move_env
+        loc_pos[:, 2] += dz
+
+        # 2. Gentle lean into velocity (+4.5 deg pitch fwd, -2.5 deg roll lateral strafe)
+        pitch_cmd = math.radians(4.5) * float(np.clip(cur_vx / 0.55, -1.0, 1.0)) * move_env
+        roll_cmd = math.radians(-2.5) * float(np.clip(cur_vy / 0.50, -1.0, 1.0)) * move_env
+        q_lean = _euler_xyz_to_quat_wxyz(roll_cmd, pitch_cmd, 0.0)
+        loc_quat[0] = _quat_mul_wxyz(q_lean, loc_quat[0])
+        loc_quat[7] = _quat_mul_wxyz(q_lean, loc_quat[7])
+
+        # Re-anchor torso & shoulders rigidly to leaned pelvis/waist (matches DirectSE3Retargeter)
+        loc_pos[7] = loc_pos[0] + _quat_apply_wxyz(loc_quat[0], _TG3_PELVIS_TO_WAIST)
+        loc_pos[8] = loc_pos[7] + _quat_apply_wxyz(loc_quat[7], _TG3_WAIST_TO_SHDR_L)
+        loc_pos[11] = loc_pos[7] + _quat_apply_wxyz(loc_quat[7], _TG3_WAIST_TO_SHDR_R)
+
+        # 3. Kinematically exact 2-link bent-elbow opposite-phase arm swing on fwd/back/turn
+        if swing_env > 1e-3:
+            sw = math.sin(gait_phase) * swing_env
+            dir_sgn = 1.0 if cur_vx >= -0.05 else -1.0
+            for sh_i, el_i, wr_i, side in ((8, 9, 10, 1.0), (11, 12, 13, -1.0)):
+                # Opposite phase: left arm swings forward when right swings back
+                sh_pitch = (-0.12 - 0.36 * sw * dir_sgn * side) * swing_env  # neg pitch = swing forward (+X)
+                el_bend = (-0.75 - 0.18 * abs(sw)) * swing_env              # athletic bent elbow
+                q_ua = _euler_xyz_to_quat_wxyz(side * 0.10 * swing_env, sh_pitch, 0.0)
+                q_fa = _euler_xyz_to_quat_wxyz(side * 0.10 * swing_env, sh_pitch + el_bend, 0.0)
+                v_down = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+                loc_pos[el_i] = loc_pos[sh_i] + _quat_apply_wxyz(q_ua, v_down) * _TG3_LEN_UPPER_ARM
+                loc_pos[wr_i] = loc_pos[el_i] + _quat_apply_wxyz(q_fa, v_down) * _TG3_LEN_FOREARM
+                loc_quat[el_i] = q_fa
+                loc_quat[wr_i] = q_fa
+
     q_yaw = np.array([math.cos(0.5 * op_yaw), 0.0, 0.0, math.sin(0.5 * op_yaw)], dtype=np.float64)
-    pos_zup = _quat_apply_wxyz(q_yaw[None, :], _CANON_ZUP_POS)
+    pos_zup = _quat_apply_wxyz(q_yaw[None, :], loc_pos)
     pos_zup[:, 0] += float(op_x)
     pos_zup[:, 1] += float(op_y)
-    quat_zup = _quat_mul_wxyz(q_yaw[None, :], _CANON_ZUP_QUAT)
+    quat_zup = _quat_mul_wxyz(q_yaw[None, :], loc_quat)
 
     # Pre-undo fixed PICO T-pose arm offsets so DirectSE3Retargeter restores exact canonical arm quats
     quat_pre = _quat_mul_wxyz(quat_zup, _Q_ARM_OFF_INV)
@@ -359,7 +449,7 @@ def _start_tx_thread(
                 dt = now - t_prev
                 t_prev = now
                 op_x, op_y, op_yaw, _vx, _vy, _wz, seq = state.step(dt)
-                pkt = build_pico_yup_packet(op_x, op_y, op_yaw, seq)
+                pkt = build_pico_yup_packet(op_x, op_y, op_yaw, seq, posture_cue=state.posture_cue())
                 try:
                     sock.sendto(json.dumps(pkt, separators=(",", ":")).encode("utf-8"), addr)
                     with state._lock:
@@ -420,10 +510,10 @@ def _run_tk_gui(state: KeyboardTeleopState, stop_evt: threading.Event, target_ip
             state.toggle_live()
             return "break"
         if ks in ("plus", "equal", "KP_Add"):
-            state.adjust_scale(+0.10)
+            state.adjust_scale(+0.15)
             return "break"
         if ks in ("minus", "underscore", "KP_Subtract"):
-            state.adjust_scale(-0.10)
+            state.adjust_scale(-0.15)
             return "break"
         action = TK_KEYSYM_TO_ACTION.get(ks)
         if action is not None:
@@ -502,10 +592,10 @@ def _run_tk_gui(state: KeyboardTeleopState, stop_evt: threading.Event, target_ip
         lbl.grid(row=r, column=c, padx=6, pady=6)
         tiles[act] = lbl
 
-    _make_tile(0, 0, ACT_CCW, "F1  逆时针左转", "+20 deg/s")
-    _make_tile(0, 1, ACT_FWD, "小键盘 8 / ↑", "往前走 +0.25 m/s")
-    _make_tile(0, 2, ACT_CW, "F2  顺时针右转", "-20 deg/s")
-    _make_tile(1, 0, ACT_LEFT, "小键盘 4 / ←", "左横移 +0.35 m/s")
+    _make_tile(0, 0, ACT_CCW, "F1  逆时针左转", f"+{math.degrees(state.base_wz):.0f} deg/s")
+    _make_tile(0, 1, ACT_FWD, "小键盘 8 / ↑", f"往前走 +{state.base_vx:.2f} m/s")
+    _make_tile(0, 2, ACT_CW, "F2  顺时针右转", f"-{math.degrees(state.base_wz):.0f} deg/s")
+    _make_tile(1, 0, ACT_LEFT, "小键盘 4 / ←", f"左横移 +{state.base_vy:.2f} m/s")
     stop_lbl = tk.Label(
         grid,
         text="小键盘 5 / Space\n松手即停",
@@ -518,8 +608,8 @@ def _run_tk_gui(state: KeyboardTeleopState, stop_evt: threading.Event, target_ip
         highlightthickness=1,
     )
     stop_lbl.grid(row=1, column=1, padx=6, pady=6)
-    _make_tile(1, 2, ACT_RIGHT, "小键盘 6 / →", "右横移 -0.35 m/s")
-    _make_tile(2, 1, ACT_BACK, "小键盘 2 / ↓", "往后走 -0.25 m/s")
+    _make_tile(1, 2, ACT_RIGHT, "小键盘 6 / →", f"右横移 -{state.base_vy:.2f} m/s")
+    _make_tile(2, 1, ACT_BACK, "小键盘 2 / ↓", f"往后走 -{state.base_vx_back:.2f} m/s")
 
     # Telemetry footer
     foot = tk.Frame(root, bg="#0f172a", padx=16, pady=12)
@@ -611,9 +701,9 @@ def _run_terminal_fallback(state: KeyboardTeleopState, stop_evt: threading.Event
                     hit_count.clear()
                     state.clear_all_actions()
                 elif ch in ("+", "="):
-                    state.adjust_scale(+0.10)
+                    state.adjust_scale(+0.15)
                 elif ch in ("-", "_"):
-                    state.adjust_scale(-0.10)
+                    state.adjust_scale(-0.15)
                 else:
                     act = TERM_SEQ_TO_ACTION.get(ch)
                     if act is not None:
@@ -652,16 +742,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--target-ip", default="192.168.41.2", help="Thor IP (default: 192.168.41.2; use 127.0.0.1 for local sim)")
     ap.add_argument("--port", type=int, default=9765, help="ScaleBFM UDP teleop port (default: 9765)")
     ap.add_argument("--hz", type=float, default=60.0, help="UDP stream rate in Hz (default: 60)")
-    ap.add_argument("--vx", type=float, default=0.25, help="Gentle forward/backward speed m/s (default: 0.25)")
-    ap.add_argument("--vy", type=float, default=0.35, help="Gentle left/right strafe speed m/s (default: 0.35)")
-    ap.add_argument("--wz", type=float, default=0.35, help="Gentle F1/F2 yaw turn rate rad/s (default: 0.35 ~ 20 deg/s)")
+    ap.add_argument("--vx", type=float, default=0.55, help="Walk forward speed m/s (default: 0.55)")
+    ap.add_argument("--vx-back", type=float, default=0.45, help="Walk backward speed m/s (default: 0.45)")
+    ap.add_argument("--vy", type=float, default=0.50, help="Left/right strafe speed m/s (default: 0.50)")
+    ap.add_argument("--wz", type=float, default=0.60, help="F1/F2 yaw turn rate rad/s (default: 0.60 ~ 34 deg/s)")
+    ap.add_argument("--no-athletic-posture", action="store_true", help="Disable brisk walking arm-swing/lean posture cue")
     ap.add_argument("--terminal", action="store_true", help="Force raw terminal mode instead of X11 Tkinter hold window")
     return ap.parse_args(argv)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
-    state = KeyboardTeleopState(vx_mps=args.vx, vy_mps=args.vy, wz_rps=args.wz)
+    state = KeyboardTeleopState(
+        vx_mps=args.vx,
+        vx_back_mps=args.vx_back,
+        vy_mps=args.vy,
+        wz_rps=args.wz,
+        athletic_posture=(not args.no_athletic_posture),
+    )
     stop_evt = threading.Event()
     tx_th = _start_tx_thread(state, stop_evt, args.target_ip, args.port, args.hz)
 

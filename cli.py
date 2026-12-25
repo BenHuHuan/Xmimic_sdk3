@@ -299,13 +299,15 @@ rp=sub.add_parser('replay',help='Offline interactive Web UI replay for any saved
 rp.add_argument('run_dir',help='Path to saved telemetry run directory (containing synced_telemetry.npz or chunks/)')
 rp.add_argument('--host',default='127.0.0.1',help='Bind host for offline replay UI (default: 127.0.0.1)')
 rp.add_argument('--port',type=int,default=8766,help='TCP port for offline replay UI (default: 8766)')
-kb=sub.add_parser('kbd',help='ScaleBFM PICO-free keyboard hold-to-move gentle teleop (Numpad 8/2/4/6 + F1/F2, release to stop)')
+kb=sub.add_parser('kbd',help='ScaleBFM PICO-free keyboard hold-to-move teleop (Numpad 8/2/4/6 + F1/F2, release to stop)')
 kb.add_argument('--target-ip',default='192.168.41.2',help='Thor IP (default: 192.168.41.2; use 127.0.0.1 for local sim)')
 kb.add_argument('--port',type=int,default=9765,help='ScaleBFM UDP teleop port (default: 9765)')
 kb.add_argument('--hz',type=float,default=60.0,help='UDP stream rate in Hz (default: 60)')
-kb.add_argument('--vx',type=float,default=0.25,help='Gentle forward/backward speed m/s (default: 0.25)')
-kb.add_argument('--vy',type=float,default=0.35,help='Gentle left/right strafe speed m/s (default: 0.35)')
-kb.add_argument('--wz',type=float,default=0.35,help='Gentle F1/F2 yaw turn rate rad/s (default: 0.35 ~ 20 deg/s)')
+kb.add_argument('--vx',type=float,default=0.55,help='Walk forward speed m/s (default: 0.55)')
+kb.add_argument('--vx-back',type=float,default=0.45,help='Walk backward speed m/s (default: 0.45)')
+kb.add_argument('--vy',type=float,default=0.50,help='Left/right strafe speed m/s (default: 0.50)')
+kb.add_argument('--wz',type=float,default=0.60,help='F1/F2 yaw turn rate rad/s (default: 0.60 ~ 34 deg/s)')
+kb.add_argument('--no-athletic-posture',action='store_true',help='Disable athletic arm-swing/lean walking posture cue')
 kb.add_argument('--terminal',action='store_true',help='Force raw terminal mode instead of X11 Tkinter hold window')
 dg=sub.add_parser('diagnose',aliases=['dignose'],help='Inspect environment, GPU, DDS network, MuJoCo, and optional RaiSim readiness')
 dg.add_argument('--json',action='store_true',help='Print diagnostics as JSON')
@@ -345,7 +347,8 @@ if a.cmd=='replay':
  cmd=[sys.executable,str(ROOT/'scripts/robot_telemetry_probe.py'),'--replay',str(a.run_dir),'--host',str(a.host),'--port',str(a.port)]
  os.execv(cmd[0],cmd)
 if a.cmd=='kbd':
- cmd=[sys.executable,str(ROOT/'scripts/scalebfm_kbd_teleop.py'),'--target-ip',str(a.target_ip),'--port',str(a.port),'--hz',str(a.hz),'--vx',str(a.vx),'--vy',str(a.vy),'--wz',str(a.wz)]
+ cmd=[sys.executable,str(ROOT/'scripts/scalebfm_kbd_teleop.py'),'--target-ip',str(a.target_ip),'--port',str(a.port),'--hz',str(a.hz),'--vx',str(a.vx),'--vx-back',str(a.vx_back),'--vy',str(a.vy),'--wz',str(a.wz)]
+ if a.no_athletic_posture:cmd.append('--no-athletic-posture')
  if a.terminal:cmd.append('--terminal')
  os.execv(cmd[0],cmd)
 if a.cmd=='interfaces':
