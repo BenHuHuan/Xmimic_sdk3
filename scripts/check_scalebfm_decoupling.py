@@ -1479,6 +1479,58 @@ def test_kinematic_z_and_stance_xy_lag_guards() -> None:
         dx = pk_out[:, 0, 0] - pk_out[0, 0, 0]
         assert np.allclose(dx, exp_toff, atol=1e-4), f"future_idx={fidx}: dx={dx.tolist()} != {exp_toff}"
 
+    # 6. Right-A entry safety gates: reject frozen cached PICO skeleton & contorted bent-over poses!
+    with tempfile.TemporaryDirectory() as td:
+        cfg_p = Path(td) / "entry_gate.yaml"
+        cfg_p.write_text(
+            "dt: 0.02\nsim: false\nscalebfm:\n"
+            "  control_mode: 7\n  start_paused: true\n"
+            "  future_idx: [0, 1, 2, 3, 4, 5]\n  zero_lag_prediction: false\n"
+            "  torque_limit_enabled: false\n"
+        )
+        rd2 = RobotData(29, 35); rd2.control_dt_ = 0.02; rd2.config_file_ = str(cfg_p)
+        rd2.q_a_s_[6:] = default_q.copy()
+        rd2.sdk_a_imu_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        pico2 = XRoboToolkitPicoSource(transport="udp_json", port=0)
+        st2 = FSMStateScaleBFM(rd2, teleop_source=pico2, backend=_StubBackend(default_q.astype(np.float32)), deploy_json_path=deploy_json)
+        st2.on_enter()
+        assert st2._teleop_paused is True
+
+        # 6a. Exact replay of 20261225_203029 bent-over 79 deg pelvis / 121 deg torso -> MUST BLOCK!
+        t_g = time.monotonic()
+        p_upright = np.zeros((14, 3), dtype=np.float32); p_upright[:, 2] = 0.955; p_upright[7, 2] = 1.12
+        q_bent = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+        q_bent[0] = [0.77, 0.04, 0.64, -0.01]  # ~79 deg forward pitch
+        q_bent[7] = [0.49, 0.10, 0.87, -0.01]  # ~121 deg forward pitch
+        for k in range(30):
+            pk = p_upright.copy(); pk[0, 0] += 0.001 * k  # moving, but bent over!
+            pico2.buffer.append(t_g - (29 - k) * 0.02, pk, q_bent, v_all, "xrobotoolkit_pico")
+        pico2._process_buttons_locked({"toggle_teleop_seq": 1}, t_g - 0.5)
+        pico2._process_buttons_locked({"toggle_teleop_seq": 2}, t_g)
+        st2._update_mode_and_safety(t_g, rd2.sdk_a_imu_quat)
+        assert st2._teleop_paused is True, "Right-A MUST reject bent-over 79deg/121deg PICO pose!"
+
+        # 6b. Upright but FROZEN bit-for-bit identical xrobotoolkit_pico frames over 0.6s -> MUST BLOCK!
+        pico2.buffer.clear()
+        q_up = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+        t_g2 = t_g + 1.0
+        for k in range(30):
+            pico2.buffer.append(t_g2 - (29 - k) * 0.02, p_upright, q_up, v_all, "xrobotoolkit_pico")
+        pico2._process_buttons_locked({"toggle_teleop_seq": 3}, t_g2)
+        st2._update_mode_and_safety(t_g2, rd2.sdk_a_imu_quat)
+        assert st2._teleop_paused is True, "Right-A MUST reject frozen cached xrobotoolkit_pico skeleton!"
+
+        # 6c. Live upright PICO with realistic 2 mm human micro-sway -> MUST ALLOW!
+        pico2.buffer.clear()
+        t_g3 = t_g2 + 1.0
+        for k in range(30):
+            pk = p_upright.copy()
+            pk[0, 0] += 0.002 * np.sin(0.2 * k)  # 2 mm natural sway
+            pico2.buffer.append(t_g3 - (29 - k) * 0.02, pk, q_up, v_all, "xrobotoolkit_pico")
+        pico2._process_buttons_locked({"toggle_teleop_seq": 4}, t_g3)
+        st2._update_mode_and_safety(t_g3, rd2.sdk_a_imu_quat)
+        assert st2._teleop_paused is False, "Right-A MUST allow live upright PICO stream!"
+
     print(f"[PASS] test_kinematic_z_and_stance_xy_lag_guards (fk={avg_us:.1f}us, z_stand={z_stand:.3f}m, z_kneel={z_kneel:.3f}m)")
 
 

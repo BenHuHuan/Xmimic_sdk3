@@ -132,6 +132,27 @@ class PoseRingBuffer:
         )
         return order, self._ts[order]
 
+    def recent_motion_span_m(self, window_s: float = 0.45) -> Optional[float]:
+        """Return max abs 3D position change (meters) across all 14 links over the last `window_s`.
+
+        Returns ``None`` if the buffer has fewer than 2 frames or spans less than ``0.7 * window_s``,
+        so freshly started streams are never falsely flagged as frozen.
+        """
+        with self._lock:
+            n = self._size
+            if n < 2:
+                return None
+            order, ts = self._ordered_indices_and_ts_unlocked()
+            t_newest = float(ts[-1])
+            if (t_newest - float(ts[0])) < 0.7 * float(window_s):
+                return None
+            t_target = t_newest - float(window_s)
+            idx_old = int(np.searchsorted(ts, t_target, side="left"))
+            idx_old = max(0, min(idx_old, n - 2))
+            p_old = self._pos[order[idx_old]]
+            p_new = self._pos[order[-1]]
+            return float(np.max(np.abs(p_new - p_old)))
+
     def interpolate_batch(self, query_times: Sequence[float]) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """Interpolate (pos, quat_wxyz) at each timestamp in query_times."""
         qt = np.asarray(query_times, dtype=np.float64)
