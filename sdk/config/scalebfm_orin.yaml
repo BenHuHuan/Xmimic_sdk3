@@ -378,6 +378,14 @@ scalebfm:
   - 10
   zero_lag_prediction: false
   reference_forcing: true
+  kinematic_z_anchoring: true
+  kinematic_z_floor_m: 0.50
+  kinematic_z_max_err_m: 0.30
+  stance_xy_lag_feedback: true
+  stance_xy_lag_max_m: 0.18
+  stance_xy_lag_leak_s: 1.50
+  stance_xy_lag_idle_leak_s: 0.35
+  stance_xy_lag_tilt_freeze_deg: 18.0
   require_fix_entry: true
   start_paused: true
   teleop_blend_min_s: 0.30
@@ -416,5 +424,5 @@ scalebfm:
       filter_min_cutoff: 24.0
       filter_beta: 0.50
       torso_rot_filter_enabled: true
-      torso_rot_min_cutoff: 6.0
-      torso_rot_beta: 0.15
+      torso_rot_min_cutoff: 8.0
+      torso_rot_beta: 0.25
