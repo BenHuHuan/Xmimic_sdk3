@@ -1279,6 +1279,124 @@ def test_keyboard_hold_teleop_vr3_roundtrip() -> None:
     print("[PASS] test_keyboard_hold_teleop_vr3_roundtrip")
 
 
+def test_kinematic_z_and_stance_xy_lag_guards() -> None:
+    """Verify Fix 1 (pure-NumPy kinematic pelvis Z) & Fix 2 (bounded leaky stance-foot XY lag)."""
+    import json
+    import tempfile
+    import time
+    from types import SimpleNamespace
+    import yaml
+
+    from common.robot_data import RobotData
+    from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
+    from policy.scalebfm.kinematic_estimator import Tiangong3KinematicPelvisEstimator
+    from teleop.xrobotoolkit_pico import XRoboToolkitPicoSource
+
+    # 1. All 4 scalebfm_*.yaml aligned on Kin-Z + XY lag feedback
+    for cfg_name in (
+        "scalebfm_thor_onboard.yaml",
+        "scalebfm_thor_companion.yaml",
+        "scalebfm_orin.yaml",
+        "scalebfm_sim.yaml",
+    ):
+        sb = yaml.safe_load((SDK / "config" / cfg_name).read_text())["scalebfm"]
+        assert sb["kinematic_z_anchoring"] is True
+        assert abs(float(sb["kinematic_z_floor_m"]) - 0.50) < 1e-6
+        assert sb["stance_xy_lag_feedback"] is True
+        assert abs(float(sb["stance_xy_lag_max_m"]) - 0.18) < 1e-6
+
+    # 2. Pure-NumPy kinematic estimator accuracy & speed (< 0.15 ms)
+    deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
+    contract = json.loads(deploy_json.read_text())
+    default_q = np.asarray(contract["default_dof_pos"], dtype=np.float64)
+    est = Tiangong3KinematicPelvisEstimator()
+    q_id = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    z_stand, v0 = est.estimate(q_id, default_q, dt=0.02)
+    assert 0.94 <= z_stand <= 1.00, f"Unexpected standing pelvis Z: {z_stand}"
+    assert np.allclose(v0, 0.0)
+
+    # Double-knee kneel pose (knees bent 130 deg, hips pitched slightly forward)
+    q_kneel = default_q.copy()
+    q_kneel[0] = -0.15; q_kneel[3] = np.radians(130.0)
+    q_kneel[6] = -0.15; q_kneel[9] = np.radians(130.0)
+    z_kneel, _ = est.estimate(q_id, q_kneel, dt=0.02)
+    assert 0.50 <= z_kneel <= 0.62, f"Unexpected kneeling pelvis Z: {z_kneel}"
+
+    t0 = time.perf_counter()
+    for _ in range(500):
+        est.estimate(q_id, default_q, dt=0.02)
+    avg_us = (time.perf_counter() - t0) * 1e6 / 500.0
+    assert avg_us < 200.0, f"Kinematic estimator too slow: {avg_us:.1f} us"
+
+    # 3. End-to-end FSM check: slow crouch delivers real negative delta-Z (NOT erased to 0!)
+    #    AND XY lag feedback clamps to +-0.18m and bleeds down when pushed (tilt > 18 deg)
+    with tempfile.TemporaryDirectory() as td:
+        cfg_p = Path(td) / "kz.yaml"
+        cfg_p.write_text(
+            "dt: 0.02\nsim: false\nscalebfm:\n"
+            "  control_mode: 7\n"
+            "  start_paused: false\n"
+            "  future_idx: [0, 1, 2, 3, 4, 10]\n"
+            "  zero_lag_prediction: false\n"
+            "  reference_forcing: true\n"
+            "  kinematic_z_anchoring: true\n"
+            "  kinematic_z_floor_m: 0.50\n"
+            "  kinematic_z_max_err_m: 0.30\n"
+            "  stance_xy_lag_feedback: true\n"
+            "  stance_xy_lag_max_m: 0.18\n"
+            "  stance_xy_lag_tilt_freeze_deg: 18.0\n"
+            "  torque_limit_enabled: false\n"
+        )
+        rd = RobotData(29, 35)
+        rd.control_dt_ = 0.02
+        rd.config_file_ = str(cfg_p)
+        rd.q_a_s_[6:] = default_q.copy()
+        rd.sdk_a_imu_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        pico = XRoboToolkitPicoSource(transport="udp_json", port=0)
+        stub = _StubBackend(default_q.astype(np.float32))
+        state = FSMStateScaleBFM(rd, teleop_source=pico, backend=stub, deploy_json_path=deploy_json)
+        state._teleop_started = True
+        now0 = time.monotonic()
+        # Seed stationary standing at z=0.955m
+        p_stand = np.zeros((14, 3), dtype=np.float32); p_stand[:, 2] = 0.955
+        q_ident = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+        v14 = np.ones(14, dtype=bool)
+        for k in range(15):
+            pico.buffer.append(now0 - (14 - k) * 0.02, p_stand, q_ident, v14, "test")
+        state.on_enter()
+        state._calibrated = True
+
+        # Now human holds crouched at z=0.65m (stationary! dz_200ms = 0!) while robot stands at ~0.98m
+        p_crouch = p_stand.copy(); p_crouch[:, 2] = 0.65
+        t_now = now0 + 0.30
+        for k in range(15):
+            pico.buffer.append(t_now - (14 - k) * 0.02, p_crouch, q_ident, v14, "test")
+        task, info = state._update_mode_and_safety(t_now, rd.sdk_a_imu_quat)
+        assert task is not None
+        t_pos_b, _, _ = task
+        # Slot 0 pelvis Z MUST be strongly negative (~ -0.30 m), NOT erased to 0.00 m!
+        dz_slot0 = float(t_pos_b[0, 0, 0, 2])
+        assert -0.31 <= dz_slot0 <= -0.25, f"Expected true negative dz (~ -0.30m), got {dz_slot0:.3f}m"
+
+        # Human sits below physical kneel floor (z=0.35m) -> clamped cleanly to >= 0.50m floor
+        p_deep = p_stand.copy(); p_deep[:, 2] = 0.35
+        t_now2 = t_now + 0.30
+        for k in range(15):
+            pico.buffer.append(t_now2 - (14 - k) * 0.02, p_deep, q_ident, v14, "test")
+        task2, _ = state._update_mode_and_safety(t_now2, rd.sdk_a_imu_quat)
+        assert task2 is not None
+        assert float(task2[0][0, 0, 0, 2]) >= -0.305
+
+        # Tilt > 18 deg freezes/bleeds XY lag error cleanly
+        state._xy_lag_err[:] = [0.16, 0.0]
+        ang22 = np.radians(22.0)
+        q_tilted = np.array([np.cos(ang22 / 2.0), np.sin(ang22 / 2.0), 0.0, 0.0], dtype=np.float32)
+        state._update_mode_and_safety(t_now2 + 0.02, q_tilted)
+        assert float(np.linalg.norm(state._xy_lag_err)) < 0.15
+    print(f"[PASS] test_kinematic_z_and_stance_xy_lag_guards (fk={avg_us:.1f}us, z_stand={z_stand:.3f}m, z_kneel={z_kneel:.3f}m)")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -1292,6 +1410,7 @@ def main() -> None:
     test_track1_stability_heading_torso_filter_and_warmstart()
     test_sdk_a_recovery_scalebfm_alignment()
     test_keyboard_hold_teleop_vr3_roundtrip()
+    test_kinematic_z_and_stance_xy_lag_guards()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 

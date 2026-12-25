@@ -43,6 +43,7 @@ from teleop.retarget_mink_ik import MinkIKRetargeter, is_mink_ik_available
 from teleop.xrobotoolkit_pico import XRoboToolkitPicoSource
 
 from .backend import ScaleBfmInferenceBackend
+from .kinematic_estimator import Tiangong3KinematicPelvisEstimator
 
 
 def _quat_mul_wxyz(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
@@ -236,6 +237,19 @@ class FSMStateScaleBFM(FSMState):
         self.extrapolate_vel_deadzone_mps = float(self.settings.get("extrapolate_vel_deadzone_mps", 0.04))
         self.extrapolate_vel_max_mps = float(self.settings.get("extrapolate_vel_max_mps", 1.20))
         self.reference_forcing = bool(self.settings.get("reference_forcing", True))
+        # Fix 1: Drift-free pure-NumPy kinematic robot pelvis Z anchoring (restores true vertical
+        # tracking error `ref_z - robot_z` during slow crouching / single- & double-knee kneeling).
+        self.kinematic_z_anchoring = bool(self.settings.get("kinematic_z_anchoring", True))
+        self.kinematic_z_floor_m = float(self.settings.get("kinematic_z_floor_m", 0.50))
+        self.kinematic_z_max_err_m = float(self.settings.get("kinematic_z_max_err_m", 0.30))
+        # Fix 2: Bounded leaky stance-foot XY lag feedback (closes the loop on small/slow human
+        # steps while decaying cleanly to zero when stationary or tilted during push recovery).
+        self.stance_xy_lag_feedback = bool(self.settings.get("stance_xy_lag_feedback", True))
+        self.stance_xy_lag_max_m = float(self.settings.get("stance_xy_lag_max_m", 0.18))
+        self.stance_xy_lag_leak_s = float(self.settings.get("stance_xy_lag_leak_s", 1.50))
+        self.stance_xy_lag_idle_leak_s = float(self.settings.get("stance_xy_lag_idle_leak_s", 0.35))
+        self.stance_xy_lag_idle_vel_mps = float(self.settings.get("stance_xy_lag_idle_vel_mps", 0.06))
+        self.stance_xy_lag_tilt_freeze_deg = float(self.settings.get("stance_xy_lag_tilt_freeze_deg", 18.0))
 
         # Control mode & L1/L2/L3 safety parameters
         req_mode = int(self.settings.get("control_mode", 7))  # Default 7 = WholeBody-14 (PICO + 2 ankle trackers full skeleton)
@@ -327,6 +341,10 @@ class FSMStateScaleBFM(FSMState):
         self._prev_human_yaw: Optional[float] = None
         self._warm_start_q = self.default_dof_pos.copy()
         self._warm_start_elapsed_s: float = 0.0
+        self._kin_est = Tiangong3KinematicPelvisEstimator()
+        self._last_kin_pelvis_z: float = 0.955
+        self._xy_lag_err = np.zeros(2, dtype=np.float64)
+        self._prev_ref_xy: Optional[np.ndarray] = None
         self._last_ref_pelvis_z: float = 1.0
         self._last_valid_pos_b: Optional[np.ndarray] = None
         self._last_valid_rot_b: Optional[np.ndarray] = None
@@ -457,6 +475,9 @@ class FSMStateScaleBFM(FSMState):
         self._pos_offset = ref_pelvis_pos.astype(np.float32)
         self._quat_offset = _yaw_to_quat_wxyz(robot_yaw - human_yaw)
         self._prev_human_yaw = float(human_yaw)
+        self._kin_est.reset()
+        self._xy_lag_err.fill(0.0)
+        self._prev_ref_xy = None
         self._calibrated = True
         return True
 
@@ -555,6 +576,10 @@ class FSMStateScaleBFM(FSMState):
         self._filtered_target = init_pose.copy()
         self._warm_start_q = init_pose.copy()
         self._warm_start_elapsed_s = 0.0
+        self._kin_est.reset()
+        self._last_kin_pelvis_z = 0.955
+        self._xy_lag_err.fill(0.0)
+        self._prev_ref_xy = None
         self.output_raw.fill(0.0)
         self.target = init_pose.astype(np.float32)
         self.robot_data_.joint_kp_s_[:] = self.kp
@@ -661,6 +686,9 @@ class FSMStateScaleBFM(FSMState):
         """Start smooth SE(3) cosine+SLERP return to the canonical upright STANDBY pose."""
         self._teleop_paused = True
         self._degraded_l2 = False
+        self._kin_est.reset()
+        self._xy_lag_err.fill(0.0)
+        self._prev_ref_xy = None
         self._blend_mode = "exit_standby"
         self._blend_elapsed_s = 0.0
         self._blend_start_pos_h = self._last_sent_pos_h.copy()
@@ -821,6 +849,8 @@ class FSMStateScaleBFM(FSMState):
         # L2: Short stream drop (>300ms) -> freeze last valid target safely
         if not h.connected or h.frame_age_s > self.l2_freeze_timeout_s:
             self._degraded_l2 = True
+            self._xy_lag_err.fill(0.0)
+            self._prev_ref_xy = None
             if self._last_valid_pos_b is not None and self._last_valid_rot_b is not None and self._last_valid_toff is not None:
                 # Hold stationary pose (repeat frame 0 across all 6 future slots so velocity target -> 0)
                 frozen_pos = np.repeat(self._last_valid_pos_b[:, 0:1, :, :], len(self.future_idx), axis=1)
@@ -916,8 +946,60 @@ class FSMStateScaleBFM(FSMState):
                 pos_aligned[-1, :, :2] += v_xy[None, :] * float(dt_ext)
                 eff_toff_k[-1, 0] = float(self.extrapolate_horizon_s)
 
-        # reference_forcing=True: anchor robot root_pos to current reference pelvis pos_aligned[0, 0]
-        root_pos_ref = pos_aligned[0, 0] if self.reference_forcing else np.zeros(3, dtype=np.float32)
+        # Estimate live drift-free robot pelvis height Z & stance-foot horizontal velocity
+        qa_now = np.asarray(self.robot_data_.q_a_s_[6:], dtype=np.float64)
+        pel_z_est, v_rob_xy = self._kin_est.estimate(robot_q, qa_now, dt=float(self.policy_dt))
+        self._last_kin_pelvis_z = float(pel_z_est)
+
+        # Anchor root_pos_ref:
+        #   - XY: reference_forcing + optional bounded leaky stance-foot lag feedback `e_xy`
+        #         (closes the loop on small/slow human steps without unbounded drift)
+        #   - Z:  drift-free kinematic robot pelvis height `pel_z_est` (restores true vertical
+        #         tracking error `ref_z - robot_z` so slow squats/kneels respond immediately!)
+        root_pos_ref = pos_aligned[0, 0].copy() if self.reference_forcing else np.zeros(3, dtype=np.float32)
+        if self.reference_forcing and self.kinematic_z_anchoring and self._calibrated:
+            raw_ref_z = float(pos_aligned[0, 0, 2])
+            if raw_ref_z < self.kinematic_z_floor_m:
+                pos_aligned = pos_aligned.copy()
+                pos_aligned[:, :, 2] += float(self.kinematic_z_floor_m - raw_ref_z)
+            ref_z_eff = max(raw_ref_z, self.kinematic_z_floor_m)
+            if 0.30 <= pel_z_est <= 1.15:
+                root_pos_ref[2] = float(
+                    np.clip(
+                        pel_z_est,
+                        ref_z_eff - self.kinematic_z_max_err_m,
+                        ref_z_eff + self.kinematic_z_max_err_m,
+                    )
+                )
+
+        if self.reference_forcing and self.stance_xy_lag_feedback and self._calibrated:
+            cur_ref_xy = pos_aligned[0, 0, :2].astype(np.float64)
+            if self._blend_mode is not None:
+                self._xy_lag_err.fill(0.0)
+            elif self._prev_ref_xy is not None:
+                dt_p = max(float(self.policy_dt), 1e-3)
+                v_hum_xy = (cur_ref_xy - self._prev_ref_xy) / dt_p
+                hum_spd = float(np.linalg.norm(v_hum_xy))
+                if tilt_deg > self.stance_xy_lag_tilt_freeze_deg:
+                    # Freeze & rapidly bleed lag during external shoves so it never fights push recovery
+                    self._xy_lag_err *= math.exp(-dt_p / 0.15)
+                else:
+                    tau_eff = (
+                        self.stance_xy_lag_leak_s
+                        if hum_spd > self.stance_xy_lag_idle_vel_mps
+                        else self.stance_xy_lag_idle_leak_s
+                    )
+                    self._xy_lag_err = (
+                        self._xy_lag_err * math.exp(-dt_p / max(tau_eff, 0.05))
+                        + (v_hum_xy - v_rob_xy) * dt_p
+                    )
+                    en = float(np.linalg.norm(self._xy_lag_err))
+                    if en > self.stance_xy_lag_max_m and en > 1e-8:
+                        self._xy_lag_err *= self.stance_xy_lag_max_m / en
+            self._prev_ref_xy = cur_ref_xy
+            root_pos_ref[0] -= float(self._xy_lag_err[0])
+            root_pos_ref[1] -= float(self._xy_lag_err[1])
+
         q_robot_inv = _quat_conj_wxyz(robot_q)[None, None, :]
         t_pos_b = _quat_apply_wxyz(q_robot_inv, pos_aligned - root_pos_ref[None, None, :])[None].astype(np.float32)
         t_rot_b = _quat_mul_wxyz(q_robot_inv, quat_aligned)[None].astype(np.float32)
@@ -960,6 +1042,8 @@ class FSMStateScaleBFM(FSMState):
             "tilt_deg": tilt_deg,
             "effective_tilt_limit_deg": eff_tilt_limit,
             "ref_pelvis_z": self._last_ref_pelvis_z,
+            "kin_pelvis_z": self._last_kin_pelvis_z,
+            "xy_lag_m": float(np.linalg.norm(self._xy_lag_err)),
             "retarget_ms": h.retarget_ms,
             "blend_mode": blend_tag,
             "blend_u": blend_u,
