@@ -375,8 +375,8 @@ scalebfm:
   - 2
   - 3
   - 4
-  - 5
-  zero_lag_prediction: true
+  - 10
+  zero_lag_prediction: false
   reference_forcing: true
   require_fix_entry: true
   start_paused: true
