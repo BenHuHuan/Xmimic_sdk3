@@ -190,10 +190,12 @@ class PoseRingBuffer:
             dtype=np.float64,
         )
         # Dynamic last-frame clamp matching ScaleBridge motion_tracking_xsens.py L74-78
+        # Also safe for duplicate/short-horizon profiles like [0,1,1,2,3,4] or [0,0,1,1,2,3].
         if len(fidx) >= 2:
             last_q = min(float(query_times[-1]), latest_t)
             last_off = int(np.floor((last_q - query_times[0]) / policy_dt + 1e-6))
-            last_off = int(np.clip(last_off, fidx[-2] + 1, max_offset))
+            min_last_off = min(fidx[-2] + 1, max_offset)
+            last_off = int(np.clip(last_off, min_last_off, max_offset))
             query_times[-1] = query_times[0] + last_off * policy_dt
             eff_offsets = fidx[:-1] + [last_off]
         else:

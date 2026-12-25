@@ -1394,6 +1394,91 @@ def test_kinematic_z_and_stance_xy_lag_guards() -> None:
         q_tilted = np.array([np.cos(ang22 / 2.0), np.sin(ang22 / 2.0), 0.0, 0.0], dtype=np.float32)
         state._update_mode_and_safety(t_now2 + 0.02, q_tilted)
         assert float(np.linalg.norm(state._xy_lag_err)) < 0.15
+
+        # Far-from-origin heading-slip bleed must NOT create lever-arm fake XY lag velocity
+        state._xy_lag_err.fill(0.0)
+        state._prev_ref_xy = None
+        state._quat_offset = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        p_far = p_stand.copy()
+        p_far[:, 0] = 5.0  # standing still 5m away from calibration origin
+        t_far = t_now2 + 0.30
+        for k in range(15):
+            pico.buffer.append(t_far - (14 - k) * 0.02, p_far, q_ident, v14, "test")
+        # Robot yaw rotated 20 deg -> heading_slip_bleed rotates _quat_offset while human stands still
+        ang20 = np.radians(20.0)
+        q_yaw20 = np.array([np.cos(ang20 / 2.0), 0.0, 0.0, np.sin(ang20 / 2.0)], dtype=np.float32)
+        state._update_mode_and_safety(t_far, q_yaw20)
+        state._update_mode_and_safety(t_far + 0.02, q_yaw20)
+        assert float(np.linalg.norm(state._xy_lag_err)) < 1e-4, (
+            f"Heading bleed lever-arm artifact detected: xy_lag={state._xy_lag_err}"
+        )
+
+        # MAJOR-1 regression: recovering from L2 Wi-Fi freeze must trigger smooth SE(3) enter_live blend
+        state._blend_mode = None
+        state._update_mode_and_safety(t_far + 0.60, q_id)  # >0.35s L2 freeze
+        assert state._degraded_l2 is True
+        p_jumped = p_far.copy(); p_jumped[:, 2] = 0.65  # operator squatted during L2 dropout
+        t_rec = t_far + 0.80
+        for k in range(15):
+            pico.buffer.append(t_rec - (14 - k) * 0.02, p_jumped, q_ident, v14, "test")
+        task_rec, info_rec = state._update_mode_and_safety(t_rec, q_id)
+        assert task_rec is not None
+        assert state._degraded_l2 is False
+        assert info_rec.get("blend_mode") == "enter_live", f"L2 recovery must blend smoothly, got {info_rec}"
+        assert info_rec.get("blend_u", 1.0) < 0.05, f"First L2 recovery tick should start at u~0, got {info_rec}"
+
+    # 4. Kinematic estimator edge cases: NaN safety, single-knee kneel, stance-switch zero-spike
+    est_edge = Tiangong3KinematicPelvisEstimator()
+    z_nan, v_nan = est_edge.estimate(np.array([np.nan, 0.0, 0.0, 0.0]), default_q, dt=0.02)
+    assert abs(z_nan - 0.955) < 1e-6 and np.allclose(v_nan, 0.0)
+    q_bad = default_q.copy(); q_bad[3] = np.nan
+    z_nan2, v_nan2 = est_edge.estimate(q_id, q_bad, dt=0.02)
+    assert abs(z_nan2 - 0.955) < 1e-6 and np.allclose(v_nan2, 0.0)
+    # Single-knee kneel (right knee 130 deg on ground, left thigh horizontal & shin vertical)
+    q_sk = default_q.copy()
+    q_sk[0] = -1.45; q_sk[3] = 1.45
+    q_sk[6] = -0.10; q_sk[9] = np.radians(130.0)
+    z_sk, v_sk = est_edge.estimate(q_id, q_sk, dt=0.02)
+    assert 0.55 <= z_sk <= 0.74 and np.isfinite(v_sk).all(), f"Unexpected single-knee Z: {z_sk}"
+    # Stance-foot switch (left lower -> right lower) must NOT spike velocity
+    q_l_low = default_q.copy(); q_l_low[9] = 0.60  # right leg bent -> left stance
+    q_r_low = default_q.copy(); q_r_low[3] = 0.60  # left leg bent -> right stance
+    est_edge.reset()
+    est_edge.estimate(q_id, q_l_low, dt=0.02)
+    _, v_switch = est_edge.estimate(q_id, q_r_low, dt=0.02)
+    assert np.allclose(v_switch, 0.0), f"Stance switch must yield 0 vel, got {v_switch}"
+
+    # 5. Short-horizon causal ring-buffer readiness (v13 profiles: 100ms, 80ms, 60ms + degenerate [0,0])
+    from teleop.pose_ring_buffer import PoseRingBuffer
+
+    buf = PoseRingBuffer(max_frames=32)
+    p_base = np.zeros((14, 3), dtype=np.float32)
+    q_base = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+    v_all = np.ones(14, dtype=bool)
+    t0_buf = 100.0
+    for k in range(20):
+        pk = p_base.copy()
+        pk[:, 0] = 0.02 * k  # 1.0 m/s ramp
+        buf.append(t0_buf + k * 0.02, pk, q_base, v_all, "test")
+    t_query = t0_buf + 19 * 0.02
+    for fidx, exp_toff in (
+        ([0, 1, 2, 3, 4, 10], [0.00, 0.02, 0.04, 0.06, 0.08, 0.20]),
+        ([0, 1, 2, 3, 4, 5],  [0.00, 0.02, 0.04, 0.06, 0.08, 0.10]),
+        ([0, 1, 1, 2, 3, 4],  [0.00, 0.02, 0.02, 0.04, 0.06, 0.08]),
+        ([0, 0, 1, 1, 2, 3],  [0.00, 0.00, 0.02, 0.02, 0.04, 0.06]),
+        ([0, 0, 0, 0, 0, 0],  [0.00, 0.00, 0.00, 0.00, 0.00, 0.00]),
+    ):
+        res = buf.query_causal_future(fidx, policy_dt=0.02, now_mono=t_query)
+        assert res is not None
+        pk_out, qk_out, toff_out, _, _ = res
+        assert pk_out.shape == (6, 14, 3) and qk_out.shape == (6, 14, 4)
+        assert np.allclose(toff_out[:, 0], exp_toff, atol=1e-5), (
+            f"future_idx={fidx}: got {toff_out[:, 0].tolist()}, expected {exp_toff}"
+        )
+        # Verify monotonic X progression matching exact timestamps (1.0 m/s -> dx == dt)
+        dx = pk_out[:, 0, 0] - pk_out[0, 0, 0]
+        assert np.allclose(dx, exp_toff, atol=1e-4), f"future_idx={fidx}: dx={dx.tolist()} != {exp_toff}"
+
     print(f"[PASS] test_kinematic_z_and_stance_xy_lag_guards (fk={avg_us:.1f}us, z_stand={z_stand:.3f}m, z_kneel={z_kneel:.3f}m)")
 
 
