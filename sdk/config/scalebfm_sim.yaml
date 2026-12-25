@@ -370,7 +370,7 @@ scalebfm:
   zero_lag_prediction: false
   reference_forcing: true
   kinematic_z_anchoring: true
-  kinematic_z_floor_m: 0.50
+  kinematic_z_floor_m: 0.45
   kinematic_z_max_err_m: 0.30
   stance_xy_lag_feedback: true
   stance_xy_lag_max_m: 0.18
