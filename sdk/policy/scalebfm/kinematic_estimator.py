@@ -151,6 +151,13 @@ class Tiangong3KinematicPelvisEstimator:
         stance_id, stance_vec, min_rel_z = min(candidates, key=lambda c: c[2])
         pelvis_z_m = float(np.clip(-min_rel_z, 0.25, 1.15))
 
+        # 3 mm stance-ID hysteresis prevents micro-jitter foot toggling during double-support
+        # weight shifts while still zeroing velocity spikes on genuine swing-foot touchdowns.
+        if 0 <= self._prev_stance_id < 4:
+            prev_c = candidates[self._prev_stance_id]
+            if prev_c[2] <= min_rel_z + 0.003:
+                stance_id, stance_vec = prev_c[0], prev_c[1]
+
         v_xy = np.zeros(2, dtype=np.float64)
         if self._prev_stance_vec_w is not None and stance_id == self._prev_stance_id and dt > 1e-4:
             # Fixed stance contact on floor => d(p_pelvis)/dt = -d(p_contact - p_pelvis)/dt

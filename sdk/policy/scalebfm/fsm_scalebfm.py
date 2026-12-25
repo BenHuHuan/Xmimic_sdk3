@@ -849,6 +849,7 @@ class FSMStateScaleBFM(FSMState):
         # L2: Short stream drop (>300ms) -> freeze last valid target safely
         if not h.connected or h.frame_age_s > self.l2_freeze_timeout_s:
             self._degraded_l2 = True
+            self._kin_est.reset()
             self._xy_lag_err.fill(0.0)
             self._prev_ref_xy = None
             if self._last_valid_pos_b is not None and self._last_valid_rot_b is not None and self._last_valid_toff is not None:
@@ -858,7 +859,18 @@ class FSMStateScaleBFM(FSMState):
                 return (frozen_pos, frozen_rot, self._last_valid_toff), {"l2_frozen": True, "age_s": h.frame_age_s}
             return None, {"l2_waiting": True, "age_s": h.frame_age_s}
 
+        was_l2 = self._degraded_l2
         self._degraded_l2 = False
+        if was_l2 and self._last_valid_pos_b is not None:
+            # Smoothly SE(3) cosine+SLERP blend back into live PICO after a Wi-Fi freeze
+            # instead of jumping instantaneously (critical with kinematic_z_anchoring).
+            self._blend_mode = "enter_live"
+            self._blend_elapsed_s = 0.0
+            self._blend_duration_s = self.teleop_blend_min_s
+            self._blend_duration_locked = False
+            self._blend_start_pos_h = self._last_sent_pos_h.copy()
+            self._blend_start_rot_h = self._last_sent_rot_h.copy()
+            self._blend_start_pelvis_z = float(self._last_ref_pelvis_z)
 
         if not self._calibrated:
             self._calibrate_alignment(robot_q)
@@ -919,16 +931,19 @@ class FSMStateScaleBFM(FSMState):
         pos_aligned = _quat_apply_wxyz(q_off, pos_w_k - self._pos_offset[None, None, :])
         quat_aligned = _quat_mul_wxyz(q_off, quat_w_k)
 
+        q_align_eff = self._quat_offset
         if self.heading_max_yaw_err_deg > 0.0:
             aligned_yaw = _heading_yaw_from_quat_wxyz(quat_aligned[0, 0])
             yaw_err = ((aligned_yaw - robot_yaw_now + math.pi) % (2.0 * math.pi)) - math.pi
             max_err = math.radians(self.heading_max_yaw_err_deg)
             if abs(yaw_err) > max_err:
                 trim_yaw = math.copysign(max_err, yaw_err) - yaw_err
-                q_trim = _yaw_to_quat_wxyz(trim_yaw)[None, None, :]
+                q_trim_1 = _yaw_to_quat_wxyz(trim_yaw)
+                q_trim = q_trim_1[None, None, :]
                 pel0 = pos_aligned[0:1, 0:1, :]
                 pos_aligned = pel0 + _quat_apply_wxyz(q_trim, pos_aligned - pel0)
                 quat_aligned = _quat_mul_wxyz(q_trim, quat_aligned)
+                q_align_eff = _quat_mul_wxyz(q_trim_1, self._quat_offset)
 
         # Causal-mode optional slot -1 extrapolation (zero_lag_prediction already covers full future_idx)
         eff_toff_k = toff_k.copy()
@@ -948,7 +963,11 @@ class FSMStateScaleBFM(FSMState):
 
         # Estimate live drift-free robot pelvis height Z & stance-foot horizontal velocity
         qa_now = np.asarray(self.robot_data_.q_a_s_[6:], dtype=np.float64)
-        pel_z_est, v_rob_xy = self._kin_est.estimate(robot_q, qa_now, dt=float(self.policy_dt))
+        if qa_now.size >= 12:
+            pel_z_est, v_rob_xy = self._kin_est.estimate(robot_q, qa_now, dt=float(self.policy_dt))
+        else:
+            self._kin_est.reset()
+            pel_z_est, v_rob_xy = 0.955, np.zeros(2, dtype=np.float64)
         self._last_kin_pelvis_z = float(pel_z_est)
 
         # Anchor root_pos_ref:
@@ -971,14 +990,22 @@ class FSMStateScaleBFM(FSMState):
                         ref_z_eff + self.kinematic_z_max_err_m,
                     )
                 )
+            else:
+                root_pos_ref[2] = float(ref_z_eff)
 
         if self.reference_forcing and self.stance_xy_lag_feedback and self._calibrated:
-            cur_ref_xy = pos_aligned[0, 0, :2].astype(np.float64)
+            # Differentiate in raw PICO world XY and rotate by effective heading alignment
+            # so slow heading-slip bleed never creates a fake lever-arm velocity far from origin!
+            cur_ref_w_xy = pos_w_k[0, 0, :2].astype(np.float64)
             if self._blend_mode is not None:
                 self._xy_lag_err.fill(0.0)
             elif self._prev_ref_xy is not None:
                 dt_p = max(float(self.policy_dt), 1e-3)
-                v_hum_xy = (cur_ref_xy - self._prev_ref_xy) / dt_p
+                d_w = np.array(
+                    [cur_ref_w_xy[0] - self._prev_ref_xy[0], cur_ref_w_xy[1] - self._prev_ref_xy[1], 0.0],
+                    dtype=np.float32,
+                )
+                v_hum_xy = _quat_apply_wxyz(q_align_eff, d_w)[:2].astype(np.float64) / dt_p
                 hum_spd = float(np.linalg.norm(v_hum_xy))
                 if tilt_deg > self.stance_xy_lag_tilt_freeze_deg:
                     # Freeze & rapidly bleed lag during external shoves so it never fights push recovery
@@ -996,7 +1023,7 @@ class FSMStateScaleBFM(FSMState):
                     en = float(np.linalg.norm(self._xy_lag_err))
                     if en > self.stance_xy_lag_max_m and en > 1e-8:
                         self._xy_lag_err *= self.stance_xy_lag_max_m / en
-            self._prev_ref_xy = cur_ref_xy
+            self._prev_ref_xy = cur_ref_w_xy
             root_pos_ref[0] -= float(self._xy_lag_err[0])
             root_pos_ref[1] -= float(self._xy_lag_err[1])
 
