@@ -1301,7 +1301,7 @@ def test_kinematic_z_and_stance_xy_lag_guards() -> None:
     ):
         sb = yaml.safe_load((SDK / "config" / cfg_name).read_text())["scalebfm"]
         assert sb["kinematic_z_anchoring"] is True
-        assert abs(float(sb["kinematic_z_floor_m"]) - 0.50) < 1e-6
+        assert abs(float(sb["kinematic_z_floor_m"]) - 0.45) < 1e-6
         assert sb["stance_xy_lag_feedback"] is True
         assert abs(float(sb["stance_xy_lag_max_m"]) - 0.18) < 1e-6
 
