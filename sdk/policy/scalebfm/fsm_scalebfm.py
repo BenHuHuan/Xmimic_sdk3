@@ -297,6 +297,11 @@ class FSMStateScaleBFM(FSMState):
         self.teleop_blend_rot_speed_dps = float(self.settings.get("teleop_blend_rot_speed_dps", 100.0))
         self.toggle_debounce_s = max(float(self.settings.get("toggle_debounce_s", 0.30)), 0.0)
         self.right_a_max_frame_age_s = max(float(self.settings.get("right_a_max_frame_age_s", 1.50)), self.l2_freeze_timeout_s)
+        # Right-A LIVE entry safety gates (prevent blending into frozen/stale or contorted PICO frames)
+        self.right_a_max_entry_tilt_deg = float(self.settings.get("right_a_max_entry_tilt_deg", 35.0))
+        self.right_a_reject_frozen_skeleton = bool(self.settings.get("right_a_reject_frozen_skeleton", True))
+        self.right_a_frozen_window_s = float(self.settings.get("right_a_frozen_window_s", 0.45))
+        self.right_a_frozen_min_delta_m = float(self.settings.get("right_a_frozen_min_delta_m", 1e-4))
 
         # Backend (TensorRT .engine -> ORT TRT/CUDA/CPU)
         if backend is not None:
@@ -729,15 +734,54 @@ class FSMStateScaleBFM(FSMState):
         if btns.get("toggle_teleop") and (now_mono - self._last_toggle_mono) >= self.toggle_debounce_s:
             if self._teleop_paused:
                 h_check = self.teleop.health(now_mono=now_mono)
+                latest_f = self.teleop.latest_frame()
                 has_usable_frame = (
-                    self.teleop.latest_frame() is not None
+                    latest_f is not None
                     and h_check.frame_age_s <= self.right_a_max_frame_age_s
                 )
+                entry_reject_reason: Optional[str] = None
                 if not has_usable_frame:
-                    _console_notice(
-                        f"[ScaleBFM] Right A ignored: no fresh PICO stream (age={h_check.frame_age_s:.2f}s > "
+                    entry_reject_reason = (
+                        f"no fresh PICO stream (age={h_check.frame_age_s:.2f}s > "
                         f"{self.right_a_max_frame_age_s:.1f}s). Ensure PICO App 'Send' is ON and "
-                        "'Switch w/ A Button' is UNCHECKED; staying in upright STANDBY."
+                        "'Switch w/ A Button' is UNCHECKED"
+                    )
+                else:
+                    assert latest_f is not None
+                    # Gate 1: Reject severely tilted / bent-over / inverted PICO poses before LIVE entry
+                    pel_tilt = _tilt_deg_from_quat_wxyz(latest_f.body_quat_wxyz[0])
+                    tor_tilt = _tilt_deg_from_quat_wxyz(latest_f.body_quat_wxyz[7])
+                    tor_dz = float(latest_f.body_pos_w[7, 2] - latest_f.body_pos_w[0, 2])
+                    if pel_tilt > self.right_a_max_entry_tilt_deg or tor_tilt > (self.right_a_max_entry_tilt_deg + 10.0):
+                        entry_reject_reason = (
+                            f"operator PICO pose NOT upright (pelvis_tilt={pel_tilt:.1f}deg, "
+                            f"torso_tilt={tor_tilt:.1f}deg > limit {self.right_a_max_entry_tilt_deg:.0f}deg). "
+                            "Stand upright and verify PICO Body Tracking is active"
+                        )
+                    elif bool(latest_f.valid_mask[7]) and tor_dz < 0.05:
+                        entry_reject_reason = (
+                            f"abnormal PICO torso height (torso_z - pelvis_z = {tor_dz*100:.1f}cm < 5cm). "
+                            "Restart PICO Body Tracking / ~/start_pico.sh"
+                        )
+                    # Gate 2: Reject frozen cached PICO skeleton (e.g. RoboticsServiceProcess repeating old frame)
+                    elif (
+                        self.right_a_reject_frozen_skeleton
+                        and latest_f.source_name == "xrobotoolkit_pico"
+                        and bool(latest_f.valid_mask[3] and latest_f.valid_mask[6])
+                        and hasattr(self.teleop, "buffer")
+                        and hasattr(self.teleop.buffer, "recent_motion_span_m")
+                    ):
+                        span_m = self.teleop.buffer.recent_motion_span_m(self.right_a_frozen_window_s)
+                        if span_m is not None and span_m < self.right_a_frozen_min_delta_m:
+                            entry_reject_reason = (
+                                f"PICO 24-joint body skeleton is FROZEN (max_delta={span_m*1000:.3f}mm over "
+                                f"{self.right_a_frozen_window_s:.2f}s). Check PICO App Body Tracking 'Send' "
+                                "or restart ~/start_pico.sh on node1"
+                            )
+
+                if entry_reject_reason is not None:
+                    _console_notice(
+                        f"[ScaleBFM] Right A BLOCKED ({entry_reject_reason}); staying safely in upright STANDBY."
                     )
                 else:
                     self._last_toggle_mono = now_mono
