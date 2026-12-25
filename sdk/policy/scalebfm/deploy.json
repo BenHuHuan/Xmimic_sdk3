@@ -2,12 +2,12 @@
   "format": "scalebfm_tiangong3_deploy_v1",
   "robot_name": "tiangong3_v2_29_head_fixed",
   "model_size": "xxxl_6l",
-  "checkpoint_path": "tiangong3_bfm_xxxl6l_v12_sim2real_robust_from33250_1gpu/model_34500.pt",
-  "checkpoint_iter": 34500,
-  "checkpoint_sha256": "1beaca5cb611f33bbe17bd2b5d6f052519852866fd3302b8b32d74e85fbe49aa",
+  "checkpoint_path": "/data/Huan/scalebfm_tiangong3/logs/tiangong3_bfm_xxxl6l_v13_responsive_causal_from34500_1gpu/model_36000.pt",
+  "checkpoint_iter": 36000,
+  "checkpoint_sha256": "5ba4fe462eabfd379292915d689b245e3f45350f913c85e78ba5a5a651997104",
   "onnx_file": "policy.onnx",
   "onnx_opset": 17,
-  "onnx_sha256": "15e29ddd76d2510e199daeea712f6a1a720959cd6ff534f3789438b264defc73",
+  "onnx_sha256": "5c83ce444c6d07caf094e99d10235b46cc4aafcecabced7a93ff5b676dc7ec42",
   "input_names": [
     "root_quat_buffer",
     "base_ang_vel_buffer",
@@ -32,15 +32,15 @@
     2,
     3,
     4,
-    10
+    5
   ],
   "low_latency_future_idx": [
     0,
     1,
+    1,
     2,
     3,
-    4,
-    5
+    4
   ],
   "anchor_body_name": "pelvis",
   "imu_frame_note": "sdk_a_scene.xml imu_waist_link is rigidly attached to pelvis (before waist joints); matches Xmimic_sdk3 pelvis IMU directly.",
@@ -390,10 +390,10 @@
   "verification": {
     "fk_pos_max_err_m": 1.73056939223315e-07,
     "fk_quat_max_err": 2.062359898413746e-07,
-    "ort_8mode_max_abs_diff": 1.430511474609375e-06
+    "ort_8mode_max_abs_diff": 1.9073486328125e-06
   },
-  "release_tag": "v12_sim2real_robust_34500",
-  "training_preset": "v12_sim2real_robust",
+  "release_tag": "v13_responsive_causal_36000",
+  "training_preset": "v13_responsive_causal",
   "benchmark_500hz_34cases": {
     "strict_70deg_pass": "34/34 (100% GRAND SLAM vs v10_32500 31/34; +3 kneel latency cases)",
     "orig18_pass": "18/18",
@@ -406,77 +406,41 @@
     "pelvis_torso_self_collision": "0.00% across all 6 audit cases",
     "waist_hf4_chatter_rms": "0.25-0.35 deg, 0.0% torque saturation"
   },
-  "benchmark_5pillars_500hz": {
-    "baseline": "v11_power_safe_33250",
-    "open_loop_push_ankle_delta_deg": {
-      "v11": -4.7,
-      "v12": -10.1
+  "benchmark_v13_500hz_96cases": {
+    "total_cases": 96,
+    "falls": 0,
+    "hw25_seg8_slow_kneel_100ms": {
+      "z_mae_cm": 9.2,
+      "z_lag_ms": 180,
+      "max_tilt_deg": 13.4,
+      "p50_w": 1373
     },
-    "open_loop_vr3_hip_roll_asym_deg": {
-      "v11": 6.33,
-      "v12": 3.76
+    "hw25_seg12_fast_kneel_100ms": {
+      "z_mae_cm": 6.3,
+      "max_tilt_deg": 14.7,
+      "vs_v12_tilt_deg": 41.8
     },
-    "shove_220N_delay40ms_pd085": {
-      "v11": {
-        "fell": false,
-        "tilt_deg": 16.3,
-        "torso_w_rms": 1.22,
-        "p50ms_w": 2685,
-        "leg_50ms_a": 40.5
-      },
-      "v12": {
-        "fell": false,
-        "tilt_deg": 13.6,
-        "torso_w_rms": 0.83,
-        "p50ms_w": 2405,
-        "leg_50ms_a": 24.4
-      }
+    "hw25_seg3_small_walk_100ms": {
+      "follow_pct": 99.8,
+      "x_lag_ms": 180,
+      "vs_v12_x_lag_ms": 280
     },
-    "teleop_jitter6_yaw15_stand": {
-      "v11": {
-        "fell": false,
-        "roll_deg": 0.7,
-        "waist_yaw_p2p_deg": 4.5,
-        "waist_roll_p2p_deg": 6.6,
-        "torso_w_rms": 0.37
-      },
-      "v12": {
-        "fell": false,
-        "roll_deg": 0.4,
-        "waist_yaw_p2p_deg": 2.9,
-        "waist_roll_p2p_deg": 3.2,
-        "torso_w_rms": 0.24
-      }
+    "hw25_seg6_big_walk_100ms": {
+      "follow_pct": 104.7,
+      "z_mae_cm": 4.2,
+      "x_lag_ms": 60,
+      "max_tilt_deg": 10.6
     },
-    "teleop_jitter6_yaw12_walk": {
-      "v11": {
-        "fell": false,
-        "waist_roll_p2p_deg": 26.0,
-        "torso_w_rms": 1.68,
-        "p_mean_w": 810
-      },
-      "v12": {
-        "fell": false,
-        "waist_roll_p2p_deg": 17.5,
-        "torso_w_rms": 0.99,
-        "p_mean_w": 496
-      }
+    "shove_220n_40ms_pd085_100ms": {
+      "fell": false,
+      "max_tilt_deg": 12.1,
+      "torso_w_rms": 0.714,
+      "p50_w": 1929
     },
-    "kneel_dual5kg_10kg": {
-      "v11": {
-        "fell": false,
-        "roll_deg": 5.8,
-        "waist_yaw_p2p_deg": 49.6,
-        "p50ms_w": 2134,
-        "leg_50ms_a": 35.5
-      },
-      "v12": {
-        "fell": false,
-        "roll_deg": 3.1,
-        "waist_yaw_p2p_deg": 24.7,
-        "p50ms_w": 2430,
-        "leg_50ms_a": 37.0
-      }
+    "active_7_modes_mode7_100ms": {
+      "fell": false,
+      "pel_err_cm": 5.7,
+      "max_tilt_deg": 13.9
     }
   }
 }

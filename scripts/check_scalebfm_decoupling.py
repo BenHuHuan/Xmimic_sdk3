@@ -901,7 +901,7 @@ def test_track1_stability_heading_torso_filter_and_warmstart() -> None:
     assert abs(float(sb["entry_warm_start_s"]) - 0.35) < 1e-6
     assert abs(float(sb["heading_slip_bleed_tau_s"]) - 1.2) < 1e-6
     assert abs(float(sb["heading_max_yaw_err_deg"]) - 18.0) < 1e-6
-    assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 10]
+    assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 5]
     assert sb.get("zero_lag_prediction", False) is False
     assert sb["teleop"]["retarget"]["torso_rot_filter_enabled"] is True
 
@@ -1181,7 +1181,7 @@ def test_sdk_a_recovery_scalebfm_alignment() -> None:
         sb = c["scalebfm"]
         assert abs(float(sb["torque_limit_scale"]) - 0.95) < 1e-6
         assert abs(float(sb["entry_warm_start_s"]) - 0.35) < 1e-6
-        assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 10]
+        assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 5]
         assert sb.get("zero_lag_prediction", False) is False
         if cfg_name != "scalebfm_sim.yaml":
             assert sb["standby_mode"] == 2

@@ -369,13 +369,14 @@ scalebfm:
   l1_recover_hold_s: 0.5
   l2_freeze_timeout_s: 0.35
   l3_disconnect_timeout_s: 6.0
+  # v13_responsive_causal: 100 ms short causal lookahead (-100 ms walk lag vs 200 ms; optional 80 ms = [0,1,1,2,3,4])
   future_idx:
   - 0
   - 1
   - 2
   - 3
   - 4
-  - 10
+  - 5
   zero_lag_prediction: false
   reference_forcing: true
   kinematic_z_anchoring: true
