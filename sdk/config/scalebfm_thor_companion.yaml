@@ -362,7 +362,7 @@ scalebfm:
   entry_warm_start_s: 0.35
   heading_slip_bleed_tau_s: 1.2
   heading_max_yaw_err_deg: 18.0
-  heading_turn_rate_thresh_dps: 20.0
+  heading_turn_rate_thresh_dps: 12.0
   l1_fallback_mode: 2
   l1_recover_hold_s: 0.5
   l2_freeze_timeout_s: 0.35

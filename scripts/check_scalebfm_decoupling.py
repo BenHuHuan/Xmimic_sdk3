@@ -1193,6 +1193,83 @@ def test_sdk_a_recovery_scalebfm_alignment() -> None:
     print("[PASS] test_sdk_a_recovery_scalebfm_alignment")
 
 
+def test_keyboard_hold_teleop_vr3_roundtrip() -> None:
+    """Verify PICO-free keyboard hold-to-move mode (Numpad 8/2/4/6 + F1/F2, instant stop on release)."""
+    import importlib.util
+    import yaml
+
+    spec = importlib.util.spec_from_file_location("scalebfm_kbd_teleop", ROOT / "scripts" / "scalebfm_kbd_teleop.py")
+    assert spec is not None and spec.loader is not None
+    kbd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kbd)
+
+    from teleop.retarget_direct_se3 import DirectSE3Retargeter, TIANGONG3_CANONICAL_STAND_POS, TIANGONG3_CANONICAL_STAND_QUAT_WXYZ
+    from teleop.xrobotoolkit_pico import parse_xrobotoolkit_payload
+
+    # 1. Verify hardware YAMLs allow gentle 20 deg/s F1/F2 turning without heading bleed
+    for cfg_name in ("scalebfm_thor_onboard.yaml", "scalebfm_thor_companion.yaml", "scalebfm_orin.yaml"):
+        sb = yaml.safe_load((SDK / "config" / cfg_name).read_text())["scalebfm"]
+        assert abs(float(sb["heading_turn_rate_thresh_dps"]) - 12.0) < 1e-6
+
+    # 2. Verify key mappings: Numpad 8/2/4/6 + F1/F2 + release -> exact 0 velocity immediately
+    st = kbd.KeyboardTeleopState(vx_mps=0.25, vy_mps=0.35, wz_rps=0.35)
+    assert kbd.TK_KEYSYM_TO_ACTION["KP_8"] == kbd.ACT_FWD
+    assert kbd.TK_KEYSYM_TO_ACTION["KP_2"] == kbd.ACT_BACK
+    assert kbd.TK_KEYSYM_TO_ACTION["KP_4"] == kbd.ACT_LEFT
+    assert kbd.TK_KEYSYM_TO_ACTION["KP_6"] == kbd.ACT_RIGHT
+    assert kbd.TK_KEYSYM_TO_ACTION["F1"] == kbd.ACT_CCW
+    assert kbd.TK_KEYSYM_TO_ACTION["F2"] == kbd.ACT_CW
+
+    # Hold forward 1.0 s -> +0.25 m, then release -> exact 0.0 velocity & zero further displacement!
+    st.set_action(kbd.ACT_FWD, True)
+    for _ in range(50):
+        st.step(0.02)
+    x_held, y_held, yaw_held, vx, vy, wz, _ = st.step(0.0)
+    assert abs(x_held - 0.25) < 1e-3 and abs(vx - 0.25) < 1e-6
+    st.set_action(kbd.ACT_FWD, False)
+    x_rel, _, _, vx_rel, vy_rel, wz_rel, _ = st.step(0.02)
+    assert vx_rel == 0.0 and vy_rel == 0.0 and wz_rel == 0.0 and abs(x_rel - x_held) < 1e-9
+
+    # Hold F1 (CCW) & F2 (CW)
+    st.set_action(kbd.ACT_CCW, True)
+    _, _, yaw1, _, _, wz1, _ = st.step(0.02)
+    assert wz1 > 0.30 and yaw1 > yaw_held
+    st.set_action(kbd.ACT_CCW, False)
+    st.set_action(kbd.ACT_CW, True)
+    _, _, yaw2, _, _, wz2, _ = st.step(0.02)
+    assert wz2 < -0.30 and yaw2 < yaw1
+    st.clear_all_actions()
+    seq, live = st.toggle_live()
+    assert seq == 1 and live is True
+
+    # 3. Exact round-trip through parse_xrobotoolkit_payload + DirectSE3Retargeter(pico_yup, kinematic_chain=True)
+    ret = DirectSE3Retargeter(input_frame="pico_yup", kinematic_chain=True, filter_enabled=False, torso_rot_filter_enabled=False)
+    pkt0 = kbd.build_pico_yup_packet(0.0, 0.0, 0.0, 0)
+    raw_p0, raw_q0, raw_v0, btns0 = parse_xrobotoolkit_payload(pkt0, quat_order="xyzw")
+    assert bool(raw_v0[0]) and not bool(raw_v0[3]) and not bool(raw_v0[6])  # ankles False -> auto VR-3!
+    assert btns0["toggle_teleop_seq"] == 0
+    ret.calibrate_standing(raw_p0, raw_q0, raw_v0)
+    assert abs(ret.scale_factor - 1.0) < 1e-4, f"Expected exact scale=1.0, got {ret.scale_factor}"
+    ret_p0, ret_q0, _ = ret.retarget(raw_p0, raw_q0, raw_v0, 0.0)
+    assert abs(float(ret_p0[0, 2]) - 0.955) < 1e-3
+    # Verify wrists (10, 13) match Tiangong 3 canonical stand within 5 mm & 1 deg!
+    for idx in (0, 7, 10, 13):
+        p_exp = TIANGONG3_CANONICAL_STAND_POS[idx] + np.array([0.0, 0.0, 0.955])
+        assert np.linalg.norm(ret_p0[idx] - p_exp) < 5e-3, f"Link {idx} pos mismatch: {ret_p0[idx]} vs {p_exp}"
+        dot_q = abs(float(np.dot(ret_q0[idx], TIANGONG3_CANONICAL_STAND_QUAT_WXYZ[idx])))
+        assert dot_q > 0.9998, f"Link {idx} quat mismatch: dot={dot_q}"
+
+    # Verify translated + rotated pose (+0.40 m X, -0.20 m Y, +30 deg yaw) round-trips cleanly
+    pkt1 = kbd.build_pico_yup_packet(0.40, -0.20, np.radians(30.0), 1)
+    raw_p1, raw_q1, raw_v1, btns1 = parse_xrobotoolkit_payload(pkt1, quat_order="xyzw")
+    ret_p1, ret_q1, _ = ret.retarget(raw_p1, raw_q1, raw_v1, 0.02)
+    assert np.allclose(ret_p1[0], [0.40, -0.20, 0.955], atol=2e-3)
+    w, x, y, z = ret_q1[0]
+    yaw_out = np.degrees(np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
+    assert abs(yaw_out - 30.0) < 0.5 and btns1["toggle_teleop_seq"] == 1
+    print("[PASS] test_keyboard_hold_teleop_vr3_roundtrip")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -1205,6 +1282,7 @@ def main() -> None:
     test_scalebfm_yaml_schema_imu_quat_and_transitions()
     test_track1_stability_heading_torso_filter_and_warmstart()
     test_sdk_a_recovery_scalebfm_alignment()
+    test_keyboard_hold_teleop_vr3_roundtrip()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 
