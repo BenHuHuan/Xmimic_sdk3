@@ -901,7 +901,8 @@ def test_track1_stability_heading_torso_filter_and_warmstart() -> None:
     assert abs(float(sb["entry_warm_start_s"]) - 0.35) < 1e-6
     assert abs(float(sb["heading_slip_bleed_tau_s"]) - 1.2) < 1e-6
     assert abs(float(sb["heading_max_yaw_err_deg"]) - 18.0) < 1e-6
-    assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 5]
+    assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 10]
+    assert sb.get("zero_lag_prediction", False) is False
     assert sb["teleop"]["retarget"]["torso_rot_filter_enabled"] is True
 
     # 2. Torso/Pelvis 1-Euro SLERP filter suppresses high-frequency PICO jitter
@@ -947,6 +948,12 @@ def test_track1_stability_heading_torso_filter_and_warmstart() -> None:
     assert 0.035 < dx_ext < 0.060, f"Forward extrapolation out of range: {dx_ext}"
     assert abs(dy_ext) < 0.010, f"Lateral noise extrapolation not damped: {dy_ext}"
 
+    # 3b. Native 200 ms causal lookahead ([0,1,2,3,4,10]) preserves full 0.20 s forward displacement
+    pos_c, _, toff_c, _, _ = buf.query_causal_future((0, 1, 2, 3, 4, 10), 0.02, now_mono=10.22)
+    assert np.allclose(toff_c[:, 0], [0.0, 0.02, 0.04, 0.06, 0.08, 0.20], atol=1e-5)
+    dx_causal = float(pos_c[-1, 0, 0] - pos_c[0, 0, 0])
+    assert 0.095 < dx_causal < 0.105, f"200 ms causal forward lookahead mismatch: {dx_causal}"
+
     # 4. FSM warm-start, standby_mode=2, and heading slip bleed + ±18 deg clamp
     deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
     contract = json.loads(deploy_json.read_text())
@@ -961,8 +968,8 @@ def test_track1_stability_heading_torso_filter_and_warmstart() -> None:
             "  entry_warm_start_s: 0.35\n"
             "  heading_slip_bleed_tau_s: 1.2\n"
             "  heading_max_yaw_err_deg: 18.0\n"
-            "  future_idx: [0, 1, 2, 3, 4, 5]\n"
-            "  zero_lag_prediction: true\n"
+            "  future_idx: [0, 1, 2, 3, 4, 10]\n"
+            "  zero_lag_prediction: false\n"
             "  torque_limit_enabled: false\n"
             "  toggle_debounce_s: 0.0\n"
             "  teleop_blend_min_s: 0.0\n"
@@ -1174,7 +1181,8 @@ def test_sdk_a_recovery_scalebfm_alignment() -> None:
         sb = c["scalebfm"]
         assert abs(float(sb["torque_limit_scale"]) - 0.95) < 1e-6
         assert abs(float(sb["entry_warm_start_s"]) - 0.35) < 1e-6
-        assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 5]
+        assert list(sb["future_idx"]) == [0, 1, 2, 3, 4, 10]
+        assert sb.get("zero_lag_prediction", False) is False
         if cfg_name != "scalebfm_sim.yaml":
             assert sb["standby_mode"] == 2
             assert abs(float(sb["heading_slip_bleed_tau_s"]) - 1.2) < 1e-6
