@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Low-latency FastDDS unicast peer & socket-buffer profile for Xrobot3 (node1 <-> Jetson AGX Thor).
+     Compatible with unmodified ROS 2 Jazzy FastDDS on node1 (192.168.41.1) and Thor (192.168.41.2).
+     Opt-in via: export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/sdk/config/fastdds_xrobot3_unicast.xml
+                 (or XMIGCS_FASTDDS_UNICAST=1 ~/start_scalebfm.sh) -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>xrobot3_udp_v4</transport_id>
+            <type>UDPv4</type>
+            <sendBufferSize>4194304</sendBufferSize>
+            <receiveBufferSize>4194304</receiveBufferSize>
+            <maxMessageSize>65500</maxMessageSize>
+            <interfaceWhiteList>
+                <address>127.0.0.1</address>
+                <address>192.168.41.1</address>
+                <address>192.168.41.2</address>
+            </interfaceWhiteList>
+        </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="xrobot3_low_latency_participant" is_default_profile="true">
+        <rtps>
+            <useBuiltinTransports>false</useBuiltinTransports>
+            <userTransports>
+                <transport_id>xrobot3_udp_v4</transport_id>
+            </userTransports>
+            <builtin>
+                <initialPeersList>
+                    <locator>
+                        <udpv4>
+                            <address>127.0.0.1</address>
+                        </udpv4>
+                    </locator>
+                    <locator>
+                        <udpv4>
+                            <address>192.168.41.1</address>
+                        </udpv4>
+                    </locator>
+                    <locator>
+                        <udpv4>
+                            <address>192.168.41.2</address>
+                        </udpv4>
+                    </locator>
+                </initialPeersList>
+            </builtin>
+        </rtps>
+    </participant>
+</profiles>

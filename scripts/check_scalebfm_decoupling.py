@@ -1534,6 +1534,157 @@ def test_kinematic_z_and_stance_xy_lag_guards() -> None:
     print(f"[PASS] test_kinematic_z_and_stance_xy_lag_guards (fk={avg_us:.1f}us, z_stand={z_stand:.3f}m, z_kneel={z_kneel:.3f}m)")
 
 
+def test_pbf1_binary_udp_and_per_link_one_euro() -> None:
+    """Verify PBF1 412B binary UDP parity, isolated worker ingress, per-link 1-Euro, YAML & FastDDS XML."""
+    import json
+    import socket
+    import xml.etree.ElementTree as ET
+    import yaml
+
+    from teleop.retarget_direct_se3 import DirectSE3Retargeter
+    from teleop.xrobotoolkit_pico import (
+        PBF1_PACKET_BYTES,
+        PICO24_TO_TIANGONG14,
+        XRoboToolkitPicoSource,
+        decode_pbf1_packet,
+        encode_pbf1_packet,
+        extract_udp_wire_buttons,
+        parse_udp_wire_packet,
+        parse_xrobotoolkit_payload,
+    )
+
+    # 1. Exact numeric parity PBF1 (412 B) vs JSON (~3.2 KB) + auto-detect wire parser
+    rng = np.random.default_rng(42)
+    poses14 = np.zeros((14, 7), dtype=np.float32)
+    poses14[:, :3] = rng.uniform(-1.0, 1.5, size=(14, 3)).astype(np.float32)
+    q_rand = rng.normal(size=(14, 4)).astype(np.float32)
+    q_rand /= np.linalg.norm(q_rand, axis=-1, keepdims=True)
+    poses14[:, 3:7] = q_rand  # xyzw
+    valid14 = np.ones(14, dtype=bool)
+    valid14[10] = False  # test partial valid mask bitfield
+
+    body24 = [[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] for _ in range(24)]
+    for ti, pi in enumerate(PICO24_TO_TIANGONG14):
+        body24[pi] = [float(v) for v in poses14[ti]]
+    ts_now = 1798180000.125
+    jpayload = {
+        "timestamp": ts_now,
+        "body_poses": body24,
+        "buttons": {"toggle_teleop": True, "toggle_teleop_seq": 11, "calibrate": True, "estop": False},
+    }
+    jraw = json.dumps(jpayload, separators=(",", ":")).encode("utf-8")
+    braw = encode_pbf1_packet(
+        poses14, valid14, timestamp_s=ts_now,
+        toggle_teleop=True, toggle_teleop_seq=11, calibrate=True, estop=False, quat_order="xyzw",
+    )
+    assert len(braw) == PBF1_PACKET_BYTES == 412
+    assert len(jraw) > 5 * len(braw)
+
+    jp, jq, _, jb = parse_xrobotoolkit_payload(jpayload, quat_order="xyzw")
+    bp, bq, bv, bb, bts = decode_pbf1_packet(braw)
+    assert float(np.max(np.abs(jp - bp))) < 1e-6
+    assert float(np.max(np.abs(jq - bq))) < 1e-6
+    assert np.array_equal(bv, valid14)
+    assert bb["toggle_teleop"] is True and bb["toggle_teleop_seq"] == 11 and bb["calibrate"] is True and bb["estop"] is False
+    assert abs(bts - ts_now) < 1e-5
+
+    # Auto-detect wire parser handles both PBF1 binary and legacy JSON seamlessly
+    wp_b, wq_b, wv_b, wb_b, _ = parse_udp_wire_packet(braw, quat_order="xyzw")
+    wp_j, wq_j, _, wb_j, _ = parse_udp_wire_packet(jraw, quat_order="xyzw")
+    assert float(np.max(np.abs(wp_b - wp_j))) < 1e-6
+    assert float(np.max(np.abs(wq_b - wq_j))) < 1e-6
+    assert extract_udp_wire_buttons(braw)["toggle_teleop_seq"] == 11
+    assert extract_udp_wire_buttons(jraw)["toggle_teleop_seq"] == 11
+    assert wb_b["toggle_teleop_seq"] == wb_j["toggle_teleop_seq"] == 11
+
+    # 2. Isolated zero-GIL process loopback with PBF1 + burst Right-A toggle_teleop_seq
+    ret_iso = DirectSE3Retargeter(
+        input_frame="pico_yup", filter_enabled=True, filter_min_cutoff=24.0, filter_beta=0.50,
+        pelvis_foot_min_cutoff=32.0, pelvis_foot_beta=1.50,
+        torso_rot_filter_enabled=True, torso_rot_min_cutoff=8.0, torso_rot_beta=0.25,
+    )
+    src = XRoboToolkitPicoSource(
+        retargeter=ret_iso, transport="udp_json", host="127.0.0.1", port=0,
+        process_isolated=True, button_debounce_s=0.05,
+    )
+    src.start()
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        target = ("127.0.0.1", src._bound_port)
+        p_stand = np.zeros((14, 7), dtype=np.float32)
+        p_stand[:, 1] = 0.955
+        p_stand[:, 6] = 1.0
+        v_all = np.ones(14, dtype=bool)
+        for i in range(40):
+            seq = 1 if i >= 20 else 0
+            pkt = encode_pbf1_packet(p_stand, v_all, timestamp_s=time.time(), toggle_teleop=(i == 20), toggle_teleop_seq=seq)
+            tx.sendto(pkt, target)
+            time.sleep(0.003)
+        time.sleep(0.05)
+        h = src.health()
+        btns = src.consume_button_events()
+        assert h.connected and h.total_frames >= 15, f"Isolated PBF1 worker failed: {h}"
+        assert btns.get("toggle_teleop") is True, f"Missed Right-A toggle in PBF1 isolated worker: {btns}"
+    finally:
+        tx.close()
+        src.stop()
+
+    # 3. Per-link 1-Euro: lower pelvis/foot step-onset lag while torso rot & arms stay unchanged
+    ret_old = DirectSE3Retargeter(
+        input_frame="pico_yup", filter_enabled=True, filter_min_cutoff=24.0, filter_beta=0.50,
+        torso_rot_filter_enabled=True, torso_rot_min_cutoff=8.0, torso_rot_beta=0.25,
+    )
+    ret_new = DirectSE3Retargeter(
+        input_frame="pico_yup", filter_enabled=True, filter_min_cutoff=24.0, filter_beta=0.50,
+        pelvis_foot_min_cutoff=32.0, pelvis_foot_beta=1.50,
+        torso_rot_filter_enabled=True, torso_rot_min_cutoff=8.0, torso_rot_beta=0.25,
+    )
+    pos0 = np.zeros((14, 3), dtype=np.float32)
+    pos0[:, 1] = 0.955
+    pos0[3, :] = [-0.14, 0.02, 0.0]
+    pos0[6, :] = [0.14, 0.02, 0.0]
+    pos0[7, :] = [0.0, 1.12, 0.0]
+    q0 = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (14, 1))
+    v_all = np.ones(14, dtype=bool)
+    ret_old.calibrate_standing(pos0, q0, v_all)
+    ret_new.calibrate_standing(pos0, q0, v_all)
+    dt_90 = 1.0 / 90.0
+    errs_old, errs_new = [], []
+    for k in range(25):
+        pk = pos0.copy()
+        if k >= 8:
+            pk[0, 1] -= 0.80 * (k - 8) * dt_90
+        op, oq, _ = ret_old.retarget(pk, q0, v_all, k * dt_90)
+        np_, nq, _ = ret_new.retarget(pk, q0, v_all, k * dt_90)
+        assert np.allclose(oq[7], nq[7], atol=1e-6), "Torso orientation smoothing must stay untouched!"
+        if 10 <= k <= 16:
+            gt_z = ret_old.TIANGONG3_NOMINAL_PELVIS_Z - 0.80 * (k - 8) * dt_90 * ret_old.scale_factor
+            errs_old.append(abs(float(op[0, 2]) - gt_z))
+            errs_new.append(abs(float(np_[0, 2]) - gt_z))
+    assert float(np.mean(errs_new)) < float(np.mean(errs_old))
+
+    # 4. YAML schema check: future_idx MUST remain 100ms [0,1,2,3,4,5], per-link 1-Euro set
+    for name in ("scalebfm_thor_onboard.yaml", "scalebfm_thor_companion.yaml", "scalebfm_orin.yaml"):
+        cfg = yaml.safe_load((ROOT / "sdk/config" / name).read_text())
+        s = cfg["scalebfm"]
+        assert s["future_idx"] == [0, 1, 2, 3, 4, 5], f"{name}: future_idx changed unexpectedly: {s['future_idx']}"
+        rt = s["teleop"]["retarget"]
+        assert float(rt["pelvis_foot_min_cutoff"]) == 32.0 and float(rt["pelvis_foot_beta"]) == 1.5
+        assert float(rt["torso_rot_min_cutoff"]) == 8.0 and float(rt["torso_rot_beta"]) == 0.25
+
+    # 5. FastDDS unicast XML well-formed check
+    xml_path = ROOT / "sdk/config/fastdds_xrobot3_unicast.xml"
+    assert xml_path.exists()
+    ET.parse(str(xml_path))
+    xml_txt = xml_path.read_text()
+    assert "192.168.41.1" in xml_txt and "192.168.41.2" in xml_txt
+
+    print(
+        f"[PASS] test_pbf1_binary_udp_and_per_link_one_euro "
+        f"(PBF1=412B vs JSON={len(jraw)}B, onset_err {np.mean(errs_old)*1e3:.2f}->{np.mean(errs_new)*1e3:.2f}mm)"
+    )
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -1548,6 +1699,7 @@ def main() -> None:
     test_sdk_a_recovery_scalebfm_alignment()
     test_keyboard_hold_teleop_vr3_roundtrip()
     test_kinematic_z_and_stance_xy_lag_guards()
+    test_pbf1_binary_udp_and_per_link_one_euro()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 

@@ -162,6 +162,159 @@ def parse_xrobotoolkit_payload(
     return pos, quat, valid, buttons
 
 
+# Compact binary wire protocol PBF1 for zero-JSON node1 -> Thor UDP transport (412 bytes fixed!).
+# Layout:
+#   Header (<4sdIHH = 20B):
+#     magic           : b"PBF1"
+#     timestamp_s     : float64 wall-clock Unix seconds
+#     toggle_seq      : uint32 monotonic Right-A toggle sequence counter
+#     valid_mask_u16  : uint16 bitmask (bits 0..13 -> Tiangong 14 links valid)
+#     flags_u16       : bit0=toggle_teleop, bit1=calibrate, bit2=estop,
+#                       bit3=pico_switch_a_conflict, bit4=quat_wxyz (0=xyzw, 1=wxyz)
+#   Body (392B): 14 x 7 float32 [x, y, z, q0, q1, q2, q3] in Tiangong-14 order.
+_PBF1_MAGIC = b"PBF1"
+_PBF1_HDR = struct.Struct("<4sdIHH")
+_PBF1_BODY_BYTES = 14 * 7 * 4  # 392 bytes
+PBF1_PACKET_BYTES = _PBF1_HDR.size + _PBF1_BODY_BYTES  # 412 bytes
+
+_PBF1_FLAG_TOGGLE_A = 1 << 0
+_PBF1_FLAG_CALIBRATE = 1 << 1
+_PBF1_FLAG_ESTOP = 1 << 2
+_PBF1_FLAG_SWITCH_A_CONFLICT = 1 << 3
+_PBF1_FLAG_QUAT_WXYZ = 1 << 4
+
+
+def encode_pbf1_packet(
+    poses_14x7: np.ndarray,
+    valid_14: np.ndarray,
+    *,
+    timestamp_s: float,
+    toggle_teleop: bool = False,
+    toggle_teleop_seq: int = 0,
+    calibrate: bool = False,
+    estop: bool = False,
+    pico_switch_a_conflict: bool = False,
+    quat_order: str = "xyzw",
+) -> bytes:
+    """Pack 14-link PICO poses + debounced buttons into a fixed 412-byte PBF1 binary UDP packet."""
+    arr = np.ascontiguousarray(poses_14x7, dtype=np.float32)
+    if arr.shape != (14, 7):
+        raise ValueError(f"Expected (14, 7) poses array, got {arr.shape}")
+    vmask = 0
+    for i in range(14):
+        if bool(valid_14[i]):
+            vmask |= (1 << i)
+    flags = 0
+    if toggle_teleop:
+        flags |= _PBF1_FLAG_TOGGLE_A
+    if calibrate:
+        flags |= _PBF1_FLAG_CALIBRATE
+    if estop:
+        flags |= _PBF1_FLAG_ESTOP
+    if pico_switch_a_conflict:
+        flags |= _PBF1_FLAG_SWITCH_A_CONFLICT
+    if quat_order == "wxyz":
+        flags |= _PBF1_FLAG_QUAT_WXYZ
+    return _PBF1_HDR.pack(
+        _PBF1_MAGIC,
+        float(timestamp_s),
+        int(max(toggle_teleop_seq, 0)) & 0xFFFFFFFF,
+        vmask,
+        flags,
+    ) + arr.tobytes()
+
+
+def decode_pbf1_packet(
+    raw: bytes,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any], float]:
+    """Zero-parse decode of a 412-byte PBF1 binary UDP packet (~12 us)."""
+    if len(raw) < PBF1_PACKET_BYTES or raw[:4] != _PBF1_MAGIC:
+        raise ValueError("Invalid PBF1 packet")
+    _, ts_s, toggle_seq, vmask, flags = _PBF1_HDR.unpack_from(raw, 0)
+    arr = np.frombuffer(raw, dtype=np.float32, count=14 * 7, offset=_PBF1_HDR.size).reshape(14, 7)
+    pos = arr[:, :3].copy()
+    if flags & _PBF1_FLAG_QUAT_WXYZ:
+        quat = arr[:, 3:7].copy()
+    else:
+        quat = np.empty((14, 4), dtype=np.float32)
+        quat[:, 0] = arr[:, 6]
+        quat[:, 1] = arr[:, 3]
+        quat[:, 2] = arr[:, 4]
+        quat[:, 3] = arr[:, 5]
+    norms = np.linalg.norm(quat, axis=-1, keepdims=True)
+    good_q = norms[:, 0] > 1e-8
+    quat[good_q] /= norms[good_q]
+    quat[~good_q] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    valid = np.array(
+        [bool((vmask >> i) & 1) and bool(np.isfinite(pos[i]).all()) and bool(norms[i, 0] > 0.1) for i in range(14)],
+        dtype=bool,
+    )
+    buttons: Dict[str, Any] = {
+        "toggle_teleop": bool(flags & _PBF1_FLAG_TOGGLE_A),
+        "toggle_teleop_seq": int(toggle_seq),
+        "calibrate": bool(flags & _PBF1_FLAG_CALIBRATE),
+        "estop": bool(flags & _PBF1_FLAG_ESTOP),
+        "pico_switch_a_conflict": bool(flags & _PBF1_FLAG_SWITCH_A_CONFLICT),
+    }
+    return pos, quat, valid, buttons, float(ts_s)
+
+
+def extract_udp_wire_buttons(raw: bytes) -> Optional[Dict[str, Any]]:
+    """Fast button-only extraction for burst-drained intermediate packets (PBF1 or legacy JSON)."""
+    if len(raw) >= PBF1_PACKET_BYTES and raw[:4] == _PBF1_MAGIC:
+        _, _ts, toggle_seq, _vmask, flags = _PBF1_HDR.unpack_from(raw, 0)
+        return {
+            "toggle_teleop": bool(flags & _PBF1_FLAG_TOGGLE_A),
+            "toggle_teleop_seq": int(toggle_seq),
+            "calibrate": bool(flags & _PBF1_FLAG_CALIBRATE),
+            "estop": bool(flags & _PBF1_FLAG_ESTOP),
+            "pico_switch_a_conflict": bool(flags & _PBF1_FLAG_SWITCH_A_CONFLICT),
+        }
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        if isinstance(payload, dict):
+            btns = payload.get("buttons")
+            if isinstance(btns, dict) and btns:
+                return btns
+    except Exception:
+        pass
+    return None
+
+
+def parse_udp_wire_packet(
+    raw: bytes,
+    *,
+    quat_order: str = "xyzw",
+    ankle_tracker_roles: Tuple[str, str] = ("left_ankle", "right_ankle"),
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any], int]]:
+    """Auto-detect & decode either PBF1 binary (412B) or legacy JSON UDP packet."""
+    if len(raw) >= PBF1_PACKET_BYTES and raw[:4] == _PBF1_MAGIC:
+        pos, quat, valid, buttons, ts_s = decode_pbf1_packet(raw)
+        src_wall_ns = 0
+        if np.isfinite(ts_s) and ts_s > 1e8:
+            src_wall_ns = int(ts_s * 1e9) if ts_s < 1e12 else int(ts_s)
+        return pos, quat, valid, buttons, src_wall_ns
+
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        return None
+    pos, quat, valid, buttons = parse_xrobotoolkit_payload(
+        payload,
+        quat_order=quat_order,
+        ankle_tracker_roles=ankle_tracker_roles,
+    )
+    src_wall_ns = 0
+    src_ts_raw = payload.get("timestamp")
+    if src_ts_raw is not None:
+        try:
+            ts_f = float(src_ts_raw)
+            if np.isfinite(ts_f) and ts_f > 1e8:
+                src_wall_ns = int(ts_f * 1e9) if ts_f < 1e12 else int(ts_f)
+        except (TypeError, ValueError):
+            src_wall_ns = 0
+    return pos, quat, valid, buttons, src_wall_ns
+
+
 # Compact binary loopback framing for zero-GIL process-isolated retargeting.
 # Fixed payload after header: raw_pos(14x3 f32=168B) + raw_quat(14x4 f32=224B) +
 # ret_pos(14x3 f32=168B) + ret_quat(14x4 f32=224B) + ret_valid(14 u8=14B) = 798 B.
@@ -185,8 +338,10 @@ def _serialize_retargeter_cfg(retargeter: Retargeter) -> Optional[Dict[str, Any]
         "max_scale": retargeter.max_scale,
         "remove_hip_yaw": retargeter.remove_hip_yaw,
         "filter_enabled": retargeter.filter_enabled,
-        "filter_min_cutoff": retargeter._pos_filter.min_cutoff,
-        "filter_beta": retargeter._pos_filter.beta,
+        "filter_min_cutoff": getattr(retargeter, "filter_min_cutoff", retargeter._pos_filter.min_cutoff),
+        "filter_beta": getattr(retargeter, "filter_beta", retargeter._pos_filter.beta),
+        "pelvis_foot_min_cutoff": getattr(retargeter, "pelvis_foot_min_cutoff", None),
+        "pelvis_foot_beta": getattr(retargeter, "pelvis_foot_beta", None),
         "torso_rot_filter_enabled": getattr(retargeter, "torso_rot_filter_enabled", True),
         "torso_rot_min_cutoff": getattr(getattr(retargeter, "_torso_rot_filter", None), "min_cutoff", 6.0),
         "torso_rot_beta": getattr(getattr(retargeter, "_torso_rot_filter", None), "beta", 0.15),
@@ -318,48 +473,36 @@ def _pico_retarget_proc_main(
                 if len(raw_packets) > 1:
                     for raw_prev in raw_packets[:-1]:
                         try:
-                            prev_p = json.loads(raw_prev.decode("utf-8"))
-                            if isinstance(prev_p, dict):
-                                prev_btns = prev_p.get("buttons")
-                                if isinstance(prev_btns, dict) and prev_btns:
-                                    tx.sendto(
-                                        b"BTNS" + json.dumps(prev_btns, separators=(",", ":")).encode("utf-8"),
-                                        parent_addr,
-                                    )
+                            prev_btns = extract_udp_wire_buttons(raw_prev)
+                            if prev_btns:
+                                tx.sendto(
+                                    b"BTNS" + json.dumps(prev_btns, separators=(",", ":")).encode("utf-8"),
+                                    parent_addr,
+                                )
                         except Exception:
                             pass
                 try:
-                    payload = json.loads(raw_packets[-1].decode("utf-8"))
-                    if not isinstance(payload, dict):
-                        continue
                     if retarget_min_dt > 0.0 and (now_rx - last_retarget_t) < retarget_min_dt:
-                        last_btns = payload.get("buttons")
-                        if isinstance(last_btns, dict) and last_btns:
+                        last_btns = extract_udp_wire_buttons(raw_packets[-1])
+                        if last_btns:
                             tx.sendto(
                                 b"BTNS" + json.dumps(last_btns, separators=(",", ":")).encode("utf-8"),
                                 parent_addr,
                             )
                         continue
-                    raw_p, raw_q, raw_v, buttons = parse_xrobotoolkit_payload(
-                        payload,
+                    parsed = parse_udp_wire_packet(
+                        raw_packets[-1],
                         quat_order=quat_order,
                         ankle_tracker_roles=ankle_roles,
                     )
+                    if parsed is None:
+                        continue
+                    raw_p, raw_q, raw_v, buttons, src_wall_ns = parsed
                     t0 = time.perf_counter()
                     ret_p, ret_q, ret_v = ret.retarget(raw_p, raw_q, raw_v, now_rx)
                     ret_ms = (time.perf_counter() - t0) * 1000.0
                     last_raw = (raw_p, raw_q, raw_v)
                     last_retarget_t = now_rx
-
-                    src_wall_ns = 0
-                    src_ts_raw = payload.get("timestamp")
-                    if src_ts_raw is not None:
-                        try:
-                            ts_f = float(src_ts_raw)
-                            if np.isfinite(ts_f) and ts_f > 1e8:
-                                src_wall_ns = int(ts_f * 1e9) if ts_f < 1e12 else int(ts_f)
-                        except (TypeError, ValueError):
-                            src_wall_ns = 0
                     _emit_frame(now_rx, now_ns, src_wall_ns, ret_ms, raw_p, raw_q, ret_p, ret_q, ret_v, buttons)
                 except Exception:
                     continue
@@ -727,35 +870,21 @@ class XRoboToolkitPicoSource(TeleopSource):
                         self._last_button_fire_t[k] = now
             self._prev_buttons[k] = bval
 
-    def ingest_payload(
+    def _ingest_parsed_frame(
         self,
-        payload: Dict[str, Any],
-        t_mono: Optional[float] = None,
+        raw_pos: np.ndarray,
+        raw_quat: np.ndarray,
+        raw_valid: np.ndarray,
+        buttons: Dict[str, Any],
+        src_wall_ns: int,
+        now: float,
         *,
         _buttons_already_processed: bool = False,
     ) -> None:
-        """Process one decoded XRoboToolkit payload (also callable directly in offline tests)."""
-        now = time.monotonic() if t_mono is None else float(t_mono)
-        raw_pos, raw_quat, raw_valid, buttons = parse_xrobotoolkit_payload(
-            payload,
-            quat_order=self.quat_order,
-            ankle_tracker_roles=self.ankle_tracker_roles,
-        )
         t0 = time.perf_counter()
         ret_pos, ret_quat, ret_valid = self.retargeter.retarget(raw_pos, raw_quat, raw_valid, now)
         retarget_ms = (time.perf_counter() - t0) * 1000.0
-
         now_ns = time.monotonic_ns()
-        src_ts_raw = payload.get("timestamp")
-        src_wall_ns = 0
-        if src_ts_raw is not None:
-            try:
-                ts_f = float(src_ts_raw)
-                if np.isfinite(ts_f) and ts_f > 1e8:
-                    src_wall_ns = int(ts_f * 1e9) if ts_f < 1e12 else int(ts_f)
-            except (TypeError, ValueError):
-                src_wall_ns = 0
-
         with self._meta_lock:
             self._last_raw_pos = raw_pos
             self._last_raw_quat = raw_quat
@@ -776,6 +905,39 @@ class XRoboToolkitPicoSource(TeleopSource):
             effective_valid = effective_valid | ret_valid
 
         self.buffer.append(now, ret_pos, ret_quat, effective_valid, source_name="xrobotoolkit_pico")
+
+    def ingest_payload(
+        self,
+        payload: Dict[str, Any],
+        t_mono: Optional[float] = None,
+        *,
+        _buttons_already_processed: bool = False,
+    ) -> None:
+        """Process one decoded XRoboToolkit payload (also callable directly in offline tests)."""
+        now = time.monotonic() if t_mono is None else float(t_mono)
+        raw_pos, raw_quat, raw_valid, buttons = parse_xrobotoolkit_payload(
+            payload,
+            quat_order=self.quat_order,
+            ankle_tracker_roles=self.ankle_tracker_roles,
+        )
+        src_ts_raw = payload.get("timestamp")
+        src_wall_ns = 0
+        if src_ts_raw is not None:
+            try:
+                ts_f = float(src_ts_raw)
+                if np.isfinite(ts_f) and ts_f > 1e8:
+                    src_wall_ns = int(ts_f * 1e9) if ts_f < 1e12 else int(ts_f)
+            except (TypeError, ValueError):
+                src_wall_ns = 0
+        self._ingest_parsed_frame(
+            raw_pos,
+            raw_quat,
+            raw_valid,
+            buttons,
+            src_wall_ns,
+            now,
+            _buttons_already_processed=_buttons_already_processed,
+        )
 
     def _poll_sdk_once(self) -> Optional[Dict[str, Any]]:
         xrt = self._xrt
@@ -874,26 +1036,26 @@ class XRoboToolkitPicoSource(TeleopSource):
                     if len(raw_packets) > 1:
                         for raw_prev in raw_packets[:-1]:
                             try:
-                                prev_p = json.loads(raw_prev.decode("utf-8"))
-                                if isinstance(prev_p, dict):
-                                    prev_btns = prev_p.get("buttons")
-                                    if isinstance(prev_btns, dict) and prev_btns:
-                                        with self._meta_lock:
-                                            self._process_buttons_locked(prev_btns, now_rx)
+                                prev_btns = extract_udp_wire_buttons(raw_prev)
+                                if prev_btns:
+                                    with self._meta_lock:
+                                        self._process_buttons_locked(prev_btns, now_rx)
                             except Exception:
                                 pass
-                    payload = json.loads(raw_packets[-1].decode("utf-8"))
-                    if isinstance(payload, dict):
-                        # Optional retarget rate cap (e.g. 60 Hz for 50 Hz RL): always process
-                        # button events at full 120 Hz UDP rate, but throttle pure-Python SE(3)
-                        # retargeting so it cuts GIL pressure in half with zero button latency.
-                        if self.retarget_min_dt > 0.0 and (now_rx - last_retarget_t) < self.retarget_min_dt:
-                            last_btns = payload.get("buttons")
-                            if isinstance(last_btns, dict) and last_btns:
-                                with self._meta_lock:
-                                    self._process_buttons_locked(last_btns, now_rx)
-                        else:
-                            self.ingest_payload(payload, t_mono=now_rx)
+                    if self.retarget_min_dt > 0.0 and (now_rx - last_retarget_t) < self.retarget_min_dt:
+                        last_btns = extract_udp_wire_buttons(raw_packets[-1])
+                        if last_btns:
+                            with self._meta_lock:
+                                self._process_buttons_locked(last_btns, now_rx)
+                    else:
+                        parsed = parse_udp_wire_packet(
+                            raw_packets[-1],
+                            quat_order=self.quat_order,
+                            ankle_tracker_roles=self.ankle_tracker_roles,
+                        )
+                        if parsed is not None:
+                            raw_p, raw_q, raw_v, buttons, src_wall_ns = parsed
+                            self._ingest_parsed_frame(raw_p, raw_q, raw_v, buttons, src_wall_ns, now_rx)
                             last_retarget_t = now_rx
                 except Exception:
                     with self._meta_lock:

@@ -23,12 +23,90 @@ import json
 import os
 import signal
 import socket
+import struct
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+# Ensure sibling sdk/ package is importable for shared PBF1 binary wire encoder
+_SDK_DIR = str(Path(__file__).resolve().parents[1] / "sdk")
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+from teleop.xrobotoolkit_pico import (  # noqa: E402
+    PICO24_TO_TIANGONG14,
+    encode_pbf1_packet,
+)
+
+
+def _is_valid_pose7_fast(raw: Any) -> bool:
+    if raw is None or len(raw) != 7:
+        return False
+    arr = np.asarray(raw, dtype=np.float32)
+    return bool(arr.shape == (7,) and np.isfinite(arr).all() and float(np.linalg.norm(arr[3:7])) > 0.1)
+
+
+def _build_pbf1_from_sdk(
+    body_poses: Any,
+    l_ctrl: Any,
+    r_ctrl: Any,
+    l_ok: bool,
+    r_ok: bool,
+    ankles: Dict[str, List[float]],
+    *,
+    timestamp_s: float,
+    a_pressed: bool,
+    toggle_seq: int,
+    switch_a_conflict: bool,
+) -> bytes:
+    """Pack live XRoboToolkit poses into a fixed 412-byte PBF1 binary UDP packet (zero JSON)."""
+    poses = np.zeros((14, 7), dtype=np.float32)
+    poses[:, 6] = 1.0  # identity xyzw
+    valid = np.zeros(14, dtype=bool)
+
+    if body_poses is not None and len(body_poses) >= 14:
+        bp = np.asarray(body_poses, dtype=np.float32)
+        if bp.ndim == 2 and bp.shape[1] >= 7:
+            if bp.shape[0] >= 22:
+                for dst_i, src_i in enumerate(PICO24_TO_TIANGONG14):
+                    row = bp[src_i, :7]
+                    if np.isfinite(row).all() and float(np.linalg.norm(row[3:7])) > 0.1:
+                        poses[dst_i] = row
+                        valid[dst_i] = True
+            else:
+                for i in range(14):
+                    row = bp[i, :7]
+                    if np.isfinite(row).all() and float(np.linalg.norm(row[3:7])) > 0.1:
+                        poses[i] = row
+                        valid[i] = True
+
+    # Identical override priority to parse_xrobotoolkit_payload:
+    #   - Only fallback to handheld controllers if 24-joint wrists are NOT valid
+    #   - Always honor explicit ankle Motion Trackers when valid
+    if not valid[10] and l_ok:
+        poses[10] = np.asarray(l_ctrl, dtype=np.float32)[:7]
+        valid[10] = True
+    if not valid[13] and r_ok:
+        poses[13] = np.asarray(r_ctrl, dtype=np.float32)[:7]
+        valid[13] = True
+    if "left_ankle" in ankles and _is_valid_pose7_fast(ankles["left_ankle"]):
+        poses[3] = np.asarray(ankles["left_ankle"], dtype=np.float32)[:7]
+        valid[3] = True
+    if "right_ankle" in ankles and _is_valid_pose7_fast(ankles["right_ankle"]):
+        poses[6] = np.asarray(ankles["right_ankle"], dtype=np.float32)[:7]
+        valid[6] = True
+
+    return encode_pbf1_packet(
+        poses,
+        valid,
+        timestamp_s=timestamp_s,
+        toggle_teleop=a_pressed,
+        toggle_teleop_seq=toggle_seq,
+        pico_switch_a_conflict=switch_a_conflict,
+        quat_order="xyzw",
+    )
 
 
 def _pin_cpus(core_spec: str) -> List[int]:
@@ -82,6 +160,7 @@ def _run_sdk_loop(
     hz: float,
     seconds: float,
     stop_flag: List[bool],
+    wire_format: str = "binary",
 ) -> None:
     try:
         import xrobotoolkit_sdk as xrt  # type: ignore[import-not-found]
@@ -92,11 +171,20 @@ def _run_sdk_loop(
         ) from exc
 
     xrt.init()
-    print(f"[pico_to_thor] xrobotoolkit_sdk initialized -> streaming to {target[0]}:{target[1]} @ {hz:.0f} Hz", flush=True)
+    print(
+        f"[pico_to_thor] xrobotoolkit_sdk initialized -> streaming ({wire_format.upper()}) "
+        f"to {target[0]}:{target[1]} @ {hz:.0f} Hz (immediate fresh-frame push)",
+        flush=True,
+    )
     dt = 1.0 / max(hz, 1.0)
+    # Fast 500 Hz (2 ms) freshness polling so new PICO 90 Hz frames push immediately (<1.5 ms wait)
+    # while still resending heartbeat packets at `hz` when stationary so Thor L2 timeout never fires.
+    poll_dt = min(dt, 0.002)
     t_start = time.monotonic()
     last_log = t_start
+    last_send_mono = -1e9
     sent = 0
+    fresh_sent = 0
     waiting_logged = False
     stale_logged = False
     last_sdk_ts = -1
@@ -181,6 +269,7 @@ def _run_sdk_loop(
                     continue
 
             # Debounced rising-edge detection for Right A (only on live/non-stalled stream)
+            a_edge_fired = False
             if prev_a is None:
                 # Sync initial cached state without firing a bogus press on startup
                 prev_a = a_pressed
@@ -189,44 +278,73 @@ def _run_sdk_loop(
                     if (t0 - last_toggle_mono) >= toggle_debounce_s:
                         toggle_seq += 1
                         last_toggle_mono = t0
+                        a_edge_fired = True
                         print(f"[pico_to_thor] Right A PRESSED -> toggle_seq={toggle_seq}", flush=True)
                 prev_a = a_pressed
 
-            payload: Dict[str, Any] = {
-                "timestamp": time.time(),
-                "buttons": {
-                    "toggle_teleop": a_pressed,
-                    "toggle_teleop_seq": toggle_seq,
-                    "pico_switch_a_conflict": switch_a_conflict_warned,
-                },
-            }
-            if body_poses is not None and len(body_poses) >= 14:
-                payload["body_poses"] = [[float(v) for v in row[:7]] for row in body_poses]
-            if l_ok:
-                payload["left_controller"] = [float(v) for v in l_ctrl]
-            if r_ok:
-                payload["right_controller"] = [float(v) for v in r_ctrl]
+            # Immediate push on fresh PICO frame or Right-A edge; otherwise resend heartbeat at `hz`.
+            should_send = is_fresh or a_edge_fired or ((t0 - last_send_mono) >= dt)
+            if not should_send:
+                rem = poll_dt - (time.monotonic() - t0)
+                if rem > 0:
+                    time.sleep(rem)
+                continue
+
+            ankles: Dict[str, List[float]] = {}
             if int(xrt.num_motion_data_available()) > 0:
                 t_poses = xrt.get_motion_tracker_pose()
                 t_sns = xrt.get_motion_tracker_serial_numbers()
                 ankles = _detect_ankle_roles(list(t_sns or []), list(t_poses or []))
+
+            if wire_format == "binary":
+                raw_bytes = _build_pbf1_from_sdk(
+                    body_poses,
+                    l_ctrl,
+                    r_ctrl,
+                    l_ok,
+                    r_ok,
+                    ankles,
+                    timestamp_s=time.time(),
+                    a_pressed=a_pressed,
+                    toggle_seq=toggle_seq,
+                    switch_a_conflict=switch_a_conflict_warned,
+                )
+            else:
+                payload: Dict[str, Any] = {
+                    "timestamp": time.time(),
+                    "buttons": {
+                        "toggle_teleop": a_pressed,
+                        "toggle_teleop_seq": toggle_seq,
+                        "pico_switch_a_conflict": switch_a_conflict_warned,
+                    },
+                }
+                if body_poses is not None and len(body_poses) >= 14:
+                    payload["body_poses"] = [[float(v) for v in row[:7]] for row in body_poses]
+                if l_ok:
+                    payload["left_controller"] = [float(v) for v in l_ctrl]
+                if r_ok:
+                    payload["right_controller"] = [float(v) for v in r_ctrl]
                 if ankles:
                     payload["motion_trackers"] = ankles
+                raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
-            raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             sock.sendto(raw_bytes, target)
+            last_send_mono = t0
             sent += 1
+            if is_fresh:
+                fresh_sent += 1
 
             if (t0 - last_log) >= 2.0:
                 rate = sent / max(t0 - t_start, 1e-6)
+                frate = fresh_sent / max(t0 - t_start, 1e-6)
                 print(
-                    f"[pico_to_thor] sent={sent} ({rate:.1f} Hz) body={has_body} "
-                    f"trackers={len(payload.get('motion_trackers', {}))} bytes={len(raw_bytes)}",
+                    f"[pico_to_thor] sent={sent} ({rate:.1f} Hz, fresh={frate:.1f} Hz) "
+                    f"fmt={wire_format} body={has_body} trackers={len(ankles)} bytes={len(raw_bytes)}",
                     flush=True,
                 )
                 last_log = t0
 
-            rem = dt - (time.monotonic() - t0)
+            rem = poll_dt - (time.monotonic() - t0)
             if rem > 0:
                 time.sleep(rem)
     finally:
@@ -261,6 +379,7 @@ def _run_replay_loop(
     hz: float,
     seconds: float,
     stop_flag: List[bool],
+    wire_format: str = "binary",
 ) -> None:
     data = np.load(str(npz_path))
     pos = np.asarray(data["body_pos_w"], dtype=np.float32)  # (T, 14, 3)
@@ -270,13 +389,14 @@ def _run_replay_loop(
     fps = float(data["fps"]) if "fps" in data else 50.0
     print(
         f"[pico_to_thor] REPLAY {npz_path.name} ({n_frames} frames @ {fps:.0f} Hz) "
-        f"-> UDP {target[0]}:{target[1]} @ {hz:.0f} Hz",
+        f"-> UDP ({wire_format.upper()}) {target[0]}:{target[1]} @ {hz:.0f} Hz",
         flush=True,
     )
     dt = 1.0 / max(hz, 1.0)
     t_start = time.monotonic()
     last_log = t_start
     sent = 0
+    valid_all = np.ones(14, dtype=bool)
     while not stop_flag[0]:
         t0 = time.monotonic()
         elapsed = t0 - t_start
@@ -284,20 +404,28 @@ def _run_replay_loop(
             break
         idx = int(elapsed * fps) % n_frames
         body14 = [_zup_to_pico_yup_pose7_xyzw(pos[idx, j], quat[idx, j]) for j in range(14)]
-        payload = {
-            "timestamp": time.time(),
-            "body_poses": body14,
-            "motion_trackers": {
-                "left_ankle": body14[3],
-                "right_ankle": body14[6],
-            },
-            "buttons": {"calibrate": False, "estop": False},
-        }
-        raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if wire_format == "binary":
+            raw_bytes = encode_pbf1_packet(
+                np.asarray(body14, dtype=np.float32),
+                valid_all,
+                timestamp_s=time.time(),
+                quat_order="xyzw",
+            )
+        else:
+            payload = {
+                "timestamp": time.time(),
+                "body_poses": body14,
+                "motion_trackers": {
+                    "left_ankle": body14[3],
+                    "right_ankle": body14[6],
+                },
+                "buttons": {"calibrate": False, "estop": False},
+            }
+            raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         sock.sendto(raw_bytes, target)
         sent += 1
         if (t0 - last_log) >= 2.0:
-            print(f"[pico_to_thor] replay sent={sent} ({sent / max(elapsed, 1e-6):.1f} Hz) bytes={len(raw_bytes)}", flush=True)
+            print(f"[pico_to_thor] replay sent={sent} ({sent / max(elapsed, 1e-6):.1f} Hz) fmt={wire_format} bytes={len(raw_bytes)}", flush=True)
             last_log = t0
         rem = dt - (time.monotonic() - t0)
         if rem > 0:
@@ -308,6 +436,7 @@ def _run_replay_loop(
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", choices=("sdk", "replay"), default="sdk")
+    p.add_argument("--format", choices=("binary", "json"), default="binary", help="Wire protocol: compact 412B binary PBF1 (default) or legacy JSON")
     p.add_argument("--target-ip", default="192.168.41.2", help="Jetson Thor IP on internal Ethernet")
     p.add_argument("--port", type=int, default=9765)
     p.add_argument("--hz", type=float, default=90.0)
@@ -330,11 +459,11 @@ def main() -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         if args.source == "sdk":
-            _run_sdk_loop(sock, (args.target_ip, args.port), args.hz, args.seconds, stop_flag)
+            _run_sdk_loop(sock, (args.target_ip, args.port), args.hz, args.seconds, stop_flag, wire_format=args.format)
         else:
             if args.npz is None or not args.npz.is_file():
                 raise SystemExit("--source replay requires an existing --npz file")
-            _run_replay_loop(sock, (args.target_ip, args.port), args.npz, args.hz, args.seconds, stop_flag)
+            _run_replay_loop(sock, (args.target_ip, args.port), args.npz, args.hz, args.seconds, stop_flag, wire_format=args.format)
     finally:
         sock.close()
 

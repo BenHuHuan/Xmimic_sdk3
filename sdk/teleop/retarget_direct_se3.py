@@ -37,11 +37,16 @@ def _one_euro_alpha(dt: float, cutoff: float) -> float:
 
 
 class _OneEuroPosFilter:
-    """Vectorized 1-Euro low-pass filter for (14, 3) 3D positions."""
+    """Vectorized 1-Euro low-pass filter for (14, 3) 3D positions (supports per-link cutoff/beta)."""
 
-    def __init__(self, min_cutoff: float = 4.0, beta: float = 0.05, d_cutoff: float = 1.0):
-        self.min_cutoff = float(min_cutoff)
-        self.beta = float(beta)
+    def __init__(
+        self,
+        min_cutoff: float | np.ndarray = 4.0,
+        beta: float | np.ndarray = 0.05,
+        d_cutoff: float = 1.0,
+    ):
+        self.min_cutoff = np.asarray(min_cutoff, dtype=np.float64) if np.ndim(min_cutoff) > 0 else float(min_cutoff)
+        self.beta = np.asarray(beta, dtype=np.float64) if np.ndim(beta) > 0 else float(beta)
         self.d_cutoff = float(d_cutoff)
         self._x_prev: Optional[np.ndarray] = None
         self._dx_prev: Optional[np.ndarray] = None
@@ -348,6 +353,8 @@ class DirectSE3Retargeter(Retargeter):
         filter_enabled: bool = True,
         filter_min_cutoff: float = 14.0,
         filter_beta: float = 0.25,
+        pelvis_foot_min_cutoff: Optional[float] = None,
+        pelvis_foot_beta: Optional[float] = None,
         torso_rot_filter_enabled: bool = True,
         torso_rot_min_cutoff: float = 6.0,
         torso_rot_beta: float = 0.15,
@@ -363,7 +370,21 @@ class DirectSE3Retargeter(Retargeter):
         self.max_scale = float(max_scale)
         self.remove_hip_yaw = bool(remove_hip_yaw)
         self.filter_enabled = bool(filter_enabled)
-        self._pos_filter = _OneEuroPosFilter(min_cutoff=filter_min_cutoff, beta=filter_beta)
+        self.filter_min_cutoff = float(filter_min_cutoff)
+        self.filter_beta = float(filter_beta)
+        self.pelvis_foot_min_cutoff = float(pelvis_foot_min_cutoff) if pelvis_foot_min_cutoff is not None else None
+        self.pelvis_foot_beta = float(pelvis_foot_beta) if pelvis_foot_beta is not None else None
+        if self.pelvis_foot_min_cutoff is not None or self.pelvis_foot_beta is not None:
+            mc_arr = np.full((14, 1), self.filter_min_cutoff, dtype=np.float64)
+            bt_arr = np.full((14, 1), self.filter_beta, dtype=np.float64)
+            # Pelvis (0) and left/right ankles (3, 6): lower onset phase lag for stepping & squatting
+            if self.pelvis_foot_min_cutoff is not None:
+                mc_arr[[0, 3, 6], 0] = self.pelvis_foot_min_cutoff
+            if self.pelvis_foot_beta is not None:
+                bt_arr[[0, 3, 6], 0] = self.pelvis_foot_beta
+            self._pos_filter = _OneEuroPosFilter(min_cutoff=mc_arr, beta=bt_arr)
+        else:
+            self._pos_filter = _OneEuroPosFilter(min_cutoff=self.filter_min_cutoff, beta=self.filter_beta)
         self.torso_rot_filter_enabled = bool(torso_rot_filter_enabled)
         self._torso_rot_filter = _OneEuroQuatFilter(min_cutoff=torso_rot_min_cutoff, beta=torso_rot_beta)
 
