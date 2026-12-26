@@ -331,10 +331,10 @@ sdk_a:
     be applied here.
   imu_input_frame: sdk_body_euler
   prefer_imu_quat: true
-  # Pure SDK-A by default (1:1 aligned with sdk_a_hardware.yaml).
-  # To enable the full 4-component stack in sim, uncomment the two lines below:
-  # bplus_bundle: policy/sdk_a_to/bundles/bplus_tg3_torso_c2500_lowfar_swa
-  # ground_bridge_bundle: policy/sdk_a_to/bundles/ground_bridge_v6_v2_2_balanced_swa
+  # Frozen hardware-aligned 4-component stack (1:1 aligned with sdk_a_hardware.yaml):
+  bplus_bundle: policy/sdk_a_to/bundles/bplus_tg3_hw_v3_s20_sf2500
+  ground_bridge_bundle: policy/sdk_a_to/bundles/ground_bridge_v6_hw_v3_swa130_160
+  clamp_parallel_ankles: false
   torque_limit_enabled: true
   torque_limit_scale: 0.95
   action_filter_enabled: false

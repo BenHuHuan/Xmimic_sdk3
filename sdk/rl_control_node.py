@@ -384,162 +384,193 @@ class XMIGCSControlNode(Node):
 
         # Wait for first sensor feedback and latch initial state (e.g. STOP hold pose)
         # from actual measured joint positions before the first command is sent.
-        if self._sync_ros_drain:
-            self.drain_ros_once(timeout_sec=0.02, max_callbacks=12)
-        self._update_robot_data(self.control_flag, time_passed)
-        self._first_feedback_ready.set()
-        self.robot_fsm.state_objects[self.robot_fsm.get_current_state()].on_enter()
-
-        while self.control_running and rclpy.ok():
-
-            # 刷新深度帧(orbbec 直采路径; ROS 路径为空操作),
-            # 必须在 run_fsm 之前, 策略读到的是本拍最新帧
-            # start_time = time.perf_counter()
-            self.robot_interface.refresh_depth()
-
-            # 运行FSM
-            loop_start = time.perf_counter()
-            # Pull freshest depth=1 sensor messages synchronously right before inference
-            # (zero background rclpy GIL contention during TensorRT execution).
+        try:
             if self._sync_ros_drain:
-                self.drain_ros_once(timeout_sec=0.0, max_callbacks=8)
-            # Consume latest feedback immediately before inference, not before the
-            # previous tick's sleep (which introduced one full control-tick delay).
-            self._process_controller_data()
+                self.drain_ros_once(timeout_sec=0.02, max_callbacks=12)
             self._update_robot_data(self.control_flag, time_passed)
-            fsm_started = time.perf_counter()
-            fsm_flag = self.robot_data.control_flag
-            if self._safe_shutdown_requested.is_set():
-                passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
-                if passive_obj is not None:
-                    if not self._safe_shutdown_engaged:
-                        self._safe_shutdown_engaged = True
-                        if self.safe_shutdown_zero_damping:
-                            passive_obj.request_zero_damping_exit()
-                    shutdown_flag = ControlFlag()
-                    shutdown_flag.fsm_state_command = 'gotoPASSIVE'
-                    fsm_flag = shutdown_flag
-            self.robot_fsm.run_fsm(fsm_flag)
-            fsm_ms = (time.perf_counter() - fsm_started) * 1000
+            self._first_feedback_ready.set()
+            self.robot_fsm.state_objects[self.robot_fsm.get_current_state()].on_enter()
 
-            # 发布控制命令
-            self.robot_interface.update_param(current_state=self.robot_fsm.get_current_state())
-            self._send_control_commands(self.robot_data.control_flag)
-            if self.telemetry_sidecar_tx is not None or self.telemetry_recorder is not None:
-                # Keep blackbox telemetry cleanly at ~50 Hz even when inner ankle loop runs at 100 Hz (dt=0.01)
-                if not hasattr(self, '_telemetry_tick_counter'):
-                    self._telemetry_tick_counter = 0
-                    self._telemetry_decim = max(1, int(round(0.02 / max(float(self.dt or 0.02), 1e-4))))
-                self._telemetry_tick_counter += 1
-                emit_telem = (self._telemetry_tick_counter % self._telemetry_decim) == 0
-                if emit_telem:
-                    try:
-                        cur_st = self.robot_fsm.get_current_state()
-                        st_obj = self.robot_fsm.state_objects.get(cur_st)
-                        pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
-                        cmode = int(getattr(st_obj, 'active_mode', -1))
-                        pl_stats = getattr(self.robot_interface, 'last_power_limit_stats', None)
-                        pico_snap = None
-                        bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
-                        if bfm_obj is not None and hasattr(bfm_obj, 'telemetry_snapshot'):
-                            if cur_st == FSMStateName.SCALEBFM or getattr(bfm_obj, '_teleop_started', False):
-                                pico_snap = bfm_obj.telemetry_snapshot()
-                        t_mono_ns = time.monotonic_ns()
-                        t_wall_ns = time.time_ns()
-                        if self.telemetry_sidecar_tx is not None:
-                            self.telemetry_sidecar_tx.emit(
-                                ctrl_t_mono_ns=t_mono_ns,
-                                ctrl_t_wall_ns=t_wall_ns,
-                                fsm_state_name=cur_st.name,
-                                fsm_state_id=int(cur_st.value),
-                                fsm_ms=fsm_ms,
-                                policy_infer_ms=pol_ms,
-                                control_mode=cmode,
-                                cmd_q_d_s=self.robot_data.q_d_s_[6:35],
-                                cmd_q_d_p=self.robot_data.q_d_p_[6:35],
-                                cmd_tau_d_p=self.robot_data.tau_d_p_[6:35],
-                                power_limit_stats=pl_stats,
-                                pico_state=pico_snap,
-                            )
-                        if self.telemetry_recorder is not None:
-                            self.telemetry_recorder.record_sync_tick(
-                                robot_data=self.robot_data,
-                                fsm_state_name=cur_st.name,
-                                fsm_state_id=int(cur_st.value),
-                                fsm_ms=fsm_ms,
-                                policy_infer_ms=pol_ms,
-                                control_mode=cmode,
-                                power_limit_stats=pl_stats,
-                                sidecar={
-                                    "ctrl_t_mono_ns": t_mono_ns,
-                                    "ctrl_t_wall_ns": t_wall_ns,
-                                    "pico_state": pico_snap,
-                                } if pico_snap is not None else None,
-                            )
-                    except Exception:
-                        pass
-            if self._safe_shutdown_requested.is_set():
-                passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
-                if (
-                    passive_obj is not None
-                    and self.robot_fsm.get_current_state() == FSMStateName.PASSIVE
-                    and passive_obj.is_complete
-                ):
-                    self._safe_shutdown_extra_ticks += 1
-                    if self._safe_shutdown_extra_ticks >= 3:
-                        self._safe_shutdown_done.set()
-                        break
-            if self.control_tool == 'websocket':
-                self.websocket_controller.complete_terminal_requests()
+            while self.control_running and rclpy.ok():
 
-            # Low-rate diagnostics, separate from motor commands and terminal input.
-            if not hasattr(self, '_perf_window'):
-                self._perf_window = loop_start
-                self._perf_count = 0
-                self._perf_fsm_ms = 0.0
-            self._perf_count += 1
-            self._perf_fsm_ms += fsm_ms
-            elapsed = time.perf_counter() - self._perf_window
-            if elapsed >= 0.5:
-                sdka_obj = self.robot_fsm.state_objects.get(FSMStateName.SDK_A)
-                flt_alpha = float(sdka_obj.action_filter_alpha) if (sdka_obj and getattr(sdka_obj, 'action_filter_enabled', False)) else 0.0
-                message = String()
-                message.data = json.dumps(dict(
-                    control_hz=self._perf_count / elapsed,
-                    fsm_ms=self._perf_fsm_ms / self._perf_count,
-                    state=self.robot_fsm.get_current_state().name,
-                    filter_alpha=flt_alpha,
-                    wall_time=time.time()))
-                self.performance_pub.publish(message)
-                self._perf_window = time.perf_counter()
-                self._perf_count = 0
-                self._perf_fsm_ms = 0.0
+                # 刷新深度帧(orbbec 直采路径; ROS 路径为空操作),
+                # 必须在 run_fsm 之前, 策略读到的是本拍最新帧
+                # start_time = time.perf_counter()
+                self.robot_interface.refresh_depth()
 
-            # 更新时间戳
-            time_passed += self.dt
+                # 运行FSM
+                loop_start = time.perf_counter()
+                # Pull freshest depth=1 sensor messages synchronously right before inference
+                # (zero background rclpy GIL contention during TensorRT execution).
+                if self._sync_ros_drain:
+                    self.drain_ros_once(timeout_sec=0.0, max_callbacks=8)
+                # Consume latest feedback immediately before inference, not before the
+                # previous tick's sleep (which introduced one full control-tick delay).
+                self._process_controller_data()
+                self._update_robot_data(self.control_flag, time_passed)
+                fsm_started = time.perf_counter()
+                fsm_flag = self.robot_data.control_flag
+                if self._safe_shutdown_requested.is_set():
+                    passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
+                    if passive_obj is not None:
+                        if not self._safe_shutdown_engaged:
+                            self._safe_shutdown_engaged = True
+                            if self.safe_shutdown_zero_damping:
+                                passive_obj.request_zero_damping_exit()
+                        shutdown_flag = ControlFlag()
+                        shutdown_flag.fsm_state_command = 'gotoPASSIVE'
+                        fsm_flag = shutdown_flag
+                self.robot_fsm.run_fsm(fsm_flag)
+                fsm_ms = (time.perf_counter() - fsm_started) * 1000
 
+                # 发布控制命令
+                self.robot_interface.update_param(current_state=self.robot_fsm.get_current_state())
+                self._send_control_commands(self.robot_data.control_flag)
+                if self.telemetry_sidecar_tx is not None or self.telemetry_recorder is not None:
+                    # Keep blackbox telemetry cleanly at ~50 Hz even when inner ankle loop runs at 100 Hz (dt=0.01)
+                    if not hasattr(self, '_telemetry_tick_counter'):
+                        self._telemetry_tick_counter = 0
+                        self._telemetry_decim = max(1, int(round(0.02 / max(float(self.dt or 0.02), 1e-4))))
+                    self._telemetry_tick_counter += 1
+                    emit_telem = (self._telemetry_tick_counter % self._telemetry_decim) == 0
+                    if emit_telem:
+                        try:
+                            cur_st = self.robot_fsm.get_current_state()
+                            st_obj = self.robot_fsm.state_objects.get(cur_st)
+                            if hasattr(st_obj, 'last_infer_ms'):
+                                pol_ms = float(getattr(st_obj, 'last_infer_ms', 0.0))
+                            else:
+                                pol_ms = float(getattr(getattr(st_obj, 'backend', None), 'last_infer_ms', 0.0))
+                            cmode = int(getattr(st_obj, 'active_mode', -1))
+                            pl_stats = getattr(self.robot_interface, 'last_power_limit_stats', None)
+                            # P0-1 fix: SDK-A 4-Comp mirrors power limiting before writing q_d_s for
+                            # post-limiter writeback, so robot_interface sees an already-clamped target.
+                            # Merge both layers so blackbox & dashboard record the true pre-clamp power/alpha.
+                            sdka_pl = getattr(st_obj, 'power_limit_telemetry', None) if cur_st == FSMStateName.SDK_A else None
+                            if isinstance(sdka_pl, dict) and sdka_pl.get('active'):
+                                ri_pl = pl_stats if isinstance(pl_stats, dict) and pl_stats.get('active') else None
+                                if ri_pl is None:
+                                    pl_stats = dict(sdka_pl)
+                                else:
+                                    merged = dict(ri_pl)
+                                    sdka_clip = bool(sdka_pl.get('clipped', False))
+                                    ri_clip = bool(ri_pl.get('clipped', False))
+                                    merged['clipped'] = sdka_clip or ri_clip
+                                    merged['alpha'] = float(sdka_pl.get('alpha', 1.0)) * float(ri_pl.get('alpha', 1.0))
+                                    merged['p_before_w'] = max(
+                                        float(sdka_pl.get('p_before_w', 0.0)),
+                                        float(ri_pl.get('p_before_w', 0.0)),
+                                    )
+                                    merged['p_after_w'] = float(ri_pl.get('p_after_w', sdka_pl.get('p_after_w', 0.0)))
+                                    pl_stats = merged
+                            pico_snap = None
+                            bfm_obj = self.robot_fsm.state_objects.get(FSMStateName.SCALEBFM)
+                            if bfm_obj is not None and hasattr(bfm_obj, 'telemetry_snapshot'):
+                                if cur_st == FSMStateName.SCALEBFM or getattr(bfm_obj, '_teleop_started', False):
+                                    pico_snap = bfm_obj.telemetry_snapshot()
+                            t_mono_ns = time.monotonic_ns()
+                            t_wall_ns = time.time_ns()
+                            if self.telemetry_sidecar_tx is not None:
+                                self.telemetry_sidecar_tx.emit(
+                                    ctrl_t_mono_ns=t_mono_ns,
+                                    ctrl_t_wall_ns=t_wall_ns,
+                                    fsm_state_name=cur_st.name,
+                                    fsm_state_id=int(cur_st.value),
+                                    fsm_ms=fsm_ms,
+                                    policy_infer_ms=pol_ms,
+                                    control_mode=cmode,
+                                    cmd_q_d_s=self.robot_data.q_d_s_[6:35],
+                                    cmd_q_d_p=self.robot_data.q_d_p_[6:35],
+                                    cmd_tau_d_p=self.robot_data.tau_d_p_[6:35],
+                                    power_limit_stats=pl_stats,
+                                    pico_state=pico_snap,
+                                )
+                            if self.telemetry_recorder is not None:
+                                self.telemetry_recorder.record_sync_tick(
+                                    robot_data=self.robot_data,
+                                    fsm_state_name=cur_st.name,
+                                    fsm_state_id=int(cur_st.value),
+                                    fsm_ms=fsm_ms,
+                                    policy_infer_ms=pol_ms,
+                                    control_mode=cmode,
+                                    power_limit_stats=pl_stats,
+                                    sidecar={
+                                        "ctrl_t_mono_ns": t_mono_ns,
+                                        "ctrl_t_wall_ns": t_wall_ns,
+                                        "pico_state": pico_snap,
+                                    } if pico_snap is not None else None,
+                                )
+                        except Exception:
+                            pass
+                if self._safe_shutdown_requested.is_set():
+                    passive_obj = self.robot_fsm.state_objects.get(FSMStateName.PASSIVE)
+                    if (
+                        passive_obj is not None
+                        and self.robot_fsm.get_current_state() == FSMStateName.PASSIVE
+                        and passive_obj.is_complete
+                    ):
+                        self._safe_shutdown_extra_ticks += 1
+                        if self._safe_shutdown_extra_ticks >= 3:
+                            self._safe_shutdown_done.set()
+                            break
+                if self.control_tool == 'websocket':
+                    self.websocket_controller.complete_terminal_requests()
 
-            # end_time = time.perf_counter()
-            # execution_time = end_time - start_time
-            # print(f"[Control loop] executed in {execution_time:.6f} seconds")
+                # Low-rate diagnostics, separate from motor commands and terminal input.
+                if not hasattr(self, '_perf_window'):
+                    self._perf_window = loop_start
+                    self._perf_count = 0
+                    self._perf_fsm_ms = 0.0
+                self._perf_count += 1
+                self._perf_fsm_ms += fsm_ms
+                elapsed = time.perf_counter() - self._perf_window
+                if elapsed >= 0.5:
+                    sdka_obj = self.robot_fsm.state_objects.get(FSMStateName.SDK_A)
+                    flt_alpha = float(sdka_obj.action_filter_alpha) if (sdka_obj and getattr(sdka_obj, 'action_filter_enabled', False)) else 0.0
+                    prot_tele = getattr(sdka_obj, 'protection_telemetry', None) if sdka_obj else None
+                    message = String()
+                    message.data = json.dumps(dict(
+                        control_hz=self._perf_count / elapsed,
+                        fsm_ms=self._perf_fsm_ms / self._perf_count,
+                        state=self.robot_fsm.get_current_state().name,
+                        filter_alpha=flt_alpha,
+                        protection_owner=(prot_tele or {}).get('owner') if isinstance(prot_tele, dict) else None,
+                        wall_time=time.time()))
+                    self.performance_pub.publish(message)
+                    self._perf_window = time.perf_counter()
+                    self._perf_count = 0
+                    self._perf_fsm_ms = 0.0
 
-            # 控制频率
-            self._precise_sleep_until(loop_start + self.dt)
+                # 更新时间戳
+                time_passed += self.dt
 
-            if not hasattr(self, "control_freq_print_counter"):
-                self.control_freq_print_counter = 0
-                self._freq_print_period = max(1, int(round(6.0 / max(float(self.dt or 0.02), 1e-4))))
-            self.control_freq_print_counter += 1
-            if self.control_freq_print_counter >= self._freq_print_period:
-                print(
-                    f"current control freq: {1/(time.perf_counter() - loop_start):.2f} Hz"
-                )
-                self.control_freq_print_counter = 0
+                # 控制频率
+                self._precise_sleep_until(loop_start + self.dt)
 
-
-        # 控制线程退出前销毁本线程创建的 cv 调试窗口(同线程创建/销毁)
-        self.robot_interface.finish_control()
-        self.get_logger().info("RL control loop ended")
+                if not hasattr(self, "control_freq_print_counter"):
+                    self.control_freq_print_counter = 0
+                    self._freq_print_period = max(1, int(round(6.0 / max(float(self.dt or 0.02), 1e-4))))
+                self.control_freq_print_counter += 1
+                if self.control_freq_print_counter >= self._freq_print_period:
+                    print(
+                        f"current control freq: {1/(time.perf_counter() - loop_start):.2f} Hz"
+                    )
+                    self.control_freq_print_counter = 0
+        except Exception as exc:
+            import traceback
+            from common.fsm_transition import emit_console_error
+            tb = traceback.format_exc()
+            emit_console_error(f"[CRITICAL] 50 Hz RL control loop aborted unexpectedly: {exc!r}")
+            print(tb, flush=True)
+            self.get_logger().error(f"RL control loop crashed: {exc!r}\n{tb}")
+        finally:
+            self.control_running = False
+            # 控制线程退出前销毁本线程创建的 cv 调试窗口(同线程创建/销毁)
+            try:
+                self.robot_interface.finish_control()
+            except Exception:
+                pass
+            self.get_logger().info("RL control loop ended")
 
     def _precise_sleep_until(self, target_time):
         """精确睡眠到目标时间"""

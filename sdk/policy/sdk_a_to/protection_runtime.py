@@ -155,12 +155,34 @@ class BPlusStepRunner:
 class AutonomousBridgeClock:
     """Exact NumPy mirror of `VoluntaryOwner` + upstream `B_PLUS` preemption."""
 
-    def __init__(self, *, decision_steps: int = 5, transition_steps: int = 5, dt: float = 0.02):
+    def __init__(
+        self,
+        *,
+        decision_steps: int = 5,
+        transition_steps: int = 5,
+        dt: float = 0.02,
+        no_hard_skip: bool = False,
+        fade_curve: str = "linear",
+        entry_ramp_steps: int = 0,
+        max_step_delta_rad: float = 0.0,
+        scale: np.ndarray | None = None,
+    ):
         if decision_steps < 1 or transition_steps < 1:
             raise ValueError("decision_steps and transition_steps must be >= 1")
+        if fade_curve not in ("linear", "cosine"):
+            raise ValueError(f"Unsupported fade_curve: {fade_curve}")
+        if int(entry_ramp_steps) < 0 or float(max_step_delta_rad) < 0.0:
+            raise ValueError("entry_ramp_steps and max_step_delta_rad must be >= 0")
+        if float(max_step_delta_rad) > 0.0 and scale is None:
+            raise ValueError("scale is required when max_step_delta_rad > 0")
         self.decision = int(decision_steps)
         self.transition = int(transition_steps)
         self.dt = float(dt)
+        self.no_hard_skip = bool(no_hard_skip)
+        self.fade_curve = str(fade_curve)
+        self.entry_ramp = int(entry_ramp_steps)
+        self.max_step_delta_rad = float(max_step_delta_rad)
+        self.scale = None if scale is None else np.asarray(scale, dtype=np.float32).reshape(1, 29).copy()
         self.reset()
 
     def reset(self, *, active_immediately: bool = False, previous_raw: np.ndarray | None = None) -> None:
@@ -174,15 +196,18 @@ class AutonomousBridgeClock:
         self.started = False
         self.fading = False
         self.fade_count = 0
+        self.entry_count = 0
         self.request_time = float("nan")
         self.release_time = float("nan")
         if previous_raw is None:
             self.last_raw = None
             self.anchor = None
+            self.entry_anchor = None
         else:
             raw = np.asarray(previous_raw, dtype=np.float32).reshape(1, 29).copy()
             self.last_raw = raw
             self.anchor = raw.copy()
+            self.entry_anchor = raw.copy()
 
     def on_protection_alpha(self, alpha: float, previous_raw: np.ndarray) -> bool:
         """Update ownership state from `B_PLUS` alpha. Returns True if a NEW bridge option just started."""
@@ -212,7 +237,8 @@ class AutonomousBridgeClock:
         prop = np.asarray(proposed_raw, dtype=np.float32).reshape(1, 29)
         sdk = np.asarray(sdk_raw, dtype=np.float32).reshape(1, 29)
         start = self.eligible() and bool(request)
-        skip = start and (not self.started)
+        immediate = start and (not self.started)
+        skip = immediate and (not self.no_hard_skip)
         if start:
             self.request_time = self.age * self.dt
         if skip:
@@ -221,15 +247,34 @@ class AutonomousBridgeClock:
         if self.last_raw is None:
             self.last_raw = sdk.copy()
             self.anchor = sdk.copy()
+        if self.entry_anchor is None:
+            self.entry_anchor = self.last_raw.copy()
         if start and (not skip):
             self.anchor = self.last_raw.copy()
             self.fading = True
         active = (not self.released) and (not self.fading)
+
+        active_cmd = prop
+        if self.entry_ramp > 0:
+            if active:
+                self.entry_count += 1
+            u_in = min(1.0, max(0.0, self.entry_count / float(self.entry_ramp)))
+            w_in = float(0.5 * (1.0 - math.cos(math.pi * u_in)))
+            active_cmd = self.entry_anchor * (1.0 - w_in) + active_cmd * w_in
+        if self.max_step_delta_rad > 0.0:
+            delta_rad = (active_cmd - self.last_raw) * self.scale
+            bounded_rad = self.max_step_delta_rad * np.tanh(delta_rad / self.max_step_delta_rad)
+            active_cmd = self.last_raw + bounded_rad / self.scale
+
         if self.fading:
             self.fade_count += 1
-        fade_alpha = float(np.clip(1.0 - self.fade_count / float(self.transition), 0.0, 1.0))
+        progress = float(np.clip(self.fade_count / float(self.transition), 0.0, 1.0))
+        if self.fade_curve == "cosine":
+            fade_alpha = float(0.5 * (1.0 + math.cos(math.pi * progress)))
+        else:
+            fade_alpha = float(np.clip(1.0 - progress, 0.0, 1.0))
         fade = self.anchor * fade_alpha + sdk * (1.0 - fade_alpha)
-        command = prop.copy() if active else sdk.copy()
+        command = active_cmd.copy() if active else sdk.copy()
         if self.fading:
             command = fade.astype(np.float32, copy=False)
         finished = self.fading and (self.fade_count >= self.transition)
@@ -265,6 +310,11 @@ class AutonomousGroundBridgeRunner:
             decision_steps=int(self.cfg["decision_steps"]),
             transition_steps=int(self.cfg["transition_steps"]),
             dt=0.02,
+            no_hard_skip=bool(self.cfg.get("no_hard_skip", False)),
+            fade_curve=str(self.cfg.get("fade_curve", "linear")),
+            entry_ramp_steps=int(self.cfg.get("entry_ramp_steps", 0)),
+            max_step_delta_rad=float(self.cfg.get("max_step_delta_rad", 0.0)),
+            scale=self.scale,
         )
         opt = ort.SessionOptions()
         opt.intra_op_num_threads = 1
@@ -391,7 +441,14 @@ class ProtectionStackRuntime:
                     target = gb_target
                     exec_raw = gb_raw
                     self.bplus.previous[0, :] = target
-                    owner = "GROUND_BRIDGE" if bridge_active else "GROUND_BRIDGE_FADE"
+                    # P2 parity fix: on final fade tick (fade_alpha==0, clock.released==True),
+                    # output is 100% sdk_raw so owner="SDK_A" keeps sync_executed_target aligned.
+                    if bridge_active:
+                        owner = "GROUND_BRIDGE"
+                    elif self.bridge.clock.released:
+                        owner = "SDK_A"
+                    else:
+                        owner = "GROUND_BRIDGE_FADE"
 
         if self.clamp_parallel_ankles and owner != "SDK_A":
             target = clamp_tiangong3_parallel_ankles(target)
@@ -408,3 +465,30 @@ class ProtectionStackRuntime:
             "bridge_triggers": int(self.bridge.clock.triggers) if self.bridge is not None else 0,
         }
         return target, exec_raw, dict(self.last_telemetry)
+
+    def sync_executed_target(
+        self,
+        executed_target_29: np.ndarray,
+        *,
+        owner: str | None = None,
+    ) -> np.ndarray | None:
+        """Split-authority post-limiter state writeback (prevents delta_prev / B_PLUS integrator windup).
+
+        Call AFTER outer torque (0.95x) + power (3000W@0.12) clamping:
+          - Always updates `bplus.previous` to the truly executed serial target.
+          - When `owner == "SDK_A"`: returns `None` so caller preserves `SDK-A`'s raw_action
+            training contract (v3 54k expects unclamped raw_action feedback).
+          - When `owner != "SDK_A"` (`B_PLUS_SAFEFALL` / `GROUND_BRIDGE` / `GROUND_BRIDGE_FADE`):
+            syncs `bridge.clock.last_raw` to the clamped target and returns `exec_raw_29` so
+            caller overwrites `SDK-A.previous_action`.
+        """
+        eff_owner = owner or str(self.last_telemetry.get("owner", "SDK_A"))
+        exec_t = np.asarray(executed_target_29, dtype=np.float32).reshape(29)
+        self.bplus.previous[0, :] = exec_t
+        if eff_owner == "SDK_A":
+            return None
+        exec_raw = ((exec_t - self.offset) / self.scale).astype(np.float32)
+        if self.bridge is not None:
+            raw_1 = exec_raw.reshape(1, 29).copy()
+            self.bridge.clock.last_raw = raw_1
+        return exec_raw

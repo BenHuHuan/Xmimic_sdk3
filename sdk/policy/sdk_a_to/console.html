@@ -12,7 +12,7 @@ button.active{background:#1b8f4b;color:#fff;border-color:#15723b;font-weight:600
 #btn_PASSIVE.active{background:#ea580c;color:#fff;border-color:#c2410c}
 #filter_toggle.active{background:#1b8f4b;color:#fff}
 </style>
-<h1>Tiangong 3 · SDK-A TO 30k</h1>
+<h1>Tiangong 3 · SDK-A 4-Comp (v3 54k)</h1>
 <div class="bar" id="status">Connecting...</div>
 <div class="bar">
   <div class="label">FSM 状态切换 (空格键急停锁死 STOP)</div>
@@ -34,8 +34,8 @@ button.active{background:#1b8f4b;color:#fff;border-color:#15723b;font-weight:600
 <div class="bar">
   <div class="label">SDK-A 参考动作窗口 (REF)</div>
   <button id="ref_STAND" onclick="send('ref_stand')">REF STAND (184)</button>
-  <button id="ref_DANCE" onclick="send('ref_dance')">REF DANCE (250..430)</button>
-  <button id="ref_FULL" onclick="send('ref_full')">REF FULL (0..6573)</button>
+  <button id="ref_DANCE" onclick="send('ref_dance')">REF DANCE (750..930)</button>
+  <button id="ref_FULL" onclick="send('ref_full')">REF FULL (0..7073)</button>
 </div>
 <p style="font-size:15px;color:#666">STOP 为软件位置保持态，非硬件断电急停。</p>
 <script>
@@ -56,7 +56,8 @@ async function pollStatus(){
     const fc=s.filter_cutoff_hz?` (${s.filter_cutoff_hz.toFixed(1)}Hz)`:'';
     const ftxt=s.filter_enabled?`ON α=${s.filter_alpha}${fc}`:'OFF (RAW)';
     const pstage=s.state==='PASSIVE'&&s.passive_stage&&s.passive_stage!=='PASSIVE'?` (${s.passive_stage})`:'';
-    document.getElementById('status').textContent=`Connected | State: ${s.state}${pstage} | Filter: ${ftxt} | REF: ${s.ref_name} (${s.ref_start}..${s.ref_end})`;
+    const prot=s.protection?` | 4-Comp: ${s.protection.owner||'SDK_A'} (p=${Number(s.protection.probability||0).toFixed(2)}, br=${Number(s.protection.bridge_triggers||0)})`:'';
+    document.getElementById('status').textContent=`Connected | State: ${s.state}${pstage}${prot} | Filter: ${ftxt} | REF: ${s.ref_name} (${s.ref_start}..${s.ref_end})`;
     ['ZERO','FIX','SDK-A','WALK','PASSIVE'].forEach(k=>{const el=document.getElementById('btn_'+k);if(el)el.classList.toggle('active',s.state===k)});
     if(s.ref_presets){
       const ps=s.ref_presets;

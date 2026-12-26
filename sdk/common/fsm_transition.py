@@ -197,6 +197,18 @@ class JointWarmStartBlender:
         self.elapsed_s = 0.0
         self.active = (self.leg_duration_s > 0.0) or (self.upper_duration_s > 0.0) or (self.gain_duration_s > 0.0)
 
+    def yield_position_keep_gains(self) -> None:
+        """Immediately yield position blending (e.g. SafeFall/GroundBridge preemption)
+        while allowing any in-progress `gain_duration_s` ramp (e.g. PASSIVE 0 -> kp)
+        to complete smoothly without a single-tick stiffness slam."""
+        if not self.active:
+            return
+        self.leg_duration_s = 0.0
+        self.upper_duration_s = 0.0
+        self._duration_locked = True
+        if self.gain_duration_s <= 1e-9 or self.elapsed_s >= self.gain_duration_s - 1e-9:
+            self.active = False
+
     def step(
         self,
         target_q: np.ndarray,
