@@ -28,6 +28,7 @@ from .torque_limiter import (
     clamp_pd_target_by_total_power,
     enforce_wire_float32_torque_limit,
     load_sim_effort_limits,
+    parse_power_limit_config,
 )
 import functools
 import time
@@ -43,7 +44,10 @@ from geometry_msgs.msg import TwistStamped
 from std_msgs.msg import Float64
 from FSM.fsm_base import FSMStateName
 # from common import orbbec_camera  # 相机驱动由外部 ROS 节点负责
-import cv2 as cv
+try:
+    import cv2 as cv
+except Exception:
+    cv = None
 
 def timing_decorator(func):
     """
@@ -317,59 +321,23 @@ class RobotInterfaceImpl(RobotInterface):
             flush=True,
         )
 
-        # Opt-in whole-body electrical power limit (always False unless explicitly enabled in YAML).
-        pl_cfg = interface_config.get('power_limit') or {}
-        self.power_limit_enabled = bool(pl_cfg.get('enabled', False))
-        self.power_limit_peak_w = float(pl_cfg.get('peak_power_w', 2700.0))
-        self.power_limit_idle_w = float(pl_cfg.get('idle_power_w', 168.0))
-        self.power_limit_efficiency = float(pl_cfg.get('efficiency', 0.85))
-        r_raw = pl_cfg.get('winding_resistance_ohm')
-        if r_raw is not None:
-            if np.isscalar(r_raw):
-                r_val = float(r_raw)
-                if not np.isfinite(r_val) or r_val < 0.0:
-                    raise ValueError("power_limit.winding_resistance_ohm scalar must be finite and >= 0")
-                self.power_limit_winding_r = np.full(self.id_map.whole_motor_nums, r_val, dtype=np.float64)
-            else:
-                r_arr = np.asarray(r_raw, dtype=np.float64)
-                if r_arr.shape != (self.id_map.whole_motor_nums,) or not np.isfinite(r_arr).all() or np.any(r_arr < 0.0):
-                    raise ValueError("power_limit.winding_resistance_ohm must be a scalar or 29 non-negative finite floats")
-                self.power_limit_winding_r = r_arr
-        else:
-            self.power_limit_winding_r = None
-        pct_raw = pl_cfg.get('power_ct_scale')
-        if pct_raw is not None:
-            pct_arr = np.asarray(pct_raw, dtype=np.float64)
-            if pct_arr.shape != (self.id_map.whole_motor_nums,) or not np.isfinite(pct_arr).all() or np.any(pct_arr <= 0.0):
-                raise ValueError("power_limit.power_ct_scale must be 29 positive finite floats")
-            self.power_limit_ct_scale = pct_arr
-        else:
-            self.power_limit_ct_scale = None
-        br_raw = pl_cfg.get('branch_current_limits_a')
-        if br_raw is not None:
-            if not isinstance(br_raw, dict) or len(br_raw) == 0:
-                raise ValueError("power_limit.branch_current_limits_a must be a non-empty mapping")
-            self.power_limit_branch_limits_a = {str(k): float(v) for k, v in br_raw.items()}
-        else:
-            self.power_limit_branch_limits_a = None
-        self.power_limit_bus_volt_v = float(pl_cfg.get('bus_voltage_v', 48.0))
-        pl_state_names = pl_cfg.get('states', ['SDK_A', 'FIX', 'ZERO', 'WALKAMP', 'MULTIAMP', 'DEXAMP', 'SCALEBFM'])
-        self.power_limit_states = {state_map[name] for name in pl_state_names if name in state_map}
-        pl_env = os.environ.get('XMIGCS_POWER_LIMIT')
-        if pl_env is not None and pl_env.strip() != '':
-            pl_env_text = pl_env.strip().lower()
-            if pl_env_text in ('off', '0', 'false', 'no', 'disable', 'disabled'):
-                self.power_limit_enabled = False
-                pl_source = 'cli'
-            else:
-                pl_env_w = float(pl_env_text)
-                if not math.isfinite(pl_env_w) or pl_env_w <= 0.0:
-                    raise ValueError(f"XMIGCS_POWER_LIMIT must be finite > 0 or 'off', got {pl_env!r}")
-                self.power_limit_enabled = True
-                self.power_limit_peak_w = pl_env_w
-                pl_source = 'cli'
-        else:
-            pl_source = 'yaml'
+        # Opt-in whole-body electrical power limit (unified parser shared with FSMStateSDKA).
+        pl_parsed = parse_power_limit_config(
+            config,
+            expected_dof=self.id_map.whole_motor_nums,
+        )
+        self.power_limit_enabled = bool(pl_parsed["enabled"])
+        self.power_limit_peak_w = float(pl_parsed["peak_power_w"])
+        self.power_limit_idle_w = float(pl_parsed["idle_power_w"])
+        self.power_limit_efficiency = float(pl_parsed["efficiency"])
+        self.power_limit_winding_r = pl_parsed["winding_resistance_ohm"]
+        self.power_limit_ct_scale = pl_parsed["power_ct_scale"]
+        self.power_limit_branch_limits_a = pl_parsed["branch_current_limits_a"]
+        self.power_limit_bus_volt_v = float(pl_parsed["bus_voltage_v"])
+        self.power_limit_states = {
+            state_map[name] for name in pl_parsed["state_names"] if name in state_map
+        }
+        pl_source = str(pl_parsed["source"])
         r_disp = 'None' if self.power_limit_winding_r is None else f"{float(np.mean(self.power_limit_winding_r)):.4g} ohm"
         ct_src = 'custom' if self.power_limit_ct_scale is not None else 'yaml'
         print(
@@ -382,6 +350,8 @@ class RobotInterfaceImpl(RobotInterface):
         self.depth_cfg = interface_config.get('depth', {})
         self.depth_type = self.depth_cfg.get('type', 'disable')
         self.camera_debug_vis = self.depth_cfg.get('debug_vis', False)
+        if (self.depth_type != 'disable' or self.camera_debug_vis) and cv is None:
+            raise RuntimeError("OpenCV (cv2) failed to import but depth camera or camera_debug_vis is enabled")
 
         self.depth_w_ = int(self.depth_cfg['width'])
         self.depth_h_ = int(self.depth_cfg['height'])
@@ -883,7 +853,8 @@ class RobotInterfaceImpl(RobotInterface):
     def close_debug_window(self):
         """主线程(destroy_node)销毁调试窗口"""
         if self._depth_win_open or self._policy_win_open:
-            cv.destroyAllWindows()
+            if cv is not None:
+                cv.destroyAllWindows()
             self._depth_win_open = False
             self._policy_win_open = False
 
@@ -1265,7 +1236,18 @@ class RobotInterfaceImpl(RobotInterface):
         # 3.0 sptlib 使用返回值；不再向预分配数组原地写入。
         success, q_a_s, qdot_a_s, tor_a_s = self.fun_s2p.get_s_state()
         if not success or any(np.asarray(x).shape != (4,) or not np.isfinite(x).all() for x in (q_a_s, qdot_a_s, tor_a_s)):
-            raise RuntimeError("sptlib get_s_state failed or returned invalid/non-finite ankle state")
+            # Never crash the real-time 50 Hz control loop on a transient/extreme parallel ankle encoder glitch:
+            # preserve last valid finite serial ankle feedback and emit a rate-limited warning.
+            if not hasattr(self, "_ankle_fk_warn_cnt"):
+                self._ankle_fk_warn_cnt = 0
+            self._ankle_fk_warn_cnt += 1
+            if self._ankle_fk_warn_cnt <= 5 or self._ankle_fk_warn_cnt % 50 == 0:
+                print(
+                    f"[parallel_ankle] WARNING #{self._ankle_fk_warn_cnt}: sptlib get_s_state failed "
+                    f"(q_a_p={np.round(q_a_p, 3)}) -> holding last valid serial ankle state",
+                    flush=True,
+                )
+            return
 
         if self.debug:
             print("-" * 20 + "并转串联后" + "-" * 20)

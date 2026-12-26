@@ -332,6 +332,11 @@ sdk_a:
     be applied here.
   imu_input_frame: sdk_body_euler
   prefer_imu_quat: true
+  # Frozen hardware-aligned 4-component stack for SDK-A (ONLY SDK-A has zero auto-STOP/tilt-cutoff;
+  # ScaleBFM below retains 100% of its tilt/disconnect safety guards untouched).
+  bplus_bundle: policy/sdk_a_to/bundles/bplus_tg3_hw_v3_s20_sf2500
+  ground_bridge_bundle: policy/sdk_a_to/bundles/ground_bridge_v6_hw_v3_swa130_160
+  clamp_parallel_ankles: false
   torque_limit_enabled: true
   torque_limit_scale: 0.95
   action_filter_enabled: false

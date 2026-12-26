@@ -1,14 +1,21 @@
-"""SDK-A TO 30k state; exact exported policy sensor/action/history contract."""
+"""SDK-A TO17+1 (v3 54k) state with optional 4-component SafeFall + GroundBridge runtime."""
 from pathlib import Path
-import json,os,sys,numpy as np,onnxruntime as ort
+import json,math,os,sys,time,numpy as np,onnxruntime as ort
 import yaml
 from scipy.spatial.transform import Rotation
 from FSM.fsm_base import FSMState,FSMStateName
 from common.control_timing import TickDecimator
-from common.fsm_transition import JointWarmStartBlender, latch_handoff_state
-from common.torque_limiter import clamp_pd_target_by_torque
+from common.fsm_transition import JointWarmStartBlender, emit_console_error, latch_handoff_state
+from common.parallel_ankle import guard_ankle_diamond
+from common.torque_limiter import clamp_pd_target_by_torque, clamp_pd_target_by_total_power, parse_power_limit_config
 
 DEFAULT_NUM_REF_FRAMES = 6574
+_PROT_OWNER_MODE_ID = {
+    'SDK_A': 0,
+    'B_PLUS_SAFEFALL': 1,
+    'GROUND_BRIDGE': 2,
+    'GROUND_BRIDGE_FADE': 3,
+}
 
 
 def detect_onnx_num_ref_frames(onnx_path, meta=None, default=DEFAULT_NUM_REF_FRAMES):
@@ -83,10 +90,39 @@ class FSMStateSDKA(FSMState):
         if _tl_env is not None and _tl_env.strip()!='':
             self.torque_limit_enabled=True
             self.torque_limit_scale=float(_tl_env.strip())
-        if not np.isfinite(self.torque_limit_scale) or self.torque_limit_scale<=0.0 or (self.hardware and self.torque_limit_scale>1.0):
+        _is_sim=bool(cfg.get('sim',False))
+        if not np.isfinite(self.torque_limit_scale) or self.torque_limit_scale<=0.0 or ((not _is_sim) and self.hardware and self.torque_limit_scale>1.0):
             raise ValueError(f'Invalid sdk_a.torque_limit_scale={self.torque_limit_scale}')
         self.torque_limits=self.effort*self.torque_limit_scale
         self.torque_limit_telemetry=None
+        # Mirror robot_interface.py whole-body + per-branch power-limit settings via shared parser
+        # so the 4-component protection runtime receives post-limiter executed-target writeback
+        # (P0-1 fix) with 1:1 parity across YAML and XMIGCS_POWER_LIMIT env overrides.
+        iface_cfg=dict(cfg.get('robot_interface') or {})
+        pl_parsed=parse_power_limit_config(cfg,expected_dof=29)
+        pl_states=pl_parsed['state_names']
+        self.power_limit_enabled=bool(pl_parsed['enabled']) and (len(pl_states)==0 or 'SDK_A' in pl_states)
+        self.power_limit_peak_w=float(pl_parsed['peak_power_w'])
+        self.power_limit_idle_w=float(pl_parsed['idle_power_w'])
+        self.power_limit_efficiency=float(pl_parsed['efficiency'])
+        self.power_limit_winding_r=pl_parsed['winding_resistance_ohm']
+        if pl_parsed['power_ct_scale'] is not None:
+            self.power_limit_ct_scale=pl_parsed['power_ct_scale']
+        elif iface_cfg.get('ct_scale') is not None:
+            self.power_limit_ct_scale=np.asarray(iface_cfg['ct_scale'],dtype=np.float64).reshape(29)
+        elif cfg.get('ct_scale') is not None:
+            self.power_limit_ct_scale=np.asarray(cfg['ct_scale'],dtype=np.float64).reshape(29)
+        else:
+            self.power_limit_ct_scale=None
+        self.power_limit_branch_limits_a=pl_parsed['branch_current_limits_a']
+        self.power_limit_bus_volt_v=float(pl_parsed['bus_voltage_v'])
+        self.power_limit_telemetry=None
+        self.last_infer_ms=0.0
+        self._last_prot_owner='SDK_A'
+        self._last_finite_gyro=np.zeros(3,dtype=np.float64)
+        self._last_finite_acc=np.array([0.0,0.0,9.81],dtype=np.float64)
+        self._imu_nan_warn_cnt=0
+        self._imu_acc_checked=False
         self.action_filter_enabled=bool(self.settings.get('action_filter_enabled',False))
         self.action_filter_alpha=float(self.settings.get('action_filter_alpha',0.35))
         if not np.isfinite(self.action_filter_alpha) or not (0.0<self.action_filter_alpha<=1.0):
@@ -158,7 +194,10 @@ class FSMStateSDKA(FSMState):
                 allow_diagnostic=bool(self.settings.get('safefall_allow_diagnostic',False)))
         elif bplus_dir and safefall_v2_dir:
             from protection_runtime_v2 import ProtectionStackV2Runtime
-            clamp_ankles=bool(self.settings.get('clamp_parallel_ankles',self.hardware))
+            # P0 fix: never pre-clamp serial q_d_s before PD torque calculation
+            # (robot_interface.py:1341-1367 computes PD from unclamped q_d_s, projects torque to +-50 Nm
+            # pushrods, and calls guard_ankle_diamond separately for IK safety).
+            clamp_ankles=bool(self.settings.get('clamp_parallel_ankles',False))
             ramp_steps=int(self.settings.get('handoff_ramp_steps',os.environ.get('XROBOT_HANDOFF_RAMP_STEPS',6)))
             self.protection=ProtectionStackV2Runtime(
                 bplus_bundle=bplus_dir,
@@ -174,7 +213,8 @@ class FSMStateSDKA(FSMState):
             print(f"[SDK-A] 4-component V2.2 Soft-PD protection stack ready: B_PLUS={Path(bplus_dir).name} | SafeFallV2={Path(safefall_v2_dir).name} (ramp={ramp_steps}) | GroundBridge={br_desc}",flush=True)
         elif bplus_dir:
             from protection_runtime import ProtectionStackRuntime
-            clamp_ankles=bool(self.settings.get('clamp_parallel_ankles',self.hardware))
+            # P0 fix: default clamp_parallel_ankles=False so serial PD ankle torque is never starved.
+            clamp_ankles=bool(self.settings.get('clamp_parallel_ankles',False))
             self.protection=ProtectionStackRuntime(
                 self.contract,
                 bplus_bundle=bplus_dir,
@@ -205,10 +245,20 @@ class FSMStateSDKA(FSMState):
             return None
         tau=self.control_dt*(1.0-self.action_filter_alpha)/self.action_filter_alpha
         return float(1.0/(2.0*np.pi*max(tau,1e-9)))
+    @property
+    def active_mode(self):
+        if self.protection is None:
+            return 0
+        owner=(self.protection_telemetry or {}).get('owner','SDK_A')
+        return int(_PROT_OWNER_MODE_ID.get(owner,0))
     def ref_presets(self):
         n = int(self.num_ref_frames)
         prefix = 0
-        ref_prefix_meta = self.meta.get('reference_prefix') if isinstance(self.meta, dict) else None
+        ref_prefix_meta = None
+        if isinstance(self.contract, dict) and isinstance(self.contract.get('reference_prefix'), dict):
+            ref_prefix_meta = self.contract.get('reference_prefix')
+        elif isinstance(self.meta, dict) and isinstance(self.meta.get('reference_prefix'), dict):
+            ref_prefix_meta = self.meta.get('reference_prefix')
         if isinstance(ref_prefix_meta, dict):
             if isinstance(ref_prefix_meta.get('prefix_frames'), (int, np.integer)):
                 prefix = max(0, int(ref_prefix_meta['prefix_frames']))
@@ -278,37 +328,80 @@ class FSMStateSDKA(FSMState):
             self.active_kp=self.kp.copy();self.active_kd=self.kd.copy()
         self.robot_data_.joint_kp_s_[:]=self.active_kp;self.robot_data_.joint_kd_s_[:]=self.active_kd
         self.torque_limit_telemetry=None
+        self.power_limit_telemetry=None
         self._wrote_pelvis_imu=False
+        self._last_prot_owner='SDK_A'
+        self._imu_acc_checked=False
         if self.protection is not None:
             if self.standalone_safefall:self.protection.reset(previous_request=init_pose)
             else:self.protection.reset()
             self.protection_telemetry=dict(self.protection.last_telemetry)
     def run(self,flag):
+        # SAFETY CONTRACT: SDK-A intentionally has ZERO auto-STOP / tilt-guard / fall-cutoff /
+        # kneel-cutoff logic (never sets `_force_fallback_state`). Kneeling, crouching, falling,
+        # and ground recovery are handled continuously by the 4-component stack inside SDK-A;
+        # only explicit operator commands leave SDK-A.
         d=self.robot_data_
+        inferred_this_tick=False
         if self._inference_clock.step():
+            inferred_this_tick=True
+            _infer_t0=time.perf_counter()
             if self.hardware:
                 if bool(getattr(d,'external_pelvis_imu_override',False)) and hasattr(d,'sdk_a_pelvis_quat'):
                     # External HIL/sim harness owns sdk_a_pelvis_quat/sdk_a_gyro; do not overwrite or delete.
                     pelvis=Rotation.from_quat(d.sdk_a_pelvis_quat,scalar_first=True)
                 else:
+                    raw_gyro=np.asarray(d.imu_data_[3:6],dtype=np.float64)
+                    raw_acc=np.asarray(d.imu_data_[6:9],dtype=np.float64)
+                    if np.isfinite(raw_gyro).all():
+                        self._last_finite_gyro=raw_gyro.copy()
+                    else:
+                        self._imu_nan_warn_cnt+=1
+                        if self._imu_nan_warn_cnt<=5 or self._imu_nan_warn_cnt%50==0:
+                            print(f'[SDK-A] WARNING #{self._imu_nan_warn_cnt}: non-finite IMU gyro -> holding last finite sample',flush=True)
+                        raw_gyro=self._last_finite_gyro.copy()
+                    if np.isfinite(raw_acc).all():
+                        self._last_finite_acc=raw_acc.copy()
+                    else:
+                        self._imu_nan_warn_cnt+=1
+                        if self._imu_nan_warn_cnt<=5 or self._imu_nan_warn_cnt%50==0:
+                            print(f'[SDK-A] WARNING #{self._imu_nan_warn_cnt}: non-finite IMU acc -> holding last finite sample',flush=True)
+                        raw_acc=self._last_finite_acc.copy()
                     if self.settings.get('imu_input_frame') == 'sdk_body_euler':
                         if self.settings.get('prefer_imu_quat',False) and hasattr(d,'sdk_a_imu_quat') and np.isfinite(d.sdk_a_imu_quat).all() and np.linalg.norm(d.sdk_a_imu_quat)>0.9:
                             pelvis=Rotation.from_quat(d.sdk_a_imu_quat,scalar_first=True)
                         else:
                             # Match upstream walk_amp exactly: roll, pitch, yaw; body-frame gyro.
-                            pelvis=Rotation.from_euler('xyz',d.imu_data_[[2,1,0]])
-                        d.sdk_a_gyro=np.array(d.imu_data_[3:6],copy=True)
-                        d.sdk_a_acc=np.array(d.imu_data_[6:9],copy=True)
+                            euler_xyz=np.asarray(d.imu_data_[[2,1,0]],dtype=np.float64)
+                            if not np.isfinite(euler_xyz).all():
+                                euler_xyz=np.zeros(3,dtype=np.float64)
+                            pelvis=Rotation.from_euler('xyz',euler_xyz)
+                        d.sdk_a_gyro=np.array(raw_gyro,copy=True)
+                        d.sdk_a_acc=np.array(raw_acc,copy=True)
                     else:
                         mount=Rotation.from_quat(self.settings['imu_mount_quat_wxyz'],scalar_first=True)
                         pelvis=Rotation.from_quat(d.sdk_a_imu_quat,scalar_first=True)*mount.inv()
-                        d.sdk_a_gyro=mount.apply(d.imu_data_[3:6])
-                        d.sdk_a_acc=mount.apply(d.imu_data_[6:9])
+                        d.sdk_a_gyro=mount.apply(raw_gyro)
+                        d.sdk_a_acc=mount.apply(raw_acc)
                     d.sdk_a_pelvis_quat=pelvis.as_quat(scalar_first=True)
                     self._wrote_pelvis_imu=True
                 if self.reset:
-                    yaw=pelvis.as_euler('xyz')[2]
+                    qw,qx,qy,qz=[float(v) for v in pelvis.as_quat(scalar_first=True)]
+                    yaw=math.atan2(2.0*(qw*qz+qx*qy),1.0-2.0*(qy*qy+qz*qz))
                     self.heading=Rotation.from_euler('z',yaw).as_quat(scalar_first=True)[None].astype(np.float32)
+                if (not self._imu_acc_checked) and self.protection is not None and (not self.standalone_safefall):
+                    # Non-blocking one-shot upright specific-force sanity check for B_PLUS.
+                    up_z=float(pelvis.as_matrix()[2,2])
+                    acc_chk=np.asarray(getattr(d,'sdk_a_acc',self._last_finite_acc),dtype=np.float64)
+                    acc_norm=float(np.linalg.norm(acc_chk))
+                    if up_z>0.906 and acc_norm>1e-3:  # upright within ~25 deg and live acc present
+                        self._imu_acc_checked=True
+                        if acc_chk[2]<3.0 or not (6.0<=acc_norm<=14.0):
+                            emit_console_error(
+                                f"[SDK-A 4-Comp WARNING] Unexpected upright pelvis IMU acc={np.round(acc_chk,2)} "
+                                f"(|acc|={acc_norm:.2f} m/s^2; B_PLUS expects ~[0, 0, +9.81] m/s^2). "
+                                f"Verify /imu/status linear_acceleration sign & units!"
+                            )
             sensors=np.r_[d.q_a_s_[6:],d.q_dot_a_s_[6:],d.sdk_a_pelvis_quat,d.sdk_a_gyro][None].astype(np.float32)
             ref_start=int(self.settings.get('ref_start',184))
             ref_end=int(self.settings.get('ref_end',184))
@@ -347,19 +440,31 @@ class FSMStateSDKA(FSMState):
                 target=exec_target[None]
                 raw=exec_raw[None]
                 self.protection_telemetry=tele
+                cur_owner=str(tele.get('owner','SDK_A'))
+                if cur_owner!=self._last_prot_owner:
+                    print(
+                        f"[SDK-A 4-Comp] owner: {self._last_prot_owner} -> {cur_owner} "
+                        f"(alpha={float(tele.get('alpha',0.0)):.2f}, prob={float(tele.get('probability',0.0)):.3f}, "
+                        f"br_prob={float(tele.get('bridge_release_prob',0.0)):.3f}, triggers={int(tele.get('bridge_triggers',0))})",
+                        flush=True,
+                    )
+                    self._last_prot_owner=cur_owner
                 if self.standalone_safefall:
                     self.protection_telemetry['host_action_filter_enabled']=self.action_filter_enabled
                     self.protection_telemetry['host_torque_limit_enabled']=self.torque_limit_enabled
             else:
                 self.active_kp=self.kp.copy()
                 self.active_kd=self.kd.copy()
+            self.last_infer_ms=(time.perf_counter()-_infer_t0)*1000.0
             self.unclamped_target=np.asarray(target[0],dtype=np.float64).copy()
             self.weights=weights[0]
             self.output_raw=raw[0].copy()
             # Keep raw/history before actuator filtering and torque saturation to match training IdealPdActuator.
             if self.running:
                 self.counter+=1;self.reset=False;self.history=hist;self.raw=raw
-        if self.action_filter_enabled and self.action_filter_alpha<1.0:
+        prot_owner=(self.protection_telemetry or {}).get('owner','SDK_A') if (self.protection is not None and self.running) else 'SDK_A'
+        prot_owns=(not self.standalone_safefall) and (prot_owner!='SDK_A')
+        if self.action_filter_enabled and self.action_filter_alpha<1.0 and (not prot_owns):
             self._filtered_target+=self.action_filter_alpha*(self.unclamped_target-self._filtered_target)
             desired_target=self._filtered_target.copy()
         else:
@@ -368,9 +473,14 @@ class FSMStateSDKA(FSMState):
         cmd_kp=self.active_kp
         cmd_kd=self.active_kd
         if self._warm_blender.active:
-            desired_target,cmd_kp,cmd_kd=self._warm_blender.step(
-                desired_target,self.active_kp,self.active_kd,float(self.control_dt),
-            )
+            # Immediately yield position blending if SafeFall / GroundBridge takes ownership,
+            # while letting any PASSIVE 0 -> kp gain ramp complete smoothly without stiffness slam.
+            if prot_owns:
+                self._warm_blender.yield_position_keep_gains()
+            if self._warm_blender.active:
+                desired_target,cmd_kp,cmd_kd=self._warm_blender.step(
+                    desired_target,self.active_kp,self.active_kd,float(self.control_dt),
+                )
         if self.standalone_safefall:
             self.protection.record_request(desired_target)
             if self.running and self.action_filter_enabled:
@@ -394,6 +504,41 @@ class FSMStateSDKA(FSMState):
         else:
             exec_q_d=desired_target
             self.torque_limit_telemetry=dict(enabled=False,scale=self.torque_limit_scale,clipped_joints=0)
+        if self.protection is not None and self.running and (not self.standalone_safefall):
+            if self.power_limit_enabled:
+                exec_q_d,_,pl_alpha,pl_before,pl_after,pl_clip=clamp_pd_target_by_total_power(
+                    q_d=exec_q_d,
+                    q_a=d.q_a_s_[6:],
+                    q_dot_a=d.q_dot_a_s_[6:],
+                    kp=cmd_kp,
+                    kd=cmd_kd,
+                    peak_power_w=self.power_limit_peak_w,
+                    idle_power_w=self.power_limit_idle_w,
+                    efficiency=self.power_limit_efficiency,
+                    ct_scale=self.power_limit_ct_scale if self.power_limit_winding_r is not None else None,
+                    winding_resistance_ohm=self.power_limit_winding_r,
+                    branch_current_limits_a=self.power_limit_branch_limits_a,
+                    bus_voltage_v=self.power_limit_bus_volt_v,
+                )
+                self.power_limit_telemetry=dict(
+                    active=True,clipped=bool(pl_clip),alpha=float(pl_alpha),
+                    p_before_w=float(pl_before),p_after_w=float(pl_after),
+                    peak_power_w=float(self.power_limit_peak_w),
+                )
+            else:
+                self.power_limit_telemetry=dict(active=False)
+            # Only apply pre-PD ankle diamond if explicitly opted-in via settings; default False because
+            # robot_interface.py:1341-1367 already applies post-PD parallel-ankle Jacobian torque projection
+            # and guards IK q_d_s_ik separately without starving serial PD ankle torque.
+            if bool(self.settings.get('clamp_parallel_ankles',False)):
+                exec_q_d=np.asarray(exec_q_d,dtype=np.float64).copy()
+                exec_q_d[[4,5,10,11]]=guard_ankle_diamond(exec_q_d[[4,5,10,11]])
+            if inferred_this_tick and hasattr(self.protection,'sync_executed_target'):
+                prot_owner=(self.protection_telemetry or {}).get('owner','SDK_A')
+                synced_raw=self.protection.sync_executed_target(exec_q_d,owner=prot_owner)
+                if synced_raw is not None:
+                    self.raw=synced_raw[None].astype(np.float32)
+                    self.output_raw=synced_raw.astype(np.float32).copy()
         d.q_d_s_[6:]=exec_q_d;d.q_dot_d_s_.fill(0);d.tau_d_s_.fill(0)
         d.joint_kp_s_[:]=cmd_kp;d.joint_kd_s_[:]=cmd_kd
         self.target=np.asarray(exec_q_d,dtype=np.float32)

@@ -2009,6 +2009,157 @@ def test_all_pairwise_fsm_transitions_and_dual_host_guard() -> None:
     )
 
 
+def test_sdk_a_4comp_v3_no_cutoff_and_scalebfm_guard_isolation() -> None:
+    """Verify frozen 4-comp v3 stack loads cleanly, mirrors power/branch limits, has ZERO auto-STOP
+    in SDK-A under kneeling (50 deg) and full inversion (175 deg), while SCALEBFM keeps its >35 deg E-stop!"""
+    import math
+    import os
+    from common.robot_data import RobotData
+    from FSM.fsm_base import FSMStateName
+    from FSM.robot_fsm import RobotFSMImpl
+    from policy.scalebfm.fsm_scalebfm import FSMStateScaleBFM
+    from policy.sdk_a_to.fsm_sdk_a import FSMStateSDKA
+    from policy.stop.fsm_stop import FSMStateStop
+    from teleop.xrobotoolkit_pico import XRoboToolkitPicoSource
+
+    old_pl = os.environ.get("XMIGCS_POWER_LIMIT")
+    os.environ["XMIGCS_POWER_LIMIT"] = "3000"
+    try:
+        for cfg_name in ("sdk_a_hardware.yaml", "scalebfm_thor_onboard.yaml", "sdk_a_sim.yaml"):
+            rd = RobotData(29, 35)
+            rd.control_dt_ = 0.02
+            rd.config_file_ = str(SDK / "config" / cfg_name)
+            sdka = FSMStateSDKA(rd)
+            assert sdka.protection is not None, f"{cfg_name}: 4-comp protection stack not loaded!"
+            assert sdka.protection.bridge is not None, f"{cfg_name}: GroundBridge not loaded!"
+            assert sdka.protection.clamp_parallel_ankles is False, f"{cfg_name}: P0 clamp_parallel_ankles must be False!"
+            assert sdka.protection.bridge.clock.no_hard_skip is True
+            assert sdka.protection.bridge.clock.fade_curve == "cosine"
+            assert sdka.protection.bridge.clock.entry_ramp == 4
+            assert abs(sdka.protection.bridge.clock.max_step_delta_rad - 0.17) < 1e-6
+            assert sdka.power_limit_enabled is True and abs(sdka.power_limit_peak_w - 3000.0) < 1e-6
+            assert sdka.power_limit_branch_limits_a is not None
+            assert abs(sdka.power_limit_branch_limits_a["left_leg"] - 40.0) < 1e-6
+            assert sdka.num_ref_frames == 7074, f"{cfg_name}: expected 7074 ref frames, got {sdka.num_ref_frames}"
+            assert getattr(sdka, "_force_fallback_state", None) is None
+
+        # Verify SDK_A NEVER triggers auto-STOP/PASSIVE/FIX even during deep kneeling (50 deg) or inversion (175 deg)
+        rd = RobotData(29, 35)
+        rd.control_dt_ = 0.02
+        rd.config_file_ = str(SDK / "config" / "scalebfm_thor_onboard.yaml")
+        sdka = FSMStateSDKA(rd)
+        deploy_json = SDK / "policy" / "scalebfm" / "deploy.json"
+        contract = json.loads(deploy_json.read_text())
+        default_q = np.asarray(contract["default_dof_pos"], dtype=np.float64)
+        bfm = FSMStateScaleBFM(
+            rd,
+            teleop_source=XRoboToolkitPicoSource(transport="udp_json", port=0),
+            backend=_StubBackend(default_q.astype(np.float32)),
+            deploy_json_path=deploy_json,
+        )
+        stop = FSMStateStop(rd)
+
+        fsm = RobotFSMImpl.__new__(RobotFSMImpl)
+        fsm.robot_data_ = rd
+        fsm.config = {}
+        fsm.current_state = FSMStateName.SDK_A
+        fsm._last_fsm_event = None
+        fsm._blocked_fsm_event = None
+        fsm.state_objects = {
+            FSMStateName.SDK_A: sdka,
+            FSMStateName.SCALEBFM: bfm,
+            FSMStateName.STOP: stop,
+        }
+        rd.q_a_s_[6:] = np.asarray(sdka.contract["offset"], dtype=np.float64)
+        rd.q_dot_a_s_[6:] = 0.0
+        sdka.on_enter()
+        flag_sdka = SimpleNamespace(fsm_state_command="gotoSDK_A", fsm_event_id=1)
+
+        for pitch_deg in (0.0, 50.0, 85.0, 175.0):
+            half = math.radians(pitch_deg) * 0.5
+            rd.sdk_a_imu_quat = np.array([math.cos(half), 0.0, math.sin(half), 0.0], dtype=np.float32)
+            rd.imu_data_[3:6] = np.array([0.0, 2.5 if pitch_deg >= 50.0 else 0.0, 0.0], dtype=np.float64)
+            rd.imu_data_[6:9] = np.array([0.0, 0.0, 9.81 * math.cos(math.radians(pitch_deg))], dtype=np.float64)
+            for _ in range(5):
+                fsm.run_fsm(flag_sdka)
+                assert fsm.current_state == FSMStateName.SDK_A, (
+                    f"SDK_A unexpectedly exited to {fsm.current_state} at pitch={pitch_deg} deg!"
+                )
+                assert getattr(sdka, "_force_fallback_state", None) is None
+                assert np.isfinite(rd.q_d_s_[6:]).all()
+
+        # Verify SCALEBFM STILL trips its >35 deg tilt E-stop -> STOP!
+        assert bfm.tilt_guard_enabled is True
+        assert abs(bfm.max_run_tilt_deg - 35.0) < 1e-6
+        bfm._teleop_started = True
+        bfm.on_enter()
+        fsm.current_state = FSMStateName.SCALEBFM
+        half_50 = math.radians(50.0) * 0.5
+        rd.sdk_a_imu_quat = np.array([math.cos(half_50), 0.0, math.sin(half_50), 0.0], dtype=np.float32)
+        flag_bfm = SimpleNamespace(fsm_state_command="gotoSCALEBFM", fsm_event_id=2)
+        fsm.run_fsm(flag_bfm)
+        fsm.run_fsm(flag_bfm)
+        assert fsm.current_state == FSMStateName.STOP, (
+            f"SCALEBFM tilt guard broken! Expected STOP at 50 deg, got {fsm.current_state}"
+        )
+
+        # Neon Audit P0-2 regression: PASSIVE -> SDK_A on tilted/moving robot must yield position
+        # immediately when SafeFall triggers, WITHOUT slamming kp 0 -> 400 in one tick!
+        rd_p = RobotData(29, 35)
+        rd_p.control_dt_ = 0.02
+        rd_p.config_file_ = str(SDK / "config" / "sdk_a_hardware.yaml")
+        sdka_p = FSMStateSDKA(rd_p)
+        rd_p.q_a_s_[6:] = np.asarray(sdka_p.contract["offset"], dtype=np.float64)
+        rd_p.joint_kp_s_[:29] = 0.0
+        rd_p.joint_kd_s_[:29] = sdka_p.kd * 0.35
+        sdka_p.prepare_transition(FSMStateName.PASSIVE)
+        sdka_p.on_enter()
+        half_75 = math.radians(75.0) * 0.5
+        rd_p.sdk_a_imu_quat = np.array([math.cos(half_75), 0.0, math.sin(half_75), 0.0], dtype=np.float32)
+        rd_p.imu_data_[3:6] = [0.0, 3.5, 0.0]
+        rd_p.imu_data_[6:9] = [-9.81 * math.sin(math.radians(75.0)), 0.0, 9.81 * math.cos(math.radians(75.0))]
+        f_p = SimpleNamespace(fsm_state_command="gotoSDK_A", fsm_event_id=3)
+        sdka_p.run(f_p)  # tick 0: kp = 0
+        assert float(np.max(rd_p.joint_kp_s_[:29])) < 1e-6
+        sdka_p.run(f_p)  # tick 1: SafeFall active -> position yielded, kp still ramping smoothly (< 10 Nm/rad!)
+        assert (sdka_p.protection_telemetry or {}).get("owner") == "B_PLUS_SAFEFALL"
+        assert sdka_p.active_mode == 1
+        assert float(np.max(rd_p.joint_kp_s_[:29])) < 20.0, (
+            f"PASSIVE -> SDK_A slammed kp on tick 1: max_kp={float(np.max(rd_p.joint_kp_s_[:29]))}"
+        )
+        assert sdka_p.last_infer_ms > 0.0
+
+        # Neon Audit P0-3b & P1-3 regression: NaN IMU frame holds last finite sample (zero crash!),
+        # and live FILTER ON is bypassed when SafeFall/GroundBridge owns the command.
+        sdka_p.set_action_filter(enabled=True, alpha=0.25)
+        rd_p.imu_data_[3:6] = [np.nan, np.inf, 0.0]
+        rd_p.imu_data_[6:9] = [0.0, np.nan, 9.81]
+        sdka_p.run(f_p)
+        assert np.isfinite(rd_p.q_d_s_[6:]).all(), "NaN IMU corrupted SDK-A output!"
+        assert np.allclose(sdka_p._filtered_target, sdka_p.unclamped_target, atol=1e-9), (
+            "Action filter was NOT bypassed during B_PLUS_SAFEFALL!"
+        )
+
+        # Neon Audit P1-2 regression: unified parse_power_limit_config rejects peak <= idle & accepts 'none'
+        from common.torque_limiter import parse_power_limit_config
+        os.environ["XMIGCS_POWER_LIMIT"] = "none"
+        assert parse_power_limit_config({})["enabled"] is False
+        os.environ["XMIGCS_POWER_LIMIT"] = "100"  # <= default idle 168 W
+        bad_caught = False
+        try:
+            parse_power_limit_config({})
+        except ValueError:
+            bad_caught = True
+        assert bad_caught, "parse_power_limit_config failed to reject peak_power_w <= idle_power_w!"
+    finally:
+        if old_pl is None:
+            os.environ.pop("XMIGCS_POWER_LIMIT", None)
+        else:
+            os.environ["XMIGCS_POWER_LIMIT"] = old_pl
+
+    print("[PASS] test_sdk_a_4comp_v3_no_cutoff_and_scalebfm_guard_isolation")
+
+
 def main() -> None:
     test_default_sdk_a_zero_import_decoupling()
     test_cross_arch_parallel_ankle_solver()
@@ -2025,6 +2176,7 @@ def main() -> None:
     test_kinematic_z_and_stance_xy_lag_guards()
     test_pbf1_binary_udp_and_per_link_one_euro()
     test_all_pairwise_fsm_transitions_and_dual_host_guard()
+    test_sdk_a_4comp_v3_no_cutoff_and_scalebfm_guard_isolation()
     print("\nALL_SCALEBFM_DECOUPLING_AND_SAFETY_TESTS_PASSED")
 
 

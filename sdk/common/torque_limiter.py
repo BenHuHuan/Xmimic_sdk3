@@ -7,8 +7,10 @@ effort limits (`deploy.json['effort']` / `sdk_a_scene.xml` `ctrlrange`).
 from __future__ import annotations
 
 import json
+import math
+import os
 from pathlib import Path
-from typing import Tuple
+from typing import Any, Dict, Tuple
 
 import numpy as np
 
@@ -362,3 +364,118 @@ def clamp_pd_target_by_total_power(
         efficiency=eff, idle_power_w=idle_w,
     )
     return q_d_safe, tau_d_safe, float(alpha_tot * br_alpha_min), p_before, p_after, True
+
+
+_POWER_LIMIT_OFF_TOKENS = frozenset({"0", "off", "false", "no", "none", "disable", "disabled"})
+
+
+def parse_power_limit_config(
+    cfg: Dict[str, Any] | None,
+    *,
+    expected_dof: int = 29,
+    default_states: Tuple[str, ...] = ("SDK_A", "FIX", "ZERO", "WALKAMP", "MULTIAMP", "DEXAMP", "SCALEBFM"),
+) -> Dict[str, Any]:
+    """Unified YAML + env-var parser for whole-body & per-branch power limiting.
+
+    Shared by `RobotInterfaceImpl` and `FSMStateSDKA` so YAML keys, `XMIGCS_POWER_LIMIT` /
+    `XMIGCS_POWER_LIMIT_W` overrides, and fail-fast validation (`peak_power_w > idle_power_w`)
+    can never diverge across layers.
+    """
+    cfg_dict = dict(cfg or {})
+    iface_cfg = dict(cfg_dict.get("robot_interface") or {})
+    pl_cfg = dict(iface_cfg.get("power_limit") or cfg_dict.get("power_limit") or {})
+
+    enabled = bool(pl_cfg.get("enabled", False))
+    peak_w = float(pl_cfg.get("peak_power_w", 2700.0))
+    idle_w = float(pl_cfg.get("idle_power_w", 168.0))
+    eff = float(pl_cfg.get("efficiency", 0.85))
+
+    r_raw = pl_cfg.get("winding_resistance_ohm")
+    if r_raw is not None:
+        if np.isscalar(r_raw):
+            r_val = float(r_raw)
+            if not math.isfinite(r_val) or r_val < 0.0:
+                raise ValueError("power_limit.winding_resistance_ohm scalar must be finite and >= 0")
+            winding_r = np.full(expected_dof, r_val, dtype=np.float64)
+        else:
+            r_arr = np.asarray(r_raw, dtype=np.float64)
+            if r_arr.shape != (expected_dof,) or not np.isfinite(r_arr).all() or np.any(r_arr < 0.0):
+                raise ValueError(
+                    f"power_limit.winding_resistance_ohm must be a scalar or {expected_dof} non-negative finite floats"
+                )
+            winding_r = r_arr
+    else:
+        winding_r = None
+
+    pct_raw = pl_cfg.get("power_ct_scale")
+    if pct_raw is not None:
+        pct_arr = np.asarray(pct_raw, dtype=np.float64)
+        if pct_arr.shape != (expected_dof,) or not np.isfinite(pct_arr).all() or np.any(pct_arr <= 0.0):
+            raise ValueError(f"power_limit.power_ct_scale must be {expected_dof} positive finite floats")
+        power_ct_scale = pct_arr
+    else:
+        power_ct_scale = None
+
+    br_raw = pl_cfg.get("branch_current_limits_a")
+    if br_raw is not None:
+        if not isinstance(br_raw, dict) or len(br_raw) == 0:
+            raise ValueError("power_limit.branch_current_limits_a must be a non-empty mapping")
+        branch_limits_a: Dict[str, float] | None = {}
+        for k, v in br_raw.items():
+            vf = float(v)
+            if not math.isfinite(vf) or vf <= 0.0:
+                raise ValueError(f"power_limit.branch_current_limits_a[{k!r}] must be finite > 0, got {v!r}")
+            branch_limits_a[str(k)] = vf
+    else:
+        branch_limits_a = None
+
+    bus_volt_v = float(pl_cfg.get("bus_voltage_v", 48.0))
+    if not math.isfinite(bus_volt_v) or bus_volt_v <= 0.0:
+        raise ValueError(f"power_limit.bus_voltage_v must be finite > 0, got {bus_volt_v!r}")
+
+    raw_states = pl_cfg.get("states")
+    if raw_states is None:
+        state_names = [str(s).strip().upper() for s in default_states]
+    else:
+        state_names = [str(s).strip().upper() for s in raw_states]
+
+    env_name = "XMIGCS_POWER_LIMIT"
+    pl_env = os.environ.get("XMIGCS_POWER_LIMIT")
+    if pl_env is None or pl_env.strip() == "":
+        pl_env = os.environ.get("XMIGCS_POWER_LIMIT_W")
+        env_name = "XMIGCS_POWER_LIMIT_W"
+    if pl_env is not None and pl_env.strip() != "":
+        pl_text = pl_env.strip().lower()
+        if pl_text in _POWER_LIMIT_OFF_TOKENS:
+            enabled = False
+            source = "cli"
+        else:
+            pl_env_w = float(pl_text)
+            if not math.isfinite(pl_env_w) or pl_env_w <= 0.0:
+                raise ValueError(f"{env_name} must be finite > 0 or 'off', got {pl_env!r}")
+            enabled = True
+            peak_w = pl_env_w
+            source = "cli"
+    else:
+        source = "yaml"
+
+    if enabled:
+        if not (math.isfinite(peak_w) and math.isfinite(idle_w) and math.isfinite(eff) and 0.0 < eff <= 1.0):
+            raise ValueError(f"Invalid power_limit params: peak={peak_w}, idle={idle_w}, eff={eff}")
+        if peak_w <= idle_w:
+            raise ValueError(
+                f"power_limit.peak_power_w ({peak_w}) must exceed idle_power_w ({idle_w})"
+            )
+
+    return {
+        "enabled": enabled,
+        "peak_power_w": peak_w,
+        "idle_power_w": idle_w,
+        "efficiency": eff,
+        "winding_resistance_ohm": winding_r,
+        "power_ct_scale": power_ct_scale,
+        "branch_current_limits_a": branch_limits_a,
+        "bus_voltage_v": bus_volt_v,
+        "state_names": state_names,
+        "source": source,
+    }

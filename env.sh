@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 TG_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-# 1. Source ROS2 (Auto-detect Jazzy, Humble, or vendor xos)
-if [[ -f /opt/ros/jazzy/setup.bash ]]; then
+# 1. Source ROS2 (Prefer vendor xos overlay on onboard hosts, else standard Jazzy/Humble)
+if [[ -f /home/ubuntu/xos/setup.bash ]]; then
+    source /home/ubuntu/xos/setup.bash
+    ROS_VER=24
+    ROS_NAME=jazzy
+elif [[ -f /home/nvidia/xos/setup.bash ]]; then
+    source /home/nvidia/xos/setup.bash
+    ROS_VER=24
+    ROS_NAME=jazzy
+elif [[ -f /opt/ros/jazzy/setup.bash ]]; then
     source /opt/ros/jazzy/setup.bash
     ROS_VER=24
     ROS_NAME=jazzy
@@ -10,12 +18,8 @@ elif [[ -f /opt/ros/humble/setup.bash ]]; then
     source /opt/ros/humble/setup.bash
     ROS_VER=22
     ROS_NAME=humble
-elif [[ -f /home/ubuntu/xos/setup.bash ]]; then
-    source /home/ubuntu/xos/setup.bash
-    ROS_VER=24
-    ROS_NAME=jazzy
 else
-    echo "Warning: No standard ROS2 installation found (/opt/ros/jazzy, /opt/ros/humble, or /home/ubuntu/xos)" >&2
+    echo "Warning: No standard ROS2 installation found (xos, /opt/ros/jazzy, or /opt/ros/humble)" >&2
 fi
 
 # Source onboard Jetson Thor/Orin vendor ROS2 message overlay (bodyctrl_msgs) if present
@@ -34,10 +38,10 @@ else
     export PYTHONPATH="$XMIGCS_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-export PYTHONNOUSERSITE=1
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 
 if [[ -f "$TG_ROOT/.venv/bin/activate" ]]; then
+    export PYTHONNOUSERSITE=1
     source "$TG_ROOT/.venv/bin/activate"
     export VIRTUAL_ENV="$TG_ROOT/.venv"
     export PATH="$VIRTUAL_ENV/bin:$PATH"

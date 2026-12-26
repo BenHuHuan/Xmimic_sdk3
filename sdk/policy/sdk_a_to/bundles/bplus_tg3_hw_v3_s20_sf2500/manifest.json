@@ -1,0 +1,90 @@
+{
+  "format": "protection_bplus_bundle_v1",
+  "embodiment": "tiangong3_v2_29_head_fixed",
+  "smoke": false,
+  "deployment_validated": false,
+  "onnx_file": "bplus_step.onnx",
+  "onnx_sha256": "76f76b5dfe14c5a080d644a86d2dcdf03b1af9af01e74a4af6acb40572942a4b",
+  "scheduler_checkpoint": "/data/HUAN/hw_aligned_4comp_20261223/stage3_arbiter_hw_aligned/runs/bias_shifted/TG3_OUTCOME_V2_2_S20.pt",
+  "scheduler_sha256": "ba802801b3ebba9528d8c549cc53be7c2b4ad6d428c0be81070094bee4a4fa3e",
+  "scheduler_recipe": "safefall_scheduler_tg3_outcome_v1",
+  "scheduler_next_epoch": 120,
+  "safefall_source": {
+    "kind": "safefall_v2_stage2",
+    "path": "/data/HUAN/hw_aligned_4comp_20261223/stage2_safefall_hw_aligned/model_2500.pt",
+    "sha256": "b2d212b214ba7e0958494d4a3b9c0073a1cbd6f003a3e6061750c9f695489151",
+    "iteration": 2500
+  },
+  "carrier_contract": "/data/HUAN/to17_hw2700w_standprefix_20261222/runs/to17_50k_hw2700w_v3_delay10_standprefix_qs_2gpu_hwsafe/deploy.json",
+  "carrier_contract_sha256": "916e5c436ff3514d6fc3977a16fab854b656fd1b49716f3ed62ee56fac892944",
+  "protected_regions_priority_1000": [
+    "head",
+    "left_wrist",
+    "left_hand",
+    "right_wrist",
+    "right_hand"
+  ],
+  "io_contract": {
+    "inputs": {
+      "sensors": [
+        1,
+        68
+      ],
+      "c_target": [
+        1,
+        29
+      ],
+      "previous_target": [
+        1,
+        29
+      ],
+      "history": [
+        1,
+        475
+      ],
+      "hidden": [
+        1,
+        1,
+        128
+      ],
+      "memory": [
+        1,
+        4
+      ],
+      "alpha": [
+        1,
+        1
+      ],
+      "destination": [
+        1,
+        1
+      ],
+      "reset": [
+        1,
+        1
+      ]
+    },
+    "outputs": [
+      "target",
+      "next_history",
+      "next_hidden",
+      "next_memory",
+      "next_alpha",
+      "next_destination",
+      "probability",
+      "frame"
+    ],
+    "sensors_68": "q[29], qd[29], pelvis_quat_wxyz[4], pelvis_gyro_rad_s[3], pelvis_specific_force_m_s2[3]"
+  },
+  "parity": {
+    "steps": 256,
+    "max_target_abs_error_rad": 1.3113021850585938e-06,
+    "max_probability_abs_error": 3.5762786865234375e-07,
+    "max_frame_abs_error": 1.3113021850585938e-06,
+    "observed_alpha_levels": [
+      0.0,
+      0.5,
+      1.0
+    ]
+  }
+}

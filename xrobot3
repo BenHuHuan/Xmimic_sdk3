@@ -9,8 +9,14 @@ if [[ "${1:-}" == run ]]; then
     if [[ "$arg" == --host || "$arg" == --host=* ]]; then exec python3 "$ROOT/cli.py" "$@"; fi
   done
 fi
-if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
-  bash "$ROOT/install.sh"
+if [[ -x "$ROOT/.venv/bin/python" ]]; then
+  source "$ROOT/env.sh"
+  exec python "$ROOT/cli.py" "$@"
 fi
+source "$ROOT/env.sh"
+if python3 -c "import numpy, scipy, onnxruntime, yaml" >/dev/null 2>&1; then
+  exec python3 "$ROOT/cli.py" "$@"
+fi
+bash "$ROOT/install.sh"
 source "$ROOT/env.sh"
 exec python "$ROOT/cli.py" "$@"

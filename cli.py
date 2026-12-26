@@ -278,15 +278,16 @@ r.add_argument('--real-ankle',action='store_true',help='Force real FuncSPTrans p
 r.add_argument('--mujoco-version',choices=['4.0','3.3.7','dev','stable'],default='4.0',help='MuJoCo version when --physics mujoco: 4.0/dev (.venv-mj4, default) or 3.3.7/stable (.venv)')
 r.add_argument('--raisim-renderer',choices=['rayrai','tcp'],default='rayrai',help='RaiSim visualizer when --physics raisim: rayrai (default) or tcp (RaisimServer)')
 r.add_argument('--host',help='SSH alias or user@robot IP: run the SDK on the onboard computer')
-r.add_argument('--path',default='Xrobot3',help='Project path on the onboard computer')
+r.add_argument('--path',default=None,help='Project path on the onboard computer (default: auto-detect Xmimic_sdk3, fallback Xrobot3)')
 r.add_argument('--port',type=int,default=22,help='SSH port')
 _SUB_HELP={'upload':'Sync workspace to remote robot over SSH','deploy':'Sync workspace and run install.sh on remote robot','remote':'Launch SDK on remote robot over SSH','body':'Start or stop remote onboard body_control driver'}
 for name in ['upload','deploy','remote','body']:
- q=sub.add_parser(name,help=_SUB_HELP[name]);q.add_argument('--host',required=True,help='SSH alias or user@robot IP');q.add_argument('--path',default='Xrobot3',help='Relative to remote home, or absolute');q.add_argument('--port',type=int,default=22);q.add_argument('--domain',type=int,default=0)
+ q=sub.add_parser(name,help=_SUB_HELP[name]);q.add_argument('--host',required=True,help='SSH alias or user@robot IP');q.add_argument('--path',default=('Xmimic_sdk3' if name in ('upload','deploy') else None),help='Relative to remote home, or absolute (default: Xmimic_sdk3 / auto-detect)');q.add_argument('--port',type=int,default=22);q.add_argument('--domain',type=int,default=0)
  q.add_argument('--dry-run',action='store_true')
  if name=='body':
   q.add_argument('--stop',action='store_true',help='Stop running body_control process')
  if name=='remote':
+  q.add_argument('--profile',choices=['sdk_a','scalebfm','scalebfm_thor','scalebfm_orin'],default='sdk_a',help='Policy profile on remote host: sdk_a (default, 4-Comp) or scalebfm_thor')
   q.add_argument('--power-limit',default=None,help='Override whole-body power limit in watts (e.g. 3000) or off to disable; omit to use YAML config')
   q.add_argument('--torque-limit-scale','--torque-scale',dest='torque_limit_scale',default=None,help='Override per-joint torque limit scale in (0, 1.0] (e.g. 0.95); omit to use YAML config')
   q.add_argument('--telemetry',choices=['auto','outproc','inproc','off'],default='auto',help='Telemetry blackbox mode on robot (default: auto -> outproc headless)')
@@ -417,14 +418,18 @@ if a.cmd in ('upload','deploy','remote','body') or (a.cmd=='run' and a.host):
    if a.target=='sim' or a.interface=='lo' or a.headless:p.error('--host starts onboard hardware control; simulation options are not supported')
    if a.interface:remote_args+=['--interface',a.interface]
    if a.robot_ip:remote_args+=['--robot-ip',a.robot_ip]
-   if a.profile!='sdk_a':remote_args+=['--profile',a.profile]
+  if getattr(a,'profile','sdk_a')!='sdk_a':remote_args+=['--profile',a.profile]
   if getattr(a,'telemetry','auto')!='auto':remote_args+=['--telemetry',a.telemetry]
   if getattr(a,'dashboard',False):remote_args+=['--dashboard','--dashboard-port',str(a.dashboard_port)]
   if getattr(a,'telemetry_target',None):remote_args+=['--telemetry-target',str(a.telemetry_target)]
   if getattr(a,'telemetry_cpu',None):remote_args+=['--telemetry-cpu',str(a.telemetry_cpu)]
   if pl_override is not None:remote_args+=['--power-limit',pl_override]
   if tls_override is not None:remote_args+=['--torque-limit-scale',tls_override]
-  command='cd '+shlex.quote(a.path)+' && exec '+shlex.join(remote_args)
+  if a.path:
+   cd_cmd='cd '+shlex.quote(a.path)
+  else:
+   cd_cmd='if [ -d Xmimic_sdk3 ]; then cd Xmimic_sdk3; else cd Xrobot3; fi'
+  command=cd_cmd+' && exec '+shlex.join(remote_args)
   ssh_command=['ssh','-t',*ssh_opts,a.host,command]
   if getattr(a,'dry_run',False):print('Command:',shlex.join(ssh_command))
   else:os.execvp('ssh',ssh_command)
@@ -574,7 +579,14 @@ if a.target=='sim':
 else:
  _REAL_CFG={'sdk_a':'sdk/config/sdk_a_hardware.yaml','scalebfm':'sdk/config/scalebfm_thor_companion.yaml','scalebfm_thor':'sdk/config/scalebfm_thor_onboard.yaml','scalebfm_orin':'sdk/config/scalebfm_orin.yaml'}
  env['ROS_LOCALHOST_ONLY']='0';env['XMIGCS_CONFIG']=str(ROOT/_REAL_CFG[a.profile])
+ for _tvar in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
+  env.setdefault(_tvar,'1')
  command=[sys.executable,str(ROOT/'sdk/rl_control_node.py')]
+ # On x86_64 onboard node1, stay off RT-99 body_control (CPUs 6-9) and PICO bridge (CPUs 1-4).
+ if a.mode=='onboard' and os.uname().machine=='x86_64' and shutil.which('taskset') and os.path.isdir('/home/ubuntu/xos'):
+  _n1_cpus=os.environ.get('NODE1_CPUS','12-19')
+  if _n1_cpus and _n1_cpus!='auto':
+   command=['taskset','-c',_n1_cpus,*command]
 # An explicit interface selects the transport regardless of launcher mode.
 # Both wired and wireless adapters use the same SDK and DDS command path.
 if a.mode=='offboard' and a.target=='real' and not a.interface:
