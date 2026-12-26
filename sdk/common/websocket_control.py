@@ -367,9 +367,9 @@ class WebsocketController:
     def complete_terminal_requests(self):
         pending=getattr(self,'_terminal_pending',[])
         self._terminal_pending=[]
-        targets={'fix':'FIX','stop':'STOP','passive':'PASSIVE','init_pose':'ZERO','run_policy':'SDK_A','scalebfm':'SCALEBFM','walk':'MULTIAMP'}
+        targets={'fix':'FIX','stop':'STOP','passive':'PASSIVE','init_pose':'ZERO','run_policy':'SDK_A','scalebfm':'SCALEBFM','walk':'MULTIAMP','dexamp':'DEXAMP'}
         state=self.fsm.get_current_state().name
-        label={'SDK_A':'SDK-A','MULTIAMP':'WALK','DEXAMP':'WALK'}.get(state,state)
+        label={'SDK_A':'SDK-A','MULTIAMP':'WALK'}.get(state,state)
         for event,reply in pending:
             if event=='terminal_bfm_mode':
                 from FSM.fsm_base import FSMStateName
@@ -491,6 +491,12 @@ class WebsocketController:
                 self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0
                 self.flag.enable=True
                 self.flag.fsm_state_command='gotoMULTIAMP';self.flag.fsm_event_id+=1
+                return True
+            if name == 'dexamp':
+                if not self.fsm.ensure_dexamp(): return False
+                self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0
+                self.flag.enable=True
+                self.flag.fsm_state_command='gotoDEXAMP';self.flag.fsm_event_id+=1
                 return True
             if name in ('stop','passive','init_pose','run_policy'):
                 self.flag.x_speed_command=self.flag.y_speed_command=self.flag.yaw_speed_command=0.0

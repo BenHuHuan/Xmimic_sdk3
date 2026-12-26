@@ -28,6 +28,11 @@ import yaml
 from scipy.spatial.transform import Rotation
 
 from common.control_timing import TickDecimator
+from common.fsm_transition import (
+    JointWarmStartBlender,
+    check_scalebfm_host_allowed,
+    latch_handoff_state,
+)
 from common.torque_limiter import clamp_pd_target_by_torque
 from FSM.fsm_base import FSMState, FSMStateName
 from teleop.file_replay_source import FileReplayTeleopSource
@@ -304,9 +309,14 @@ class FSMStateScaleBFM(FSMState):
         self.right_a_frozen_min_delta_m = float(self.settings.get("right_a_frozen_min_delta_m", 1e-4))
 
         # Backend (TensorRT .engine -> ORT TRT/CUDA/CPU)
+        self._injected_backend = backend is not None
         if backend is not None:
             self.backend = backend
         else:
+            if self.hardware:
+                host_ok, host_reason = check_scalebfm_host_allowed(sim=False)
+                if not host_ok:
+                    raise RuntimeError(f"[HostGuard] {host_reason}")
             onnx_p = Path(self.settings.get("onnx_path", str(self._root / self.contract.get("onnx_file", "policy.onnx"))))
             if not onnx_p.is_absolute():
                 onnx_p = self._root / onnx_p
@@ -344,8 +354,12 @@ class FSMStateScaleBFM(FSMState):
         self._quat_offset = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
         self._calibrated = False
         self._prev_human_yaw: Optional[float] = None
+        self._prev_state: Optional[FSMStateName] = None
         self._warm_start_q = self.default_dof_pos.copy()
         self._warm_start_elapsed_s: float = 0.0
+        self._warm_blender = JointWarmStartBlender(motor_num=29, leg_count=12)
+        self._active_kp = self.kp.copy()
+        self._active_kd = self.kd.copy()
         self._kin_est = Tiangong3KinematicPelvisEstimator()
         self._last_kin_pelvis_z: float = 0.955
         self._xy_lag_err = np.zeros(2, dtype=np.float64)
@@ -546,7 +560,15 @@ class FSMStateScaleBFM(FSMState):
             self.teleop.start()
             self._teleop_started = True
 
+    def prepare_transition(self, prev_state: FSMStateName, flag: Any = None) -> None:
+        self._prev_state = prev_state
+
     def can_enter_from(self, current_state: FSMStateName, _flag: Any = None) -> bool:
+        if self.hardware and not self._injected_backend:
+            host_ok, host_reason = check_scalebfm_host_allowed(sim=False)
+            if not host_ok:
+                self.last_block_reason = host_reason
+                return False
         if self.require_fix_entry and current_state != FSMStateName.FIX:
             self.last_block_reason = f"ScaleBFM requires entering from FIX (standing), not {current_state.name}"
             return False
@@ -576,6 +598,11 @@ class FSMStateScaleBFM(FSMState):
         qa = np.asarray(self.robot_data_.q_a_s_[6:], dtype=np.float32)
         qv = np.asarray(self.robot_data_.q_dot_a_s_[6:], dtype=np.float32)
         init_pose = qa.astype(np.float64) if np.any(qa) else self.default_dof_pos.copy()
+        start_q, start_kp, start_kd, from_passive = latch_handoff_state(
+            self.robot_data_, self._prev_state, self.kp, self.kd, motor_num=29,
+        )
+        if not np.any(start_q):
+            start_q = init_pose.copy()
 
         self.root_quat_buf[:] = robot_q[None, None, :]
         self.base_ang_vel_buf[:] = robot_gyro[None, None, :]
@@ -585,16 +612,33 @@ class FSMStateScaleBFM(FSMState):
 
         self.unclamped_target = init_pose.copy()
         self._filtered_target = init_pose.copy()
-        self._warm_start_q = init_pose.copy()
+        self._warm_start_q = start_q.copy()
         self._warm_start_elapsed_s = 0.0
+        if self.entry_warm_start_s > 0.0:
+            upper_ws_cfg = self.settings.get("entry_upper_warm_start_s", None)
+            upper_ws = max(self.entry_warm_start_s, float(upper_ws_cfg)) if upper_ws_cfg is not None else self.entry_warm_start_s
+            self._warm_blender.reset(
+                start_q, start_kp, start_kd,
+                leg_duration_s=self.entry_warm_start_s,
+                upper_duration_s=upper_ws,
+                gain_duration_s=(0.35 if from_passive else None),
+                upper_max_vel_rad_s=(1.0 if upper_ws_cfg is not None else None),
+                upper_max_duration_s=1.6,
+            )
+            self._active_kp = start_kp.copy()
+            self._active_kd = start_kd.copy()
+        else:
+            self._warm_blender.active = False
+            self._active_kp = self.kp.copy()
+            self._active_kd = self.kd.copy()
         self._kin_est.reset()
         self._last_kin_pelvis_z = 0.955
         self._xy_lag_err.fill(0.0)
         self._prev_ref_xy = None
         self.output_raw.fill(0.0)
-        self.target = init_pose.astype(np.float32)
-        self.robot_data_.joint_kp_s_[:] = self.kp
-        self.robot_data_.joint_kd_s_[:] = self.kd
+        self.target = start_q.astype(np.float32)
+        self.robot_data_.joint_kp_s_[:] = self._active_kp
+        self.robot_data_.joint_kd_s_[:] = self._active_kd
 
         self._degraded_l1 = False
         self._l1_recover_since = None
@@ -1190,13 +1234,20 @@ class FSMStateScaleBFM(FSMState):
             self._filtered_target[:] = self.unclamped_target
             desired_target = self.unclamped_target
 
-        # Smooth raised-cosine entry warm-start (e.g. 0.35 s from FIX -> SCALEBFM) so first-tick
-        # hip/knee/ankle transition never slams motors with a 58 A shock!
-        if self.entry_warm_start_s > 0.0 and self._warm_start_elapsed_s < self.entry_warm_start_s:
-            frac_ws = min(max(self._warm_start_elapsed_s / self.entry_warm_start_s, 0.0), 1.0)
-            u_ws = 0.5 * (1.0 - math.cos(math.pi * frac_ws))
-            desired_target = (1.0 - u_ws) * self._warm_start_q + u_ws * desired_target
-            self._warm_start_elapsed_s += float(self.control_dt)
+        # Smooth torque-continuous raised-cosine entry warm-start (pose + PD gains together,
+        # exact u=0 on tick 0) so first-tick hip/knee/ankle/waist handoff never slams motors!
+        if self._warm_blender.active:
+            desired_target, cmd_kp, cmd_kd = self._warm_blender.step(
+                desired_target, self.kp, self.kd, float(self.control_dt),
+            )
+            self._warm_start_elapsed_s = self._warm_blender.elapsed_s
+            self._active_kp = cmd_kp
+            self._active_kd = cmd_kd
+        else:
+            cmd_kp = self.kp
+            cmd_kd = self.kd
+            self._active_kp = self.kp
+            self._active_kd = self.kd
 
         # Hardware-safe torque clamping (enforces 91 Nm waist / 55 Nm ankle limits!)
         if self.torque_limit_enabled:
@@ -1204,8 +1255,8 @@ class FSMStateScaleBFM(FSMState):
                 q_d=desired_target,
                 q_a=d.q_a_s_[6:],
                 q_dot_a=d.q_dot_a_s_[6:],
-                kp=self.kp,
-                kd=self.kd,
+                kp=cmd_kp,
+                kd=cmd_kd,
                 effort_limit=self.torque_limits,
             )
             self.torque_limit_telemetry = {
@@ -1222,12 +1273,12 @@ class FSMStateScaleBFM(FSMState):
         d.q_d_s_[6:] = exec_q_d
         d.q_dot_d_s_.fill(0.0)
         d.tau_d_s_.fill(0.0)
-        d.joint_kp_s_[:] = self.kp
-        d.joint_kd_s_[:] = self.kd
+        d.joint_kp_s_[:] = cmd_kp
+        d.joint_kd_s_[:] = cmd_kd
         self.target = np.asarray(exec_q_d, dtype=np.float32)
 
     def on_exit(self) -> None:
-        pass
+        self._prev_state = None
 
     def shutdown(self) -> None:
         if self._teleop_started:
@@ -1245,4 +1296,5 @@ class FSMStateScaleBFM(FSMState):
             "gotoSDK_A": FSMStateName.SDK_A,
             "gotoMULTIAMP": FSMStateName.MULTIAMP,
             "gotoDEXAMP": FSMStateName.DEXAMP,
+            "gotoDEXDELTA": FSMStateName.DEXDELTA,
         }.get(getattr(flag, "fsm_state_command", ""), FSMStateName.SCALEBFM)

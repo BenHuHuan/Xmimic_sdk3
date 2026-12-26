@@ -4,6 +4,7 @@ import numpy as np
 import onnxruntime as ort
 import yaml
 from common.control_timing import TickDecimator
+from common.fsm_transition import JointWarmStartBlender, latch_handoff_state
 from FSM.fsm_base import FSMState, FSMStateName
 
 
@@ -22,7 +23,14 @@ class FSMStateDEXDELTA(FSMState):
         if robot_data.motor_num != self.motor_num:
             raise ValueError('DEXDELTA robot motor count mismatch')
         self.clock = TickDecimator(cfg['control']['decimation'], cfg['dt'], robot_data.control_dt_)
+        self.control_dt = float(cfg['dt'])
         self.policy_dt = cfg['control']['decimation'] * cfg['dt']
+        self.warm_start_time = float(cfg['control'].get('warm_start_time', 0.35))
+        self.upper_warm_start_time = float(cfg['control'].get('upper_warm_start_time', max(self.warm_start_time, 0.80)))
+        self._prev_state = None
+        self._warm_blender = JointWarmStartBlender(motor_num=self.motor_num, leg_count=12)
+        self._active_kp = np.zeros(self.motor_num, dtype=np.float64)
+        self._active_kd = np.zeros(self.motor_num, dtype=np.float64)
         if not any(np.isclose(self.policy_dt, dt) for dt in (.01, .02)):
             raise ValueError('DEXDELTA requires 100Hz or 50Hz inference; match the selected model training')
 
@@ -77,13 +85,43 @@ class FSMStateDEXDELTA(FSMState):
         self.inference_count = 0
         self._infer(self.history)  # Warm up before the control thread starts.
 
+    def prepare_transition(self, prev_state, flag=None):
+        self._prev_state = prev_state
+
     def on_enter(self):
         self.clock.reset()
         self.history.fill(0)
         self.previous_action.fill(0)
-        self.target[:] = self.hold
+        start_q, start_kp, start_kd, from_passive = latch_handoff_state(
+            self.robot_data_,
+            self._prev_state,
+            self.kp,
+            self.kd,
+            motor_num=self.motor_num,
+            max_kp=2000.0,
+            max_kd=100.0,
+        )
+        if not np.any(start_q):
+            start_q = self.hold.astype(np.float64).copy()
+        self.target[:] = start_q.astype(np.float32)
+        self._active_kp[:] = start_kp
+        self._active_kd[:] = start_kd
+        self._warm_blender.reset(
+            start_q,
+            start_kp,
+            start_kd,
+            leg_duration_s=max(self.warm_start_time, 0.35),
+            upper_duration_s=max(self.upper_warm_start_time, 0.80),
+            gain_duration_s=(0.35 if from_passive else None),
+            upper_max_vel_rad_s=1.0,
+            upper_max_duration_s=2.0,
+        )
         self.inference_count = 0
-        print('[FSMStateDEXDELTA] enter')
+        src = self._prev_state.name.replace('SDK_A', 'SDK-A') if self._prev_state is not None else 'init'
+        print(
+            f'[FSMStateDEXDELTA] enter ({src} -> DEXDELTA torque-continuous: '
+            f'legs={self._warm_blender.leg_duration_s:.2f}s, upper={self._warm_blender.upper_duration_s:.2f}s)'
+        )
 
     def _frame(self):
         rd = self.robot_data_
@@ -117,11 +155,13 @@ class FSMStateDEXDELTA(FSMState):
         dq = np.asarray(rd.get_joint_vel(), dtype=np.float64)
         if q.shape != (29,) or dq.shape != (29,) or not np.isfinite(q).all() or not np.isfinite(dq).all() or not np.isfinite(q_target).all():
             raise FloatingPointError("Invalid DEXDELTA torque-limit feedback/target")
-        kp = self.kp.astype(np.float64)
-        damping = self.kd.astype(np.float64) * dq
-        lower = q + (damping - self.torque_limits) / kp
-        upper = q + (damping + self.torque_limits) / kp
-        return np.clip(q_target, lower, upper)
+        kp = self._active_kp
+        damping = self._active_kd * dq
+        pos_kp = kp > 1e-8
+        safe_kp = np.where(pos_kp, kp, 1.0)
+        lower = q + (damping - self.torque_limits) / safe_kp
+        upper = q + (damping + self.torque_limits) / safe_kp
+        return np.where(pos_kp, np.clip(q_target, lower, upper), q_target)
 
     def run(self, flag):
         if self.clock.step():
@@ -136,15 +176,29 @@ class FSMStateDEXDELTA(FSMState):
             self.previous_action[:] = action  # clipped raw action, before scale/offset
             self.target[:] = target
             self.inference_count += 1
+        if self._warm_blender.active:
+            cmd_q, cmd_kp, cmd_kd = self._warm_blender.step(
+                self.target.astype(np.float64),
+                self.kp.astype(np.float64),
+                self.kd.astype(np.float64),
+                float(self.control_dt),
+            )
+            self._active_kp[:] = cmd_kp
+            self._active_kd[:] = cmd_kd
+        else:
+            cmd_q = self.target.astype(np.float64)
+            self._active_kp[:] = self.kp.astype(np.float64)
+            self._active_kd[:] = self.kd.astype(np.float64)
         rd = self.robot_data_
-        target = self._limit_position_target(self.target) if self.torque_limit_enabled else self.target
+        target = self._limit_position_target(cmd_q) if self.torque_limit_enabled else cmd_q
         rd.q_d_s_[-self.motor_num:] = target
         rd.q_dot_d_s_[-self.motor_num:] = 0
         rd.tau_d_s_[-self.motor_num:] = 0
-        rd.joint_kp_s_[:] = self.kp
-        rd.joint_kd_s_[:] = self.kd
+        rd.joint_kp_s_[:] = self._active_kp
+        rd.joint_kd_s_[:] = self._active_kd
 
     def on_exit(self):
+        self._prev_state = None
         print('[FSMStateDEXDELTA] exit')
 
     def check_transition(self, flag):
@@ -152,6 +206,10 @@ class FSMStateDEXDELTA(FSMState):
             'gotoDEXDELTA': FSMStateName.DEXDELTA,
             'gotoSTOP': FSMStateName.STOP,
             'gotoZERO': FSMStateName.ZERO,
+            'gotoFIX': FSMStateName.FIX,
+            'gotoPASSIVE': FSMStateName.PASSIVE,
+            'gotoSDK_A': FSMStateName.SDK_A,
+            'gotoSCALEBFM': FSMStateName.SCALEBFM,
             'gotoWALKAMP': FSMStateName.WALKAMP,
             'gotoDEXAMP': FSMStateName.DEXAMP,
             'gotoMULTIAMP': FSMStateName.MULTIAMP,

@@ -20,6 +20,11 @@ import numpy as np
 import yaml
 
 from FSM.fsm_base import FSMState, FSMStateName
+from common.fsm_transition import (
+    ACTIVE_CONTROL_STATES,
+    latch_handoff_state,
+    velocity_scaled_duration,
+)
 from common.joystick import ControlFlag
 from common.robot_data import RobotData
 
@@ -108,45 +113,25 @@ class FSMStatePassive(FSMState):
         return self._effective_stow_duration_s + self.fade_duration_s
 
     def on_enter(self):
-        qa = np.asarray(self.robot_data_.q_a_s_[-self.motor_num_ :], dtype=np.float64)
-        qd = np.asarray(self.robot_data_.q_d_s_[-self.motor_num_ :], dtype=np.float64)
-        has_qa = bool(np.isfinite(qa).all() and np.any(qa))
-        has_qd = bool(np.isfinite(qd).all() and np.any(qd))
-
-        from_active_policy = self._prev_state in (FSMStateName.SCALEBFM, FSMStateName.SDK_A)
-        if from_active_policy and has_qd:
-            # Torque-continuous handoff from active policy (SCALEBFM or SDK-A): start stow from
-            # last commanded q_d (safety-clamped near measured q_a) so legs/arms do not buckle on tick 0.
-            if has_qa:
-                self.start_q_ = np.clip(qd, qa - self._BFM_QD_CLAMP_RAD, qa + self._BFM_QD_CLAMP_RAD).copy()
-            else:
-                self.start_q_ = qd.copy()
-        else:
-            self.start_q_ = (qa if has_qa else qd).copy()
-
-        # Preserve actual previous state's positive gains (including SCALEBFM ankle kp=55/38
-        # and waist kd=12/14) without abruptly clipping them down on tick 0; Stage 1 smoothly
-        # interpolates gains from start_kp_/kd_ -> default_kp_/kd_ alongside posture stow.
-        prev_kp = np.asarray(self.robot_data_.joint_kp_s_[: self.motor_num_], dtype=np.float64)
-        prev_kd = np.asarray(self.robot_data_.joint_kd_s_[: self.motor_num_], dtype=np.float64)
-        kp_hi = np.maximum(self.default_kp_, self._MAX_HANDOFF_KP)
-        kd_hi = np.maximum(self.default_kd_, self._MAX_HANDOFF_KD)
-        self.start_kp_ = np.where(
-            np.isfinite(prev_kp) & (prev_kp > 0.0),
-            np.clip(prev_kp, 0.0, kp_hi),
+        self.start_q_, self.start_kp_, self.start_kd_, _ = latch_handoff_state(
+            self.robot_data_,
+            self._prev_state,
             self.default_kp_,
-        ).copy()
-        self.start_kd_ = np.where(
-            np.isfinite(prev_kd) & (prev_kd > 0.0),
-            np.clip(prev_kd, 0.0, kd_hi),
             self.default_kd_,
-        ).copy()
-
+            motor_num=self.motor_num_,
+            qd_clamp_rad=self._BFM_QD_CLAMP_RAD,
+            max_kp=max(2000.0, self._MAX_HANDOFF_KP),
+            max_kd=max(100.0, self._MAX_HANDOFF_KD),
+        )
+        from_active_policy = self._prev_state in ACTIVE_CONTROL_STATES
         max_err_rad = float(np.max(np.abs(self.target_ - self.start_q_)))
         if from_active_policy and self.stow_duration_s > 0.0:
-            self._effective_stow_duration_s = min(
-                self._BFM_MAX_STOW_DURATION_S,
-                max(self.stow_duration_s, (0.5 * math.pi * max_err_rad) / self._BFM_MAX_JOINT_VEL_RAD_S),
+            self._effective_stow_duration_s = velocity_scaled_duration(
+                self.start_q_,
+                self.target_,
+                min_s=self.stow_duration_s,
+                max_s=self._BFM_MAX_STOW_DURATION_S,
+                max_vel_rad_s=self._BFM_MAX_JOINT_VEL_RAD_S,
             )
         else:
             self._effective_stow_duration_s = self.stow_duration_s
@@ -169,10 +154,9 @@ class FSMStatePassive(FSMState):
         self.zero_damping_active = self.is_complete and (self._effective_kd_end_scale == 0.0)
         self._last_printed_stage = None
         max_err_deg = float(np.rad2deg(max_err_rad))
-        if self._prev_state == FSMStateName.SCALEBFM:
-            src_tag = "SCALEBFM -> PASSIVE (torque-continuous)"
-        elif self._prev_state == FSMStateName.SDK_A:
-            src_tag = "SDK-A -> PASSIVE (torque-continuous)"
+        if from_active_policy and self._prev_state is not None:
+            src_name = self._prev_state.name.replace("SDK_A", "SDK-A")
+            src_tag = f"{src_name} -> PASSIVE (torque-continuous)"
         else:
             src_tag = "soft-release"
         print(

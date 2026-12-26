@@ -6,23 +6,12 @@ Complete FSM implementation with state management
 from typing import Dict
 from policy.sdk_a_to.fsm_sdk_a import FSMStateSDKA
 from .fsm_base import RobotFSM, FSMStateName
-from policy.walk_amp.fsm_walkamp import FSMStateWALKAMP
 from policy.zero.fsm_zero import FSMStateZero
 from policy.stop.fsm_stop import FSMStateStop
 from policy.fix.fsm_fix import FSMStateFix
 from policy.passive.fsm_passive import FSMStatePassive
-from policy.beyond_mimic.fsm_beyond_mimic import FSMStateBeyondMimic
-from policy.beyondzero.fsm_beyondzero import FSMStateBeyondZero
-from policy.walk_lion.fsm_walklion import FSMStateWalkLion
-from policy.walk_lion_dwaq.fsm_walklion_dwaq import FSMStateWalkLionDwaq
-from policy.lionzero.fsm_lionzero import FSMStateLionZero
-from policy.policyzero.fsm_policyzero import FSMStatePolicyZero
-from policy.walk_depth.fsm_walkdepth import FSMStateWALKDEPTH
-from policy.stand.fsm_stand import FSMStateSTAND
-from policy.walk_depth_100hz.fsm_walkdepth_100hz import FSMStateWALKDEPTH100HZ
 from policy.multi_amp.fsm_multiamp import FSMStateMULTIAMP
 from policy.dex_amp.fsm_dexamp import FSMStateDEXAMP
-from policy.dex_delta.fsm_dexdelta import FSMStateDEXDELTA
 from common.robot_data import RobotData
 from common.joystick import ControlFlag
 import functools
@@ -81,6 +70,22 @@ class RobotFSMImpl(RobotFSM):
             print(f'WALK (MULTIAMP) 加载失败：{exc}；保持当前状态。',flush=True);return False
         return True
 
+    def ensure_dexamp(self):
+        if FSMStateName.DEXAMP in self.state_objects: return True
+        from pathlib import Path
+        import yaml
+        folder=Path(__file__).resolve().parents[1]/'policy/dex_amp'
+        cfg=yaml.safe_load((folder/'config/dex_amp.yaml').read_text())
+        weight=folder/'model'/cfg['model_path']
+        if not weight.is_file():
+            print(f'DEXAMP 未启用：缺少权重 {weight}；保持当前状态。',flush=True)
+            return False
+        try:
+            self.state_objects[FSMStateName.DEXAMP]=FSMStateDEXAMP(self.robot_data_)
+        except Exception as exc:
+            print(f'DEXAMP 加载失败：{exc}；保持当前状态。',flush=True);return False
+        return True
+
     def _init_states(self):
         """初始化所有状态对象"""
         self.state_objects[FSMStateName.STOP] = FSMStateStop(self.robot_data_)
@@ -92,21 +97,19 @@ class RobotFSMImpl(RobotFSM):
         self.state_objects[FSMStateName.PASSIVE] = FSMStatePassive(self.robot_data_)
         if self.config.get("sdk_a_only", False):
             self.state_objects[FSMStateName.SDK_A] = FSMStateSDKA(self.robot_data_)
-            # Preload WALK (MULTIAMP) ONNX + warmup BEFORE the 50 Hz control thread starts
-            # so a live free-standing SCALEBFM/SDK-A -> WALK transition never stalls the
-            # real-time loop (~200-500 ms ONNX session init freeze).
+            # Preload WALK (MULTIAMP) and DEXAMP ONNX + warmup BEFORE the 50 Hz control thread
+            # starts so live free-standing transitions never stall the real-time loop.
             if self.config.get("enable_scalebfm", False) or self.config.get("preload_walk", True):
                 self.ensure_walk()
+            if self.config.get("enable_scalebfm", False) or self.config.get("preload_dexamp", True):
+                self.ensure_dexamp()
             return
+        from policy.walk_amp.fsm_walkamp import FSMStateWALKAMP
+        from policy.walk_depth.fsm_walkdepth import FSMStateWALKDEPTH
+        from policy.walk_depth_100hz.fsm_walkdepth_100hz import FSMStateWALKDEPTH100HZ
+        from policy.dex_delta.fsm_dexdelta import FSMStateDEXDELTA
         self.state_objects[FSMStateName.WALKAMP] = FSMStateWALKAMP(self.robot_data_)
-        # self.state_objects[FSMStateName.BEYONDMIMIC] = FSMStateBeyondMimic(self.robot_data_)
-        # self.state_objects[FSMStateName.BEYONDZERO] = FSMStateBeyondZero(self.robot_data_)
-        # self.state_objects[FSMStateName.WALKLION] = FSMStateWalkLion(self.robot_data_)
-        # self.state_objects[FSMStateName.WALKLIONDWAQ] = FSMStateWalkLionDwaq(self.robot_data_)
-        # self.state_objects[FSMStateName.LIONZERO] = FSMStateLionZero(self.robot_data_)
-        # self.state_objects[FSMStateName.POLICYZERO] = FSMStatePolicyZero(self.robot_data_)
         self.state_objects[FSMStateName.WALKDEPTH] = FSMStateWALKDEPTH(self.robot_data_)
-        # self.state_objects[FSMStateName.STAND] = FSMStateSTAND(self.robot_data_)
         self.state_objects[FSMStateName.WALKDEPTH100HZ] = FSMStateWALKDEPTH100HZ(
             self.robot_data_
         )
@@ -146,6 +149,8 @@ class RobotFSMImpl(RobotFSM):
         if next_state is not None and next_state != self.current_state:
             if next_state == FSMStateName.MULTIAMP and next_state not in self.state_objects:
                 self.ensure_walk()
+            elif next_state == FSMStateName.DEXAMP and next_state not in self.state_objects:
+                self.ensure_dexamp()
             if next_state in self.state_objects:
                 next_state_obj = self.state_objects[next_state]
                 if hasattr(

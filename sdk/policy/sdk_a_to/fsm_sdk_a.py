@@ -5,6 +5,7 @@ import yaml
 from scipy.spatial.transform import Rotation
 from FSM.fsm_base import FSMState,FSMStateName
 from common.control_timing import TickDecimator
+from common.fsm_transition import JointWarmStartBlender, latch_handoff_state
 from common.torque_limiter import clamp_pd_target_by_torque
 
 DEFAULT_NUM_REF_FRAMES = 6574
@@ -69,6 +70,12 @@ class FSMStateSDKA(FSMState):
         self.require_fix_from_scalebfm=bool(self.settings.get('require_fix_from_scalebfm',True))
         self.last_block_reason=''
         self._wrote_pelvis_imu=False
+        self._prev_state=None
+        default_ws=0.35 if self.hardware else 0.0
+        default_upper_ws=0.80 if self.hardware else 0.0
+        self.entry_warm_start_s=float(self.settings.get('entry_warm_start_s',default_ws))
+        self.entry_upper_warm_start_s=float(self.settings.get('entry_upper_warm_start_s',max(self.entry_warm_start_s,default_upper_ws)))
+        self._warm_blender=JointWarmStartBlender(motor_num=29,leg_count=12)
         self.ref_name=self.settings.get('ref_name','STAND')
         self.torque_limit_enabled=bool(self.settings.get('torque_limit_enabled',True))
         self.torque_limit_scale=float(self.settings.get('torque_limit_scale',1.0))
@@ -232,6 +239,8 @@ class FSMStateSDKA(FSMState):
         start,end,label=presets[key]
         self.set_reference_window(start,end,label)
         return start,end,label
+    def prepare_transition(self,prev_state,flag=None):
+        self._prev_state=prev_state
     def on_enter(self):
         self._inference_clock.reset()
         self.history=np.zeros((1,884),np.float32);self.raw=np.zeros((1,29),np.float32);self.reset=True
@@ -243,13 +252,30 @@ class FSMStateSDKA(FSMState):
         span=ref_end-ref_start+1
         if not 0<=self.phase<span:raise ValueError('reference_phase_offset outside selected reference window')
         self.last_reference_index=-1
+        start_q,start_kp,start_kd,from_passive=latch_handoff_state(
+            self.robot_data_,self._prev_state,self.kp,self.kd,motor_num=29,
+        )
         qa=self.robot_data_.q_a_s_[6:]
-        init_pose=np.asarray(qa if np.any(qa) else self.contract['offset'],dtype=np.float64).copy()
+        init_pose=np.asarray(start_q if np.any(start_q) else (qa if np.any(qa) else self.contract['offset']),dtype=np.float64).copy()
         self.unclamped_target=np.asarray(self.contract['offset'],dtype=np.float64).copy()
-        self._filtered_target=init_pose
+        self._filtered_target=init_pose.copy()
         self.output_raw=np.zeros(29,dtype=np.float32)
         self.target=init_pose.astype(np.float32)
-        self.active_kp=self.kp.copy();self.active_kd=self.kd.copy()
+        leg_ws=0.0 if self.standalone_safefall else self.entry_warm_start_s
+        up_ws=0.0 if self.standalone_safefall else self.entry_upper_warm_start_s
+        if leg_ws>0.0 or up_ws>0.0:
+            self._warm_blender.reset(
+                init_pose,start_kp,start_kd,
+                leg_duration_s=leg_ws,
+                upper_duration_s=up_ws,
+                gain_duration_s=(0.35 if from_passive else None),
+                upper_max_vel_rad_s=1.0,
+                upper_max_duration_s=1.8,
+            )
+            self.active_kp=start_kp.copy();self.active_kd=start_kd.copy()
+        else:
+            self._warm_blender.active=False
+            self.active_kp=self.kp.copy();self.active_kd=self.kd.copy()
         self.robot_data_.joint_kp_s_[:]=self.active_kp;self.robot_data_.joint_kd_s_[:]=self.active_kd
         self.torque_limit_telemetry=None
         self._wrote_pelvis_imu=False
@@ -339,6 +365,12 @@ class FSMStateSDKA(FSMState):
         else:
             self._filtered_target[:]=self.unclamped_target
             desired_target=self.unclamped_target
+        cmd_kp=self.active_kp
+        cmd_kd=self.active_kd
+        if self._warm_blender.active:
+            desired_target,cmd_kp,cmd_kd=self._warm_blender.step(
+                desired_target,self.active_kp,self.active_kd,float(self.control_dt),
+            )
         if self.standalone_safefall:
             self.protection.record_request(desired_target)
             if self.running and self.action_filter_enabled:
@@ -348,8 +380,8 @@ class FSMStateSDKA(FSMState):
                 q_d=desired_target,
                 q_a=d.q_a_s_[6:],
                 q_dot_a=d.q_dot_a_s_[6:],
-                kp=self.active_kp,
-                kd=self.active_kd,
+                kp=cmd_kp,
+                kd=cmd_kd,
                 effort_limit=self.torque_limits,
             )
             self.torque_limit_telemetry=dict(
@@ -363,7 +395,7 @@ class FSMStateSDKA(FSMState):
             exec_q_d=desired_target
             self.torque_limit_telemetry=dict(enabled=False,scale=self.torque_limit_scale,clipped_joints=0)
         d.q_d_s_[6:]=exec_q_d;d.q_dot_d_s_.fill(0);d.tau_d_s_.fill(0)
-        d.joint_kp_s_[:]=self.active_kp;d.joint_kd_s_[:]=self.active_kd
+        d.joint_kp_s_[:]=cmd_kp;d.joint_kd_s_[:]=cmd_kd
         self.target=np.asarray(exec_q_d,dtype=np.float32)
     def can_enter_from(self,current_state,_flag=None):
         if self.require_fix_from_scalebfm and current_state==FSMStateName.SCALEBFM:
@@ -372,10 +404,11 @@ class FSMStateSDKA(FSMState):
         self.last_block_reason=''
         return True
     def on_exit(self):
+        self._prev_state=None
         if self._wrote_pelvis_imu and not bool(getattr(self.robot_data_,'external_pelvis_imu_override',False)):
             for attr in ('sdk_a_pelvis_quat','sdk_a_gyro','sdk_a_acc'):
                 if hasattr(self.robot_data_,attr):
                     delattr(self.robot_data_,attr)
         self._wrote_pelvis_imu=False
     def check_transition(self,flag):
-        return {'gotoMULTIAMP':FSMStateName.MULTIAMP,'gotoDEXAMP':FSMStateName.DEXAMP,'gotoSCALEBFM':FSMStateName.SCALEBFM,'gotoFIX':FSMStateName.FIX,'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,'gotoPASSIVE':FSMStateName.PASSIVE}.get(flag.fsm_state_command,FSMStateName.SDK_A)
+        return {'gotoMULTIAMP':FSMStateName.MULTIAMP,'gotoDEXAMP':FSMStateName.DEXAMP,'gotoDEXDELTA':FSMStateName.DEXDELTA,'gotoSCALEBFM':FSMStateName.SCALEBFM,'gotoFIX':FSMStateName.FIX,'gotoSTOP':FSMStateName.STOP,'gotoZERO':FSMStateName.ZERO,'gotoPASSIVE':FSMStateName.PASSIVE}.get(flag.fsm_state_command,FSMStateName.SDK_A)
