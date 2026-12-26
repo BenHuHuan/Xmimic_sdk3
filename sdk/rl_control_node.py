@@ -88,10 +88,15 @@ class XMIGCSControlNode(Node):
             self.robot_interface.sim = bool(sim)
         self.robot_interface.init(self)  # 传入node实例
         # 机器人FSM
-        self.robot_fsm = get_robot_fsm(
-            self.robot_data,
-            self.config,
-        )
+        try:
+            self.robot_fsm = get_robot_fsm(
+                self.robot_data,
+                self.config,
+            )
+        except RuntimeError as exc:
+            if "[HostGuard]" in str(exc):
+                self._emit_console_error(str(exc))
+            raise
 
         # 初始化ROS接口
         self._init_ros_interfaces()
@@ -223,27 +228,16 @@ class XMIGCSControlNode(Node):
         if self.sim and user_name == 'ubuntu':
             raise RuntimeError("On ubuntu user, sim must be set to false")
 
-    def _check_no_duplicate_motor_controller(self) -> None:
-        """Abort hardware launch if another host/process already publishes /leg/cmd_ctrl on ROS_DOMAIN_ID."""
-        time.sleep(0.15)
-        conflicts = []
-        for topic in ('/leg/cmd_ctrl', '/waist/cmd_ctrl', '/arm/cmd_ctrl'):
-            try:
-                pubs = self.get_publishers_info_by_topic(topic)
-            except Exception:
-                pubs = []
-            for p in pubs:
-                nname = getattr(p, 'node_name', 'unknown')
-                if nname:
-                    conflicts.append(f"{nname}({topic})")
-        if conflicts:
-            summary = ', '.join(sorted(set(conflicts)))
-            raise RuntimeError(
-                f"[DualHostGuard] Refusing to start: another live controller is already publishing "
-                f"motor commands on ROS_DOMAIN_ID={os.environ.get('ROS_DOMAIN_ID', '0')}: {summary}. "
-                f"Stop the controller on the other host (node1 or Thor) first! "
-                f"(Override only for diagnostics with XMIGCS_SKIP_DUP_CTRL_CHECK=1)"
-            )
+    @staticmethod
+    def _emit_console_error(msg: str) -> None:
+        from common.fsm_transition import emit_console_error
+        emit_console_error(msg)
+
+    def _check_no_duplicate_motor_controller(self, discovery_timeout_s: float = 0.70, poll_dt_s: float = 0.05) -> None:
+        from common.fsm_transition import check_no_duplicate_motor_controller
+        check_no_duplicate_motor_controller(
+            self, discovery_timeout_s=discovery_timeout_s, poll_dt_s=poll_dt_s,
+        )
 
     def _init_data_structures(self):
         """初始化数据结构"""

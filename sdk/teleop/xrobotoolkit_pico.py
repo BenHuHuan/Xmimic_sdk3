@@ -241,12 +241,19 @@ def decode_pbf1_packet(
         quat[:, 1] = arr[:, 3]
         quat[:, 2] = arr[:, 4]
         quat[:, 3] = arr[:, 5]
-    norms = np.linalg.norm(quat, axis=-1, keepdims=True)
-    good_q = norms[:, 0] > 1e-8
-    quat[good_q] /= norms[good_q]
+    finite_q = np.isfinite(quat).all(axis=-1)
+    safe_q = np.where(finite_q[:, None], quat, 0.0)
+    norms = np.linalg.norm(safe_q, axis=-1, keepdims=True)
+    good_q = finite_q & (norms[:, 0] > 1e-8)
+    quat[good_q] = safe_q[good_q] / norms[good_q]
     quat[~good_q] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    finite_p = np.isfinite(pos).all(axis=-1)
+    pos[~finite_p] = 0.0
     valid = np.array(
-        [bool((vmask >> i) & 1) and bool(np.isfinite(pos[i]).all()) and bool(norms[i, 0] > 0.1) for i in range(14)],
+        [
+            bool((vmask >> i) & 1) and bool(finite_p[i]) and bool(finite_q[i]) and bool(norms[i, 0] > 0.1)
+            for i in range(14)
+        ],
         dtype=bool,
     )
     buttons: Dict[str, Any] = {

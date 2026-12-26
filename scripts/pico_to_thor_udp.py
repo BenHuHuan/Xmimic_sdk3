@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import signal
 import socket
@@ -363,13 +364,18 @@ def _zup_to_pico_yup_pose7_xyzw(pos_zup: np.ndarray, quat_wxyz: np.ndarray) -> L
     Inverse (Z-up -> PICO Y-up):
       x_yup = -y_zup, y_yup = z_zup, z_yup = -x_zup
     """
-    # Position
+    # Position: p_yup = R_conv^T @ p_zup = (-y_zup, z_zup, -x_zup)
     x_y = float(-pos_zup[1])
     y_y = float(pos_zup[2])
     z_y = float(-pos_zup[0])
-    # Quaternion (R_yup = R_conv^T @ R_zup @ R_conv) — preserve unit norm in xyzw
-    w, x, y, z = [float(v) for v in quat_wxyz]
-    return [x_y, y_y, z_y, x, y, z, w]
+    # Quaternion similarity transform R_yup = R_conv^T @ R_zup @ R_conv:
+    # Since det(R_conv) == +1, axis vector transforms identically: v_yup = R_conv^T @ v_zup = (-qy, qz, -qx).
+    w, qx, qy, qz = [float(v) for v in quat_wxyz]
+    n = math.sqrt(w * w + qx * qx + qy * qy + qz * qz)
+    if not math.isfinite(n) or n < 1e-8:
+        return [x_y, y_y, z_y, 0.0, 0.0, 0.0, 1.0]
+    inv_n = 1.0 / n
+    return [x_y, y_y, z_y, -qy * inv_n, qz * inv_n, -qx * inv_n, w * inv_n]
 
 
 def _run_replay_loop(

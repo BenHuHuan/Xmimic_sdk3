@@ -114,6 +114,10 @@ class FSMStateDEXAMP(FSMState):
         self._init_onnx_session()
 
         self._load_policy_parameters(policy_config)
+        # Numerical warm-up before the control thread starts so live transitions to DEXAMP never stall.
+        if self.ort_session_ is not None:
+            _in_name = self.ort_session_.get_inputs()[0].name
+            self.ort_session_.run(None, {_in_name: np.zeros((1, self.num_hist_ * self.obs_size_), dtype=np.float32)})
         self.filtered_x_speed = 0
 
     def _load_policy_parameters(self, cfg):

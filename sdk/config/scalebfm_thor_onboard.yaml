@@ -108,6 +108,7 @@ robot_interface:
   torque_limit_states:
   - SCALEBFM
   - MULTIAMP
+  - DEXAMP
   - SDK_A
   - FIX
   - ZERO
@@ -119,6 +120,7 @@ robot_interface:
   - FIX
   - SDK_A
   - MULTIAMP
+  - DEXAMP
   - SCALEBFM
   legs_control_status: []
   arms_control_status:
@@ -128,6 +130,7 @@ robot_interface:
   - FIX
   - SDK_A
   - MULTIAMP
+  - DEXAMP
   - SCALEBFM
   left_arm_only_status: []
   right_arm_only_status: []
