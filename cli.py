@@ -270,6 +270,7 @@ r.add_argument('--onnx',default=None,help='Optional ScaleBFM ONNX policy path ov
 r.add_argument('--dashboard',action='store_true',help='Launch optional read-only web telemetry dashboard (OFF by default on hardware; runs in isolated recorder process in outproc mode)')
 r.add_argument('--dashboard-port',type=int,default=8766,help='Port for optional web telemetry dashboard (default: 8766)')
 r.add_argument('--telemetry',choices=['auto','outproc','inproc','off'],default='auto',help='Telemetry blackbox mode: auto (outproc isolated process on hardware, inproc on sim), outproc, inproc, or off')
+r.add_argument('--no-record',action='store_true',help='Disable local isolated blackbox recorder process on hardware')
 r.add_argument('--telemetry-target',default=None,help='Optional UDP host:port for 50 Hz control+PICO sidecar frames (default 127.0.0.1:9770; set to laptop IP to offload recording)')
 r.add_argument('--telemetry-cpu',default=None,help='Optional CPU affinity mask for isolated outproc blackbox recorder (e.g. 4 on Thor)')
 r.add_argument('--power-limit',default=None,help='Override whole-body power limit in watts (e.g. 3000) or off to disable; omit to use YAML config')
@@ -291,6 +292,7 @@ for name in ['upload','deploy','remote','body']:
   q.add_argument('--power-limit',default=None,help='Override whole-body power limit in watts (e.g. 3000) or off to disable; omit to use YAML config')
   q.add_argument('--torque-limit-scale','--torque-scale',dest='torque_limit_scale',default=None,help='Override per-joint torque limit scale in (0, 1.0] (e.g. 0.95); omit to use YAML config')
   q.add_argument('--telemetry',choices=['auto','outproc','inproc','off'],default='auto',help='Telemetry blackbox mode on robot (default: auto -> outproc headless)')
+  q.add_argument('--no-record',action='store_true',help='Disable local isolated blackbox recorder process on robot')
   q.add_argument('--dashboard',action='store_true',help='Opt-in: enable read-only web telemetry dashboard on robot (OFF by default)')
   q.add_argument('--dashboard-port',type=int,default=8766,help='Port for optional web telemetry dashboard (default: 8766)')
   q.add_argument('--telemetry-target',default=None,help='Optional UDP host:port for control+PICO sidecar forwarding')
@@ -420,6 +422,7 @@ if a.cmd in ('upload','deploy','remote','body') or (a.cmd=='run' and a.host):
    if a.robot_ip:remote_args+=['--robot-ip',a.robot_ip]
   if getattr(a,'profile','sdk_a')!='sdk_a':remote_args+=['--profile',a.profile]
   if getattr(a,'telemetry','auto')!='auto':remote_args+=['--telemetry',a.telemetry]
+  if getattr(a,'no_record',False):remote_args+=['--no-record']
   if getattr(a,'dashboard',False):remote_args+=['--dashboard','--dashboard-port',str(a.dashboard_port)]
   if getattr(a,'telemetry_target',None):remote_args+=['--telemetry-target',str(a.telemetry_target)]
   if getattr(a,'telemetry_cpu',None):remote_args+=['--telemetry-cpu',str(a.telemetry_cpu)]
@@ -465,6 +468,8 @@ env=os.environ.copy();env['PYTHONUNBUFFERED']='1';env['ROS_DOMAIN_ID']=str(a.dom
 telem_mode=getattr(a,'telemetry','auto')
 if telem_mode=='auto':
  telem_mode='inproc' if a.target=='sim' else 'outproc'
+if getattr(a,'no_record',False) and not getattr(a,'telemetry_target',None) and telem_mode=='outproc':
+ telem_mode='off'
 env['XMIGCS_TELEMETRY_MODE']=telem_mode
 if telem_mode in ('outproc','off'):
  env['XMIGCS_TELEMETRY_RECORD']='0'
@@ -578,15 +583,28 @@ if a.target=='sim':
  command+=['--cases','normal_p0','--seconds',str(a.seconds)] if a.headless else ['--interactive']
 else:
  _REAL_CFG={'sdk_a':'sdk/config/sdk_a_hardware.yaml','scalebfm':'sdk/config/scalebfm_thor_companion.yaml','scalebfm_thor':'sdk/config/scalebfm_thor_onboard.yaml','scalebfm_orin':'sdk/config/scalebfm_orin.yaml'}
- env['ROS_LOCALHOST_ONLY']='0';env['XMIGCS_CONFIG']=str(ROOT/_REAL_CFG[a.profile])
+ env['ROS_LOCALHOST_ONLY']='0'
+ env['XMIGCS_CONFIG']=os.environ.get('XMIGCS_CONFIG') or str(ROOT/_REAL_CFG[a.profile])
  for _tvar in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
   env.setdefault(_tvar,'1')
+ if os.environ.get('XMIGCS_FASTDDS_UNICAST')=='1' and not a.interface and not env.get('FASTRTPS_DEFAULT_PROFILES_FILE'):
+  _uc_xml=ROOT/'sdk/config/fastdds_xrobot3_unicast.xml'
+  if _uc_xml.is_file():
+   env['FASTRTPS_DEFAULT_PROFILES_FILE']=str(_uc_xml)
+   env['FASTDDS_DEFAULT_PROFILES_FILE']=str(_uc_xml)
  command=[sys.executable,str(ROOT/'sdk/rl_control_node.py')]
+ _pin_cpus=None
  # On x86_64 onboard node1, stay off RT-99 body_control (CPUs 6-9) and PICO bridge (CPUs 1-4).
- if a.mode=='onboard' and os.uname().machine=='x86_64' and shutil.which('taskset') and os.path.isdir('/home/ubuntu/xos'):
+ if a.mode=='onboard' and os.uname().machine=='x86_64' and os.path.isdir('/home/ubuntu/xos'):
   _n1_cpus=os.environ.get('NODE1_CPUS','12-19')
   if _n1_cpus and _n1_cpus!='auto':
-   command=['taskset','-c',_n1_cpus,*command]
+   _pin_cpus=_n1_cpus
+ elif a.mode=='onboard' and os.uname().machine=='aarch64':
+  _th_cpus=os.environ.get('THOR_CPUS','auto')
+  if _th_cpus and _th_cpus!='auto':
+   _pin_cpus=_th_cpus
+ if _pin_cpus and shutil.which('taskset'):
+  command=['taskset','-c',_pin_cpus,*command]
 # An explicit interface selects the transport regardless of launcher mode.
 # Both wired and wireless adapters use the same SDK and DDS command path.
 if a.mode=='offboard' and a.target=='real' and not a.interface:
@@ -619,47 +637,72 @@ if not a.dry_run:
  logpath=logdir/(ts_tag+f'_{os.getpid()}.log')
  print('Runtime log: '+str(logpath),flush=True)
  # In real-hardware `outproc` mode, spawn the isolated headless blackbox recorder in a
- # SEPARATE OS process (zero GIL impact on 50 Hz control; hosts --dashboard if opted in).
+ # SEPARATE OS process (nice +10, zero GIL impact on 50 Hz control; hosts --dashboard if opted in).
  sidecar_proc=None
  rec_dir=None
- if a.target=='real' and telem_mode=='outproc' and not getattr(a,'telemetry_target',None):
-  rec_dir=ROOT/'output'/'telemetry'/f'{ts_tag}_hardware_{os.getpid()}'
+ _rec_target=getattr(a,'telemetry_target',None) or os.environ.get('XMIGCS_TELEMETRY_SIDECAR')
+ _is_remote_target=bool(_rec_target and not str(_rec_target).startswith(('127.0.0.1:','localhost:')))
+ if a.target=='real' and telem_mode=='outproc' and (not getattr(a,'no_record',False)) and (not _is_remote_target):
+  _host_tag='thor' if os.uname().machine=='aarch64' else ('node1' if os.path.isdir('/home/ubuntu/xos') else 'hardware')
+  rec_dir=ROOT/'output'/'telemetry'/f'{ts_tag}_{_host_tag}_{a.profile}_{os.getpid()}'
   rec_dir.mkdir(parents=True,exist_ok=True)
   rec_log=logdir/(ts_tag+f'_rec_{os.getpid()}.log')
-  probe_cmd=[sys.executable,str(ROOT/'scripts/robot_telemetry_probe.py'),'--out-dir',str(rec_dir),'--duration','0','--rate-hz','50','--sidecar-port','9770','--chunk-frames','250']
+  _sc_port=str(os.environ.get('SIDECAR_PORT','9770'))
+  probe_cmd=[sys.executable,str(ROOT/'scripts/robot_telemetry_probe.py'),'--out-dir',str(rec_dir),'--duration','0','--rate-hz','50','--sidecar-port',_sc_port,'--chunk-frames','250']
   if getattr(a,'dashboard',False):
    probe_cmd+=['--dashboard','--host','0.0.0.0','--port',str(a.dashboard_port)]
-  if getattr(a,'telemetry_cpu',None) and shutil.which('taskset'):
-   probe_cmd=['taskset','-c',str(a.telemetry_cpu),*probe_cmd]
+  if shutil.which('nice'):
+   probe_cmd=['nice','-n','10',*probe_cmd]
+  _rec_cpu=getattr(a,'telemetry_cpu',None)
+  if (not _rec_cpu) and a.mode=='onboard' and os.uname().machine=='x86_64' and os.path.isdir('/home/ubuntu/xos'):
+   _n1_rec=os.environ.get('NODE1_CPUS','12-19')
+   if _n1_rec and _n1_rec!='auto':
+    _rec_cpu=_n1_rec
+  if _rec_cpu and shutil.which('taskset'):
+   probe_cmd=['taskset','-c',str(_rec_cpu),*probe_cmd]
   rec_env=env.copy()
   rec_env['PYTHONPATH']=str(ROOT/'sdk')+(os.pathsep+rec_env['PYTHONPATH'] if rec_env.get('PYTHONPATH') else '')
   rec_fh=rec_log.open('a',buffering=1)
   sidecar_proc=subprocess.Popen(probe_cmd,stdout=rec_fh,stderr=subprocess.STDOUT,env=rec_env)
-  print('Isolated blackbox: '+str(rec_dir)+(' (Web UI :'+str(a.dashboard_port)+')' if getattr(a,'dashboard',False) else ' (headless, UI OFF)'),flush=True)
+  print('Isolated blackbox: '+str(rec_dir)+(' (Web UI :'+str(a.dashboard_port)+')' if getattr(a,'dashboard',False) else ' (headless, nice +10, UI OFF)'),flush=True)
  if sidecar_proc is not None:
   import signal as _sig
   rc=0
+  ctrl_proc=None
+  def _fwd_sig(_signum,_frame):
+   if ctrl_proc is not None and ctrl_proc.poll() is None:
+    try:ctrl_proc.send_signal(_sig.SIGINT)
+    except Exception:pass
+  _sig.signal(_sig.SIGTERM,_fwd_sig)
+  _sig.signal(_sig.SIGHUP,_fwd_sig)
   try:
    with logpath.open('a',buffering=1) as logfile:
     ctrl_proc=subprocess.Popen(command,cwd=str(ROOT/'sdk'),env=env,stdout=logfile,stderr=logfile,pass_fds=(console_fd,))
     rc=ctrl_proc.wait()
   except KeyboardInterrupt:
    try:
-    ctrl_proc.send_signal(_sig.SIGINT)
-    rc=ctrl_proc.wait(timeout=8.0)
+    if ctrl_proc is not None:
+     ctrl_proc.send_signal(_sig.SIGINT)
+     rc=ctrl_proc.wait(timeout=8.0)
    except Exception:
     pass
   finally:
    if sidecar_proc.poll() is None:
     try:
      sidecar_proc.send_signal(_sig.SIGINT)
-     sidecar_proc.wait(timeout=8.0)
+     sidecar_proc.wait(timeout=12.0)
     except Exception:
      sidecar_proc.terminate()
      try:sidecar_proc.wait(timeout=2.0)
      except Exception:sidecar_proc.kill()
    if rec_dir is not None:
     print('Blackbox saved: '+str(rec_dir),flush=True)
+  if rc!=0:
+   print(f'[xrobot3] ERROR: rl_control_node.py exited with code {rc}. Tail of {logpath}:',flush=True)
+   try:
+    for _ln in logpath.read_text(errors='replace').splitlines()[-15:]:
+     print(_ln,flush=True)
+   except Exception:pass
   sys.exit(rc)
  with logpath.open('a',buffering=1) as logfile:
   os.dup2(logfile.fileno(),1);os.dup2(logfile.fileno(),2)
