@@ -59,6 +59,9 @@ while [ $# -gt 0 ]; do
 done
 
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
+if [ "${XMIGCS_FASTDDS_UNICAST:-0}" = "1" ] && [ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" ] && [ -f "$ROOT/sdk/config/fastdds_xrobot3_unicast.xml" ]; then
+    export FASTRTPS_DEFAULT_PROFILES_FILE="$ROOT/sdk/config/fastdds_xrobot3_unicast.xml"
+fi
 export XMIGCS_CONFIG="${XMIGCS_CONFIG:-$ROOT/sdk/config/scalebfm_thor_onboard.yaml}"
 export XMIGCS_POWER_LIMIT="${XMIGCS_POWER_LIMIT:-3000}"
 export XMIGCS_TELEMETRY_MODE="outproc"

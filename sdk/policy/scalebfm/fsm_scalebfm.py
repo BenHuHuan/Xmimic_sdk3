@@ -401,6 +401,12 @@ class FSMStateScaleBFM(FSMState):
             filter_enabled=bool(rcfg.get("filter_enabled", True)),
             filter_min_cutoff=float(rcfg.get("filter_min_cutoff", 14.0)),
             filter_beta=float(rcfg.get("filter_beta", 0.25)),
+            pelvis_foot_min_cutoff=(
+                float(rcfg["pelvis_foot_min_cutoff"]) if rcfg.get("pelvis_foot_min_cutoff") is not None else None
+            ),
+            pelvis_foot_beta=(
+                float(rcfg["pelvis_foot_beta"]) if rcfg.get("pelvis_foot_beta") is not None else None
+            ),
             torso_rot_filter_enabled=bool(rcfg.get("torso_rot_filter_enabled", True)),
             torso_rot_min_cutoff=float(rcfg.get("torso_rot_min_cutoff", 6.0)),
             torso_rot_beta=float(rcfg.get("torso_rot_beta", 0.15)),

@@ -424,6 +424,8 @@ scalebfm:
       filter_enabled: true
       filter_min_cutoff: 24.0
       filter_beta: 0.50
+      pelvis_foot_min_cutoff: 32.0
+      pelvis_foot_beta: 1.50
       torso_rot_filter_enabled: true
       torso_rot_min_cutoff: 8.0
       torso_rot_beta: 0.25
