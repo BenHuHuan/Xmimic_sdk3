@@ -3,10 +3,12 @@ FSM State Implementations
 Concrete implementations of different FSM states
 """
 
+import math
 import numpy as np
 import onnxruntime as ort
 
 from common.control_timing import TickDecimator
+from common.fsm_transition import JointWarmStartBlender, latch_handoff_state
 from FSM.fsm_base import FSMState, FSMStateName
 from common.joystick import ControlFlag
 from common.robot_data import RobotData
@@ -33,16 +35,8 @@ class FSMStateDEXAMP(FSMState):
         self.is_first_obs_ = True
         self.is_first_action_ = True
         self.is_first_step_ = True
-
-        # 3) 期望关节 / 期望速度 / 力矩重置为“初始姿态”
-        # 你已经有 self.joint_pos_array（mj 顺序，长度 len(self.joint_xml)）
-        base = self.robot_data_.q_d_s_.shape[0] - self.motor_num_
-        # 期望角 = 初始角
-        self.robot_data_.q_d_s_[base:base + len(self.joint_xml)] = self.joint_pos_array
-        # 期望速度 = 0
-        self.robot_data_.q_dot_d_s_[base:base + len(self.joint_xml)] = 0.0
-        # 期望力矩 = 0（位置控制）
-        self.robot_data_.tau_d_s_[base:base + len(self.joint_xml)] = 0.0
+        # Note: Do NOT overwrite robot_data_.q_d_s_ here — on_enter() latches the
+        # previous state's live q_d/kp/kd for torque-continuous raised-cosine warm-start!
     def __init__(self, robot_data: RobotData):
         super().__init__(robot_data)
 
@@ -65,10 +59,23 @@ class FSMStateDEXAMP(FSMState):
         control_config = policy_config.get('control', {})
         self.action_scale_ = control_config.get('action_scale')
         # self.gait_cycle_period_ = control_config.get('gait_cycle_period', 1.0)
-        self.decimation_ = control_config.get('decimation')
+        self.decimation_ = int(control_config.get('decimation'))
+        policy_period = float(self.dt_) * self.decimation_
+        control_dt = getattr(self.robot_data_, 'control_dt_', None)
+        if control_dt is not None and math.isfinite(control_dt) and control_dt > 0:
+            ratio = policy_period / float(control_dt)
+            eff_decim = int(round(ratio))
+            if eff_decim >= 1 and math.isclose(eff_decim * float(control_dt), policy_period, rel_tol=1e-6, abs_tol=1e-9):
+                self.dt_ = float(control_dt)
+                self.decimation_ = eff_decim
         self._inference_clock = TickDecimator(
             self.decimation_, self.dt_, self.robot_data_.control_dt_)
-        self.warm_start_time_ = control_config.get('warm_start_time', 0.3)
+        self.warm_start_time_ = float(control_config.get('warm_start_time', 0.35))
+        self.upper_warm_start_time_ = float(control_config.get('upper_warm_start_time', max(self.warm_start_time_, 0.80)))
+        self._prev_state = None
+        self._warm_blender = JointWarmStartBlender(motor_num=self.motor_num_, leg_count=12)
+        self._active_kp = np.zeros(self.motor_num_, dtype=np.float64)
+        self._active_kd = np.zeros(self.motor_num_, dtype=np.float64)
 
         # Normalization configuration
         norm_config = policy_config.get('normalization', {})
@@ -188,22 +195,47 @@ class FSMStateDEXAMP(FSMState):
             raise RuntimeError(f"Failed to load ONNX model: {e}")
             self.ort_session_ = None
 
+    def prepare_transition(self, prev_state, flag=None):
+        self._prev_state = prev_state
+
     def on_enter(self):
-        """进入DEXAMP状态"""
+        """进入DEXAMP状态：力矩连续余弦插值（腿部快速接管 + 上肢/未控腕部限速柔顺过渡 + PD 增益同步渐变）。"""
         self._inference_clock.reset()
         self._reset_internal_state()
-        self._position_target[:] = self.joint_pos_array
-        print("[FSMStateDEXAMP] enter")
         self.is_first_obs_ = True
         self.is_first_action_ = True
         self._warmup_inference_counter = 0
-        if self.robot_data_ is not None:
-            try:
-                self._warm_start_pose = self.robot_data_.get_joint_pos().copy()
-            except Exception:
-                self._warm_start_pose.fill(0.0)
-        else:
-            self._warm_start_pose.fill(0.0)
+
+        start_q, start_kp, start_kd, from_passive = latch_handoff_state(
+            self.robot_data_,
+            self._prev_state,
+            self.stiffness_array,
+            self.damping_array,
+            motor_num=self.motor_num_,
+            max_kp=2000.0,
+            max_kd=100.0,
+        )
+        if not np.any(start_q):
+            start_q = self.joint_pos_array.astype(np.float64).copy()
+        self._warm_start_pose = start_q.astype(np.float32).copy()
+        self._position_target[:] = start_q
+        self._active_kp[:] = start_kp
+        self._active_kd[:] = start_kd
+        self._warm_blender.reset(
+            start_q,
+            start_kp,
+            start_kd,
+            leg_duration_s=max(self.warm_start_time_, 0.35),
+            upper_duration_s=max(self.upper_warm_start_time_, 0.80),
+            gain_duration_s=(0.35 if from_passive else None),
+            upper_max_vel_rad_s=1.0,
+            upper_max_duration_s=2.0,
+        )
+        src = self._prev_state.name.replace("SDK_A", "SDK-A") if self._prev_state is not None else "init"
+        print(
+            f"[FSMStateDEXAMP] enter ({src} -> DEXAMP torque-continuous: "
+            f"legs={self._warm_blender.leg_duration_s:.2f}s, upper={self._warm_blender.upper_duration_s:.2f}s)"
+        )
 
     def _limit_position_target(self, q_target):
         # Serial joint coordinates, including joints held outside the policy.
@@ -213,36 +245,45 @@ class FSMStateDEXAMP(FSMState):
         dq = np.asarray(rd.get_joint_vel(), dtype=np.float64)
         if q.shape != (29,) or dq.shape != (29,) or not np.isfinite(q).all() or not np.isfinite(dq).all() or not np.isfinite(q_target).all():
             raise FloatingPointError("Invalid DEXAMP torque-limit feedback/target")
-        kp = self.stiffness_array.astype(np.float64)
-        damping = self.damping_array.astype(np.float64) * dq
-        lower = q + (damping - self.torque_limits) / kp
-        upper = q + (damping + self.torque_limits) / kp
-        return np.clip(q_target, lower, upper)
+        kp = self._active_kp
+        damping = self._active_kd * dq
+        pos_kp = kp > 1e-8
+        safe_kp = np.where(pos_kp, kp, 1.0)
+        lower = q + (damping - self.torque_limits) / safe_kp
+        upper = q + (damping + self.torque_limits) / safe_kp
+        return np.where(pos_kp, np.clip(q_target, lower, upper), q_target)
 
     def run(self, flag: ControlFlag):
         if self._inference_clock.step():
             self.compute_observation(flag)
             self.compute_actions()
-            target = self.hold_joint_angles.astype(np.float32)
-            target[self.lab2mj] = self.actions_ * self.action_scale_lab + self.default_angles_lab
-            commanded_pos = target
-            if self._warmup_inference_counter < self._warm_start_steps:
-                self._warmup_inference_counter += 1
-                blend = self._warmup_inference_counter / float(self._warm_start_steps)
-                commanded_pos = (1.0 - blend) * self._warm_start_pose + blend * target
-            self._position_target[:] = commanded_pos
+            target = self.hold_joint_angles.astype(np.float64).copy()
+            target[self.lab2mj] = self.actions_.astype(np.float64) * self.action_scale_lab + self.default_angles_lab
+            self._position_target[:] = target
             # Keep the network action in observation history, before position limiting.
             self.last_actions_[:] = self.actions_
 
-        target = self._position_target
-        if self.torque_limit_enabled:
-            target = self._limit_position_target(target)
+        if self._warm_blender.active:
+            cmd_q, cmd_kp, cmd_kd = self._warm_blender.step(
+                self._position_target,
+                self.stiffness_array.astype(np.float64),
+                self.damping_array.astype(np.float64),
+                float(self.dt_),
+            )
+            self._active_kp[:] = cmd_kp
+            self._active_kd[:] = cmd_kd
+        else:
+            cmd_q = self._position_target
+            self._active_kp[:] = self.stiffness_array.astype(np.float64)
+            self._active_kd[:] = self.damping_array.astype(np.float64)
+
+        target = self._limit_position_target(cmd_q) if self.torque_limit_enabled else cmd_q
         rd = self.robot_data_
         rd.q_d_s_[-self.motor_num_:] = target
         rd.q_dot_d_s_[-self.motor_num_:] = 0.0
         rd.tau_d_s_[-self.motor_num_:] = 0.0
-        rd.joint_kp_s_[:] = self.stiffness_array
-        rd.joint_kd_s_[:] = self.damping_array
+        rd.joint_kp_s_[:] = self._active_kp
+        rd.joint_kd_s_[:] = self._active_kd
 
     def compute_observation(self, flag: ControlFlag):
         #         # ====== Save q_a_s_ / q_dot_a_s_ raw joint order to txt (run only once) ======
@@ -421,6 +462,7 @@ class FSMStateDEXAMP(FSMState):
 
     def on_exit(self):
         """退出DEXAMP状态"""
+        self._prev_state = None
         print("[FSMStateDEXAMP] exit")
         # 关掉 obs 日志文件
         if getattr(self, "obs_log_file", None) is not None:
@@ -441,27 +483,19 @@ class FSMStateDEXAMP(FSMState):
 
     def check_transition(self, flag: ControlFlag) -> FSMStateName:
         """检查状态转换"""
-        if flag.fsm_state_command == "gotoSDK_A":
-            return FSMStateName.SDK_A
-        if flag.fsm_state_command == "gotoSTOP":
-            return FSMStateName.STOP
-        elif flag.fsm_state_command == "gotoDEXAMP":
-            return FSMStateName.DEXAMP
-        elif flag.fsm_state_command == "gotoWALKAMP":
-            return FSMStateName.WALKAMP
-        elif flag.fsm_state_command == "gotoZERO":
-            return FSMStateName.ZERO
-        elif flag.fsm_state_command == "gotoLIONZERO":
-            return FSMStateName.LIONZERO
-        elif flag.fsm_state_command == "gotoWALKDEPTH":
-            return FSMStateName.WALKDEPTH
-        elif flag.fsm_state_command == "gotoSTAND":
-            return FSMStateName.STAND
-        elif flag.fsm_state_command == "gotoWALKDEPTH100HZ":
-            return FSMStateName.WALKDEPTH100HZ
-        elif flag.fsm_state_command == "gotoDEXDELTA":
-            return FSMStateName.DEXDELTA
-        elif flag.fsm_state_command == "gotoMULTIAMP":
-            return FSMStateName.MULTIAMP
-        else:
-            return None  # 无状态转换
+        return {
+            "gotoSDK_A": FSMStateName.SDK_A,
+            "gotoSCALEBFM": FSMStateName.SCALEBFM,
+            "gotoFIX": FSMStateName.FIX,
+            "gotoPASSIVE": FSMStateName.PASSIVE,
+            "gotoSTOP": FSMStateName.STOP,
+            "gotoZERO": FSMStateName.ZERO,
+            "gotoDEXAMP": FSMStateName.DEXAMP,
+            "gotoDEXDELTA": FSMStateName.DEXDELTA,
+            "gotoMULTIAMP": FSMStateName.MULTIAMP,
+            "gotoWALKAMP": FSMStateName.WALKAMP,
+            "gotoWALKDEPTH": FSMStateName.WALKDEPTH,
+            "gotoSTAND": FSMStateName.STAND,
+            "gotoWALKDEPTH100HZ": FSMStateName.WALKDEPTH100HZ,
+            "gotoLIONZERO": FSMStateName.LIONZERO,
+        }.get(flag.fsm_state_command)

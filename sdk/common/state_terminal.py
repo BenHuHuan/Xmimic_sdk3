@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 
-EVENTS = {'STOP': 'stop', 'ZERO': 'init_pose', 'PASSIVE': 'passive', 'SDK-A': 'run_policy', 'SDK_A': 'run_policy', 'SCALEBFM': 'scalebfm', 'BFM': 'scalebfm', 'WALK': 'walk', 'FIX': 'fix', 'FIXSTAND': 'fix', 'STAND': 'fix'}
+EVENTS = {'STOP': 'stop', 'ZERO': 'init_pose', 'PASSIVE': 'passive', 'SDK-A': 'run_policy', 'SDK_A': 'run_policy', 'SCALEBFM': 'scalebfm', 'BFM': 'scalebfm', 'WALK': 'walk', 'MULTIAMP': 'walk', 'DEXAMP': 'dexamp', 'FIX': 'fix', 'FIXSTAND': 'fix', 'STAND': 'fix'}
 REF_PRESETS = {'STAND': (184, 184, 'STAND'), 'DANCE': (250, 430, 'DANCE'), 'FULL': (0, 6573, 'FULL')}
 FILTER_PRESETS = {'LIGHT': 0.50, 'MED': 0.35, 'DEFAULT': 0.35, 'STRONG': 0.25}
 
@@ -69,14 +69,14 @@ def parse_terminal_command(text):
         if not all(math.isfinite(x) for x in values): raise ValueError('Velocity must be finite')
         return ('terminal_vel',values)
     event=parse_state_command(text)
-    if event is None: raise ValueError('Enter STOP / ZERO / PASSIVE / FIX / SDK-A / FILTER [ON|OFF|alpha] / REF STAND|DANCE|FULL|start end / WALK / VEL vx vy [wz]')
+    if event is None: raise ValueError('Enter STOP / ZERO / PASSIVE / FIX / SDK-A / FILTER [ON|OFF|alpha] / REF STAND|DANCE|FULL|start end / WALK / DEXAMP / VEL vx vy [wz]')
     return event,2
 
 def start_state_terminal(controller):
     def reader():
         fd=os.environ.get('TG_CONSOLE_FD')
         ui=os.fdopen(os.dup(int(fd)),'w',buffering=1) if fd else sys.stdout
-        commands='STOP / ZERO / PASSIVE / FIX / SDK-A / FILTER [ON|OFF|alpha] / REF STAND|DANCE|FULL / WALK / VEL vx vy [wz]'
+        commands='STOP / ZERO / PASSIVE / FIX / SDK-A / FILTER [ON|OFF|alpha] / REF STAND|DANCE|FULL / WALK / DEXAMP / VEL vx vy [wz]'
         from FSM.fsm_base import FSMStateName
         if getattr(controller,'fsm',None) is not None and FSMStateName.SCALEBFM in getattr(controller.fsm,'state_objects',{}):
             commands+=' / SCALEBFM / BFMMODE <0|1|2|3|5|6|7> / CALIB'

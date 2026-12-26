@@ -9,6 +9,7 @@ import onnxruntime as ort
 import yaml
 
 from common.control_timing import TickDecimator
+from common.fsm_transition import ACTIVE_CONTROL_STATES, latch_handoff_state
 from FSM.fsm_base import FSMState, FSMStateName
 
 # Serial motor order from BodyServoIdMap (51..56,61..66,33,32,31,11..17,21..27).
@@ -218,26 +219,27 @@ class FSMStateMULTIAMP(FSMState):
         self.clock.reset()
         self._warmup_inference_counter = 0
         from_bfm = self._prev_state == FSMStateName.SCALEBFM
-        self._exact_zero_start = from_bfm
+        from_active = self._prev_state in ACTIVE_CONTROL_STATES
+        # Exact u=0.0 on tick 0 for EVERY transition so tick 0 matches previous q_d & kp/kd (0 Nm step)
+        self._exact_zero_start = True
 
-        qa = np.asarray(self.robot_data_.get_joint_pos(), dtype=np.float64)
-        qd = np.asarray(self.robot_data_.get_serial_joint_pos_desired(), dtype=np.float64)
-        has_qa = bool(np.isfinite(qa).all() and np.any(qa))
-        has_qd = bool(np.isfinite(qd).all() and np.any(qd))
+        target_kp_serial = np.zeros(self.motor_num, dtype=np.float64)
+        target_kd_serial = np.zeros(self.motor_num, dtype=np.float64)
+        target_kp_serial[self.policy_to_motor] = self.kp.astype(np.float64)
+        target_kd_serial[self.policy_to_motor] = self.kd.astype(np.float64)
+        start_serial, start_kp_serial, start_kd_serial, _ = latch_handoff_state(
+            self.robot_data_,
+            self._prev_state,
+            target_kp_serial,
+            target_kd_serial,
+            motor_num=self.motor_num,
+            qd_clamp_rad=self._BFM_QD_CLAMP_RAD,
+            max_kp=2000.0,
+            max_kd=100.0,
+        )
+        start_policy = start_serial[self.policy_to_motor]
 
         if from_bfm:
-            # Torque-continuous handoff from SCALEBFM: latch last commanded q_d (bounded near q_a)
-            # so active leg/arm gravity-comp torque does not drop to 0 Nm on tick 0.
-            if has_qd:
-                start_serial = (
-                    np.clip(qd, qa - self._BFM_QD_CLAMP_RAD, qa + self._BFM_QD_CLAMP_RAD)
-                    if has_qa
-                    else qd
-                )
-            else:
-                start_serial = qa
-            start_policy = start_serial[self.policy_to_motor]
-
             # Scale upper-body blend time smoothly if arms/waist are far from neutral pose
             upper_mask = ~self._is_leg_mask
             upper_delta = float(np.max(np.abs(start_policy[upper_mask] - self.offset[upper_mask].astype(np.float64))))
@@ -253,21 +255,16 @@ class FSMStateMULTIAMP(FSMState):
             self._active_upper_steps = max(2, int(round(eff_upper_s / self._policy_period_s)) + 1) if eff_upper_s > 0 else 0
             self._active_max_steps = max(self._active_leg_steps, self._active_upper_steps)
         else:
-            start_policy = (qa if has_qa else qd)[self.policy_to_motor]
             eff_leg_s = self.warm_start_time
             eff_upper_s = self.upper_warm_start_time
-            self._active_leg_steps = self._warm_start_steps
-            self._active_upper_steps = self._upper_warm_start_steps
-            self._active_max_steps = self._max_warm_start_steps
+            self._active_leg_steps = max(2, self._warm_start_steps + 1) if self._warm_start_steps > 0 else 0
+            self._active_upper_steps = max(2, self._upper_warm_start_steps + 1) if self._upper_warm_start_steps > 0 else 0
+            self._active_max_steps = max(self._active_leg_steps, self._active_upper_steps)
 
         if self._active_max_steps:
             self._warm_start_pose[:] = start_policy
-            prev_kp = np.asarray(self.robot_data_.joint_kp_s_[: self.motor_num], dtype=np.float64)[self.policy_to_motor]
-            prev_kd = np.asarray(self.robot_data_.joint_kd_s_[: self.motor_num], dtype=np.float64)[self.policy_to_motor]
-            target_kp = self.kp.astype(np.float64)
-            target_kd = self.kd.astype(np.float64)
-            self._warm_start_kp[:] = np.where(np.isfinite(prev_kp) & (prev_kp > 0.0), prev_kp, target_kp)
-            self._warm_start_kd[:] = np.where(np.isfinite(prev_kd) & (prev_kd > 0.0), prev_kd, target_kd)
+            self._warm_start_kp[:] = start_kp_serial[self.policy_to_motor]
+            self._warm_start_kd[:] = start_kd_serial[self.policy_to_motor]
             self._active_kp[:] = self._warm_start_kp
             self._active_kd[:] = self._warm_start_kd
         else:
@@ -283,7 +280,12 @@ class FSMStateMULTIAMP(FSMState):
         # Entry also starts the window, so a double-click cannot enter then
         # immediately switch mode. Rejected requests never extend this window.
         self._last_mode_change_ns = time.monotonic_ns()
-        src_tag = "SCALEBFM -> WALK (torque-continuous)" if from_bfm else "cosine warm-start"
+        if from_bfm:
+            src_tag = "SCALEBFM -> WALK (torque-continuous)"
+        elif from_active and self._prev_state is not None:
+            src_tag = f"{self._prev_state.name.replace('SDK_A', 'SDK-A')} -> WALK (torque-continuous)"
+        else:
+            src_tag = "cosine warm-start"
         print(
             f"[MULTIAMP] enter: {self.mode} "
             f"({src_tag}: legs={eff_leg_s:.2f}s/{self._active_leg_steps}t, "
@@ -328,16 +330,18 @@ class FSMStateMULTIAMP(FSMState):
 
     def _limit_position_target(self, q_target):
         # tau = kp * (q_target - q) - kd * dq; desired velocity/feedforward are zero.
-        # Use float64 for bounds to avoid cancellation at saturated targets.
+        # Use float64 for bounds to avoid cancellation at saturated targets; guard kp==0 (PASSIVE handoff tick 0).
         rd = self.robot_data_
         q = np.asarray(rd.get_joint_pos(), dtype=np.float64)[self.policy_to_motor]
         dq = np.asarray(rd.get_joint_vel(), dtype=np.float64)[self.policy_to_motor]
         if not np.isfinite(q).all() or not np.isfinite(dq).all():
             raise FloatingPointError("Invalid MULTIAMP torque-limit feedback")
         damping = self._active_kd * dq
-        lower = q + (damping - self.torque_limits) / self._active_kp
-        upper = q + (damping + self.torque_limits) / self._active_kp
-        return np.clip(q_target, lower, upper)
+        pos_kp = self._active_kp > 1e-8
+        safe_kp = np.where(pos_kp, self._active_kp, 1.0)
+        lower = q + (damping - self.torque_limits) / safe_kp
+        upper = q + (damping + self.torque_limits) / safe_kp
+        return np.where(pos_kp, np.clip(q_target, lower, upper), q_target)
 
     def run(self, flag):
         infer_due = self.clock.step()

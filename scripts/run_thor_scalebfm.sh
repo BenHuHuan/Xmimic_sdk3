@@ -17,6 +17,16 @@
 #       --telemetry-target <H:P>   Forward 50 Hz control+PICO sidecar UDP to a remote host (e.g. laptop)
 set -e
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+
+# Dual-host safety guard: ScaleBFM real hardware MUST run on Jetson AGX Thor (or GPU host),
+# NEVER on CPU-only x86_64 node1 where ~11 ms CPU Transformer inference starves RT-99 body_control.
+ARCH=$(uname -m)
+if [ "${XMIGCS_ALLOW_CPU_SCALEBFM:-0}" != "1" ] && ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "[HostGuard] ERROR: Refusing to launch ScaleBFM on CPU-only host (arch=${ARCH}, no NVIDIA GPU)!" >&2
+    echo "[HostGuard]   - Run ScaleBFM on Jetson AGX Thor (192.168.41.2): ssh -t nvidia@192.168.41.2 '~/start_scalebfm.sh'" >&2
+    echo "[HostGuard]   - For non-BFM policies on node1 (SDK-A / WALK / DEXAMP): ~/start_policy.sh" >&2
+    exit 2
+fi
 if [ -f /home/nvidia/xos/setup.bash ]; then
     source /home/nvidia/xos/setup.bash
 elif [ -f /opt/ros/jazzy/setup.bash ]; then

@@ -76,6 +76,11 @@ class XMIGCSControlNode(Node):
         # 初始化数据结构
         self._init_data_structures()
 
+        # 双主机单主控防冲突保护（仅真机）：启动前检测 ROS_DOMAIN_ID 总线上是否已有另一台主机
+        # （例如 node1 与 Thor 同时运行策略）正在发布 /leg/cmd_ctrl，防止双端抢控电机！
+        if not self.sim and os.environ.get('XMIGCS_SKIP_DUP_CTRL_CHECK', '0').strip().lower() not in ('1', 'true', 'yes', 'on'):
+            self._check_no_duplicate_motor_controller()
+
         # 机器人接口
         self.robot_interface = get_robot_interface(self.robot_data,
                                                    self.config_file)
@@ -217,6 +222,28 @@ class XMIGCSControlNode(Node):
         user_name = getpass.getuser().lower()
         if self.sim and user_name == 'ubuntu':
             raise RuntimeError("On ubuntu user, sim must be set to false")
+
+    def _check_no_duplicate_motor_controller(self) -> None:
+        """Abort hardware launch if another host/process already publishes /leg/cmd_ctrl on ROS_DOMAIN_ID."""
+        time.sleep(0.15)
+        conflicts = []
+        for topic in ('/leg/cmd_ctrl', '/waist/cmd_ctrl', '/arm/cmd_ctrl'):
+            try:
+                pubs = self.get_publishers_info_by_topic(topic)
+            except Exception:
+                pubs = []
+            for p in pubs:
+                nname = getattr(p, 'node_name', 'unknown')
+                if nname:
+                    conflicts.append(f"{nname}({topic})")
+        if conflicts:
+            summary = ', '.join(sorted(set(conflicts)))
+            raise RuntimeError(
+                f"[DualHostGuard] Refusing to start: another live controller is already publishing "
+                f"motor commands on ROS_DOMAIN_ID={os.environ.get('ROS_DOMAIN_ID', '0')}: {summary}. "
+                f"Stop the controller on the other host (node1 or Thor) first! "
+                f"(Override only for diagnostics with XMIGCS_SKIP_DUP_CTRL_CHECK=1)"
+            )
 
     def _init_data_structures(self):
         """初始化数据结构"""

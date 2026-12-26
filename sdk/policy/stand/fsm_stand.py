@@ -17,6 +17,7 @@ import os
 import yaml
 
 from common.control_timing import TickDecimator
+from common.fsm_transition import JointWarmStartBlender, latch_handoff_state
 from FSM.fsm_base import FSMState, FSMStateName
 from common.joystick import ControlFlag
 from common.robot_data import RobotData
@@ -122,6 +123,11 @@ class FSMStateSTAND(FSMState):
             self._warm_start_steps = 0
         self._warmup_inference_counter = 0
         self._warm_start_pose = np.zeros(self.motor_num_, dtype=np.float32)
+        self._prev_state = None
+        self._warm_blender = JointWarmStartBlender(motor_num=self.motor_num_, leg_count=12)
+        self._target_q = self.hold_pos_.astype(np.float64).copy()
+        self._active_kp = self.stiffness_array.astype(np.float64).copy()
+        self._active_kd = self.damping_array.astype(np.float64).copy()
 
         self.is_first_obs_ = True
         self.gait_started_ = False
@@ -146,8 +152,11 @@ class FSMStateSTAND(FSMState):
             raise RuntimeError(f"Failed to load ONNX model: {e}")
             self.ort_session_ = None
 
+    def prepare_transition(self, prev_state, flag=None):
+        self._prev_state = prev_state
+
     def on_enter(self):
-        """进入STAND: 历史清零, 时钟复位(同 ovinf WarmUp)"""
+        """进入STAND: 历史清零, 时钟复位, 力矩连续余弦插值"""
         self._inference_clock.reset()
         self.proprio_hist_buf_.fill(0.0)
         self.last_actions_.fill(0.0)
@@ -156,13 +165,31 @@ class FSMStateSTAND(FSMState):
         self.gait_started_ = False
         self.gait_time_ = 0.0
         self._warmup_inference_counter = 0
-        if self.robot_data_ is not None:
-            try:
-                self._warm_start_pose = self.robot_data_.get_joint_pos().copy()
-            except Exception:
-                self._warm_start_pose.fill(0.0)
-        else:
-            self._warm_start_pose.fill(0.0)
+        start_q, start_kp, start_kd, from_passive = latch_handoff_state(
+            self.robot_data_,
+            self._prev_state,
+            self.stiffness_array,
+            self.damping_array,
+            motor_num=self.motor_num_,
+            max_kp=2000.0,
+            max_kd=100.0,
+        )
+        if not np.any(start_q):
+            start_q = self.hold_pos_.astype(np.float64).copy()
+        self._warm_start_pose = start_q.astype(np.float32).copy()
+        self._target_q[:] = start_q
+        self._active_kp[:] = start_kp
+        self._active_kd[:] = start_kd
+        self._warm_blender.reset(
+            start_q,
+            start_kp,
+            start_kd,
+            leg_duration_s=max(float(self.warm_start_time_), 0.35),
+            upper_duration_s=max(float(self.warm_start_time_), 0.80),
+            gain_duration_s=(0.35 if from_passive else None),
+            upper_max_vel_rad_s=1.0,
+            upper_max_duration_s=2.0,
+        )
         print("[FSMStateSTAND] enter")
 
     def compute_observation(self, flag: ControlFlag) -> np.ndarray:
@@ -237,35 +264,47 @@ class FSMStateSTAND(FSMState):
             self.compute_actions(obs_hist)
 
             target_dof_pos_lab = self.actions_ * self.action_scale_lab + self.default_angles_lab
-            target_dof_pos_mj = self.hold_pos_.copy()
+            target_dof_pos_mj = self.hold_pos_.astype(np.float64).copy()
             target_dof_pos_mj[self.lab2mj] = target_dof_pos_lab
-
-            commanded_pos = target_dof_pos_mj
-            if self._warm_start_steps > 0 and self._warmup_inference_counter < self._warm_start_steps:
-                self._warmup_inference_counter += 1
-                blend = self._warmup_inference_counter / float(self._warm_start_steps)
-                commanded_pos = (1.0 - blend) * self._warm_start_pose + blend * target_dof_pos_mj
-
-            base = self.robot_data_.q_d_s_.shape[0] - self.motor_num_
-            self.robot_data_.q_d_s_[base:base + len(self.joint_xml)] = commanded_pos
-            self.robot_data_.q_dot_d_s_[base:base + len(self.joint_xml)] = 0.0
-            self.robot_data_.tau_d_s_[base:base + len(self.joint_xml)] = 0.0
+            self._target_q[:] = target_dof_pos_mj
             self.last_actions_[:] = self.actions_
 
-        self.robot_data_.joint_kp_s_[:len(self.joint_xml)] = self.stiffness_array
-        self.robot_data_.joint_kd_s_[:len(self.joint_xml)] = self.damping_array
+        if self._warm_blender.active:
+            cmd_q, cmd_kp, cmd_kd = self._warm_blender.step(
+                self._target_q,
+                self.stiffness_array.astype(np.float64),
+                self.damping_array.astype(np.float64),
+                float(self.dt_),
+            )
+            self._active_kp[:] = cmd_kp
+            self._active_kd[:] = cmd_kd
+        else:
+            cmd_q = self._target_q
+            self._active_kp[:] = self.stiffness_array.astype(np.float64)
+            self._active_kd[:] = self.damping_array.astype(np.float64)
+
+        base = self.robot_data_.q_d_s_.shape[0] - self.motor_num_
+        self.robot_data_.q_d_s_[base:base + len(self.joint_xml)] = cmd_q
+        self.robot_data_.q_dot_d_s_[base:base + len(self.joint_xml)] = 0.0
+        self.robot_data_.tau_d_s_[base:base + len(self.joint_xml)] = 0.0
+        self.robot_data_.joint_kp_s_[:len(self.joint_xml)] = self._active_kp
+        self.robot_data_.joint_kd_s_[:len(self.joint_xml)] = self._active_kd
 
     def on_exit(self):
+        self._prev_state = None
         print("[FSMStateSTAND] exit")
 
     def check_transition(self, flag: ControlFlag) -> FSMStateName:
-        if flag.fsm_state_command == "gotoSTOP":
-            return FSMStateName.STOP
-        elif flag.fsm_state_command == "gotoZERO":
-            return FSMStateName.ZERO
-        elif flag.fsm_state_command == "gotoWALKAMP":
-            return FSMStateName.WALKAMP
-        elif flag.fsm_state_command == "gotoWALKDEPTH":
-            return FSMStateName.WALKDEPTH
-        else:
-            return None
+        return {
+            "gotoSTOP": FSMStateName.STOP,
+            "gotoZERO": FSMStateName.ZERO,
+            "gotoFIX": FSMStateName.FIX,
+            "gotoPASSIVE": FSMStateName.PASSIVE,
+            "gotoSDK_A": FSMStateName.SDK_A,
+            "gotoSCALEBFM": FSMStateName.SCALEBFM,
+            "gotoMULTIAMP": FSMStateName.MULTIAMP,
+            "gotoDEXAMP": FSMStateName.DEXAMP,
+            "gotoDEXDELTA": FSMStateName.DEXDELTA,
+            "gotoWALKAMP": FSMStateName.WALKAMP,
+            "gotoWALKDEPTH": FSMStateName.WALKDEPTH,
+        }.get(flag.fsm_state_command)
