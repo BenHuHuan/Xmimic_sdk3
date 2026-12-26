@@ -164,6 +164,7 @@ class FSMStateMULTIAMP(FSMState):
         self._max_warm_start_steps = max(self._warm_start_steps, self._upper_warm_start_steps)
         self._active_leg_steps = self._warm_start_steps
         self._active_upper_steps = self._upper_warm_start_steps
+        self._active_gain_steps = 0
         self._active_max_steps = self._max_warm_start_steps
         self._prev_state = None
         self._exact_zero_start = False
@@ -227,7 +228,7 @@ class FSMStateMULTIAMP(FSMState):
         target_kd_serial = np.zeros(self.motor_num, dtype=np.float64)
         target_kp_serial[self.policy_to_motor] = self.kp.astype(np.float64)
         target_kd_serial[self.policy_to_motor] = self.kd.astype(np.float64)
-        start_serial, start_kp_serial, start_kd_serial, _ = latch_handoff_state(
+        start_serial, start_kp_serial, start_kd_serial, from_passive = latch_handoff_state(
             self.robot_data_,
             self._prev_state,
             target_kp_serial,
@@ -253,13 +254,18 @@ class FSMStateMULTIAMP(FSMState):
             )
             self._active_leg_steps = max(2, int(round(eff_leg_s / self._policy_period_s)) + 1) if eff_leg_s > 0 else 0
             self._active_upper_steps = max(2, int(round(eff_upper_s / self._policy_period_s)) + 1) if eff_upper_s > 0 else 0
-            self._active_max_steps = max(self._active_leg_steps, self._active_upper_steps)
         else:
             eff_leg_s = self.warm_start_time
             eff_upper_s = self.upper_warm_start_time
             self._active_leg_steps = max(2, self._warm_start_steps + 1) if self._warm_start_steps > 0 else 0
             self._active_upper_steps = max(2, self._upper_warm_start_steps + 1) if self._upper_warm_start_steps > 0 else 0
-            self._active_max_steps = max(self._active_leg_steps, self._active_upper_steps)
+
+        # When exiting PASSIVE (kp=0), ramp ALL 29 joint gains cleanly up over 0.35 s so waist/arms
+        # build full stiffness alongside legs even while upper-body positions glide gently over 0.80 s.
+        self._active_gain_steps = (
+            max(2, int(round(0.35 / self._policy_period_s)) + 1) if from_passive else 0
+        )
+        self._active_max_steps = max(self._active_leg_steps, self._active_upper_steps, self._active_gain_steps)
 
         if self._active_max_steps:
             self._warm_start_pose[:] = start_policy
@@ -365,21 +371,28 @@ class FSMStateMULTIAMP(FSMState):
             q_target = (self.offset + self.scale * self.action).astype(np.float64)
             if self._warmup_inference_counter < self._active_max_steps:
                 if self._exact_zero_start:
-                    # Tick 0 uses u=0.0 so q_target, kp, kd match SCALEBFM's exact last command (0 Nm step)
+                    # Tick 0 uses u=0.0 so q_target, kp, kd match previous state's exact last command (0 Nm step)
                     step_idx = self._warmup_inference_counter
                     self._warmup_inference_counter += 1
                     u_leg = min(1.0, step_idx / float(max(self._active_leg_steps - 1, 1))) if self._active_leg_steps > 0 else 1.0
                     u_up = min(1.0, step_idx / float(max(self._active_upper_steps - 1, 1))) if self._active_upper_steps > 0 else 1.0
+                    u_gain = min(1.0, step_idx / float(max(self._active_gain_steps - 1, 1))) if self._active_gain_steps > 0 else None
                 else:
                     self._warmup_inference_counter += 1
                     u_leg = min(1.0, self._warmup_inference_counter / float(self._active_leg_steps)) if self._active_leg_steps > 0 else 1.0
                     u_up = min(1.0, self._warmup_inference_counter / float(self._active_upper_steps)) if self._active_upper_steps > 0 else 1.0
+                    u_gain = min(1.0, self._warmup_inference_counter / float(self._active_gain_steps)) if self._active_gain_steps > 0 else None
                 b_leg = 0.5 * (1.0 - math.cos(math.pi * u_leg))
                 b_up = 0.5 * (1.0 - math.cos(math.pi * u_up))
                 blend = np.where(self._is_leg_mask, b_leg, b_up)
+                blend_g = (
+                    np.full(self.motor_num, 0.5 * (1.0 - math.cos(math.pi * u_gain)), dtype=np.float64)
+                    if u_gain is not None
+                    else blend
+                )
                 q_target = (1.0 - blend) * self._warm_start_pose + blend * q_target
-                self._active_kp[:] = (1.0 - blend) * self._warm_start_kp + blend * self.kp
-                self._active_kd[:] = (1.0 - blend) * self._warm_start_kd + blend * self.kd
+                self._active_kp[:] = (1.0 - blend_g) * self._warm_start_kp + blend_g * self.kp
+                self._active_kd[:] = (1.0 - blend_g) * self._warm_start_kd + blend_g * self.kd
             else:
                 self._active_kp[:] = self.kp
                 self._active_kd[:] = self.kd

@@ -686,7 +686,7 @@ class WebsocketController:
     async def _handle_sdka_status(self, request):
         from FSM.fsm_base import FSMStateName
         state = self.fsm.get_current_state().name if self.fsm else "UNKNOWN"
-        label = {"SDK_A": "SDK-A", "MULTIAMP": "WALK", "DEXAMP": "WALK"}.get(state, state)
+        label = {"SDK_A": "SDK-A", "MULTIAMP": "WALK"}.get(state, state)
         sdka = self.fsm.state_objects.get(FSMStateName.SDK_A) if self.fsm else None
         pobj = self.fsm.state_objects.get(FSMStateName.PASSIVE) if self.fsm else None
         payload = {

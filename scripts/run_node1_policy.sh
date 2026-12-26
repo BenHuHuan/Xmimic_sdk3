@@ -18,6 +18,7 @@ fi
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 if [ "${XMIGCS_FASTDDS_UNICAST:-0}" = "1" ] && [ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}" ] && [ -f "$ROOT/sdk/config/fastdds_xrobot3_unicast.xml" ]; then
     export FASTRTPS_DEFAULT_PROFILES_FILE="$ROOT/sdk/config/fastdds_xrobot3_unicast.xml"
+    export FASTDDS_DEFAULT_PROFILES_FILE="$ROOT/sdk/config/fastdds_xrobot3_unicast.xml"
 fi
 export XMIGCS_CONFIG="${XMIGCS_CONFIG:-$ROOT/sdk/config/sdk_a_hardware.yaml}"
 export XMIGCS_POWER_LIMIT="${XMIGCS_POWER_LIMIT:-3000}"
@@ -47,8 +48,16 @@ exec 3>&1
 export TG_CONSOLE_FD=3
 
 cd "$ROOT/sdk"
+set +e
 if [ "$NODE1_CPUS" != "auto" ] && [ -n "$NODE1_CPUS" ]; then
     taskset -c "$NODE1_CPUS" python3 rl_control_node.py "$@" >>"$LOG_FILE" 2>&1
 else
     python3 rl_control_node.py "$@" >>"$LOG_FILE" 2>&1
 fi
+PY_RC=$?
+set -e
+if [ "$PY_RC" -ne 0 ]; then
+    echo "[node1 Policy] ERROR: rl_control_node.py exited with code $PY_RC. Tail of $LOG_FILE:" >&3
+    tail -n 15 "$LOG_FILE" >&3 2>/dev/null || true
+fi
+exit "$PY_RC"

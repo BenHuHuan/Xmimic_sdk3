@@ -263,13 +263,13 @@ class FSMStateSDKA(FSMState):
         self.target=init_pose.astype(np.float32)
         leg_ws=0.0 if self.standalone_safefall else self.entry_warm_start_s
         up_ws=0.0 if self.standalone_safefall else self.entry_upper_warm_start_s
-        if leg_ws>0.0 or up_ws>0.0:
+        if leg_ws>0.0 or up_ws>0.0 or (from_passive and not self.standalone_safefall):
             self._warm_blender.reset(
                 init_pose,start_kp,start_kd,
                 leg_duration_s=leg_ws,
                 upper_duration_s=up_ws,
                 gain_duration_s=(0.35 if from_passive else None),
-                upper_max_vel_rad_s=1.0,
+                upper_max_vel_rad_s=(1.0 if up_ws>0.0 else None),
                 upper_max_duration_s=1.8,
             )
             self.active_kp=start_kp.copy();self.active_kd=start_kd.copy()

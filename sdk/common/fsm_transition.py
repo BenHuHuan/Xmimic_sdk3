@@ -22,6 +22,8 @@ from __future__ import annotations
 import math
 import os
 import platform
+import sys
+import time
 from typing import Optional, Tuple
 
 import numpy as np
@@ -274,3 +276,51 @@ def check_scalebfm_host_allowed(sim: bool = False) -> Tuple[bool, str]:
         f"(192.168.41.2, ~/start_scalebfm.sh) instead! Non-BFM policies (SDK-A / WALK / DEXAMP) "
         f"remain allowed on node1.",
     )
+
+
+def emit_console_error(msg: str) -> None:
+    """Mirror critical startup guard errors to TG_CONSOLE_FD (operator terminal) and stderr."""
+    print(msg, file=sys.stderr, flush=True)
+    fd_str = os.environ.get("TG_CONSOLE_FD")
+    if fd_str:
+        try:
+            os.write(int(fd_str), (msg + "\n").encode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+
+def check_no_duplicate_motor_controller(
+    ros_node,
+    *,
+    discovery_timeout_s: float = 0.70,
+    poll_dt_s: float = 0.05,
+    topics: Tuple[str, ...] = ("/leg/cmd_ctrl", "/waist/cmd_ctrl", "/arm/cmd_ctrl"),
+) -> None:
+    """Poll DDS discovery and abort if another host/process already publishes motor commands."""
+    deadline = time.monotonic() + max(float(discovery_timeout_s), 0.0)
+    step_s = max(float(poll_dt_s), 0.01)
+    while True:
+        conflicts = []
+        for topic in topics:
+            try:
+                pubs = ros_node.get_publishers_info_by_topic(topic)
+            except Exception:
+                pubs = []
+            for p in pubs:
+                nname = getattr(p, "node_name", "unknown")
+                if nname:
+                    conflicts.append(f"{nname}({topic})")
+        if conflicts:
+            summary = ", ".join(sorted(set(conflicts)))
+            err_msg = (
+                f"[DualHostGuard] Refusing to start: another live controller is already publishing "
+                f"motor commands on ROS_DOMAIN_ID={os.environ.get('ROS_DOMAIN_ID', '0')}: {summary}. "
+                f"Stop the controller on the other host (node1 or Thor) first! "
+                f"(Override only for diagnostics with XMIGCS_SKIP_DUP_CTRL_CHECK=1)"
+            )
+            emit_console_error(err_msg)
+            raise RuntimeError(err_msg)
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        time.sleep(min(step_s, rem))

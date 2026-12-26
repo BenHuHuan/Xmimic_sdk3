@@ -1663,14 +1663,60 @@ def test_pbf1_binary_udp_and_per_link_one_euro() -> None:
             errs_new.append(abs(float(np_[0, 2]) - gt_z))
     assert float(np.mean(errs_new)) < float(np.mean(errs_old))
 
-    # 4. YAML schema check: future_idx MUST remain 100ms [0,1,2,3,4,5], per-link 1-Euro set
-    for name in ("scalebfm_thor_onboard.yaml", "scalebfm_thor_companion.yaml", "scalebfm_orin.yaml"):
+    # 4. YAML schema check: future_idx MUST remain 100ms [0,1,2,3,4,5], per-link 1-Euro set,
+    #    AND DEXAMP MUST be enabled in torque_limit_states, waist_control_status, arms_control_status!
+    for name in ("scalebfm_thor_onboard.yaml", "scalebfm_thor_companion.yaml", "scalebfm_orin.yaml", "scalebfm_sim.yaml"):
         cfg = yaml.safe_load((ROOT / "sdk/config" / name).read_text())
+        ri = cfg["robot_interface"]
+        for key in ("torque_limit_states", "waist_control_status", "arms_control_status"):
+            assert "DEXAMP" in ri.get(key, []), f"{name}: DEXAMP missing from robot_interface.{key}!"
         s = cfg["scalebfm"]
         assert s["future_idx"] == [0, 1, 2, 3, 4, 5], f"{name}: future_idx changed unexpectedly: {s['future_idx']}"
-        rt = s["teleop"]["retarget"]
-        assert float(rt["pelvis_foot_min_cutoff"]) == 32.0 and float(rt["pelvis_foot_beta"]) == 1.5
-        assert float(rt["torso_rot_min_cutoff"]) == 8.0 and float(rt["torso_rot_beta"]) == 0.25
+        if name != "scalebfm_sim.yaml":
+            rt = s["teleop"]["retarget"]
+            assert float(rt["pelvis_foot_min_cutoff"]) == 32.0 and float(rt["pelvis_foot_beta"]) == 1.5
+            assert float(rt["torso_rot_min_cutoff"]) == 8.0 and float(rt["torso_rot_beta"]) == 0.25
+
+    # 4b. PBF1 Inf/NaN sanitization, corrupt/truncated packet rejection, wxyz order & replay quat inverse
+    bad_poses = poses14.copy()
+    bad_poses[2, 3] = np.inf   # Inf quaternion must NOT become NaN or valid=True
+    bad_poses[5, 0] = np.nan   # NaN position on invalid link must be sanitized to 0.0
+    bad_valid = valid14.copy()
+    bad_valid[2] = True
+    bad_valid[5] = False
+    bad_pkt = encode_pbf1_packet(bad_poses, bad_valid, timestamp_s=ts_now, quat_order="xyzw")
+    dp, dq, dv, _, _ = decode_pbf1_packet(bad_pkt)
+    assert np.isfinite(dp).all() and np.isfinite(dq).all(), "decode_pbf1_packet leaked Inf/NaN!"
+    assert not bool(dv[2]) and not bool(dv[5]), f"Inf quat or NaN pos marked valid: {dv[2]}, {dv[5]}"
+    assert np.allclose(dq[2], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+    assert np.allclose(dp[5], [0.0, 0.0, 0.0], atol=1e-6)
+    for corrupt in (b"BAD1" + b"\x00" * 408, b"PBF1" + b"\x00" * 16):
+        try:
+            decode_pbf1_packet(corrupt)
+            raise AssertionError("Corrupt PBF1 packet should raise ValueError")
+        except ValueError:
+            pass
+    # wxyz wire order roundtrip
+    poses_wxyz = poses14.copy()
+    poses_wxyz[:, 3:7] = np.column_stack([poses14[:, 6], poses14[:, 3:6]])
+    pkt_wxyz = encode_pbf1_packet(poses_wxyz, valid14, timestamp_s=ts_now, quat_order="wxyz")
+    _, dq_wxyz, _, _, _ = decode_pbf1_packet(pkt_wxyz)
+    assert float(np.max(np.abs(dq_wxyz - bq))) < 1e-6
+    # Replay Z-up -> PICO Y-up -> DirectSE3Retargeter._to_robot_zup exact orientation roundtrip
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from pico_to_thor_udp import _zup_to_pico_yup_pose7_xyzw
+    from scipy.spatial.transform import Rotation
+    p_z = np.array([0.25, -0.15, 0.95], dtype=np.float32)
+    q_z = Rotation.from_euler("xyz", [0.3, -0.4, 0.7]).as_quat(scalar_first=True).astype(np.float32)
+    pose7_y = _zup_to_pico_yup_pose7_xyzw(p_z, q_z)
+    p_back, q_back = ret_new._to_robot_zup(
+        np.array([pose7_y[:3]], dtype=np.float64),
+        np.array([[pose7_y[6], pose7_y[3], pose7_y[4], pose7_y[5]]], dtype=np.float64),
+    )
+    assert np.allclose(p_back[0], p_z, atol=1e-5)
+    assert abs(float(np.dot(q_back[0], q_z))) > 1.0 - 1e-5, f"Replay quat roundtrip mismatch: {q_back[0]} vs {q_z}"
 
     # 5. FastDDS unicast XML well-formed check
     xml_path = ROOT / "sdk/config/fastdds_xrobot3_unicast.xml"
@@ -1802,9 +1848,10 @@ def test_all_pairwise_fsm_transitions_and_dual_host_guard() -> None:
             if hasattr(to_obj, "can_enter_from") and not to_obj.can_enter_from(s_from, flag):
                 blocked_pairs += 1
                 continue
-            # Set up realistic live state before transition
+            # Set up realistic live state before transition (with non-zero joint velocity for damping/limiter!)
             rd.q_a_s_[6:] = posed_qa.copy()
             rd.q_dot_a_s_[:] = 0.0
+            rd.q_dot_a_s_[6:] = np.linspace(-0.25, 0.25, 29)
             rd.sdk_a_imu_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
             if s_from == FSMStateName.PASSIVE:
                 rd.q_d_s_[6:] = posed_qa.copy()
@@ -1859,8 +1906,77 @@ def test_all_pairwise_fsm_transitions_and_dual_host_guard() -> None:
             if s_to in (FSMStateName.FIX, FSMStateName.ZERO, FSMStateName.PASSIVE, FSMStateName.STOP):
                 assert max_step_deg < 2.0, f"Posture step too large on {s_from.name}->{s_to.name}: {max_step_deg:.2f} deg/tick"
 
+            # Verify PASSIVE -> MULTIAMP ramps waist kp cleanly to 100% within <= 0.40s (20 ticks)
+            if s_from == FSMStateName.PASSIVE and s_to == FSMStateName.MULTIAMP:
+                assert np.allclose(rd.joint_kp_s_[12:15], to_obj.kp[12:15], atol=1e-3), (
+                    f"PASSIVE->MULTIAMP waist kp failed to converge: {rd.joint_kp_s_[12:15]} vs {to_obj.kp[12:15]}"
+                )
+
             to_obj.on_exit()
             checked_pairs += 1
+
+    # 3b. Verify PASSIVE -> MULTIAMP waist kp hits 100% by t=0.38s (19 ticks) while upper-body pos still blends
+    ma = states[FSMStateName.MULTIAMP]
+    rd.q_a_s_[6:] = posed_qa.copy(); rd.q_d_s_[6:] = posed_qa.copy()
+    rd.joint_kp_s_[:29] = 0.0; rd.joint_kd_s_[:29] = 2.0
+    ma.prepare_transition(FSMStateName.PASSIVE, flag)
+    ma.on_enter()
+    for _ in range(20):  # 0.40 s
+        ma.run(flag)
+    assert np.allclose(rd.joint_kp_s_[:29], ma.kp, atol=1e-3), "PASSIVE->MULTIAMP gains did not reach 100% within 0.40s!"
+    ma.on_exit()
+
+    # 3c. Verify control_dt = 0.01 (decimation = 2) compatibility for DEXAMP & MULTIAMP + STAND transition
+    from policy.stand.fsm_stand import FSMStateSTAND
+    rd100_p = RobotData(29, 35)
+    rd100_p.control_dt_ = 0.01
+    rd100_p.config_file_ = str(ROOT / "sdk/config/dex_config.yaml")
+    rd100_p.q_a_s_[6:] = posed_qa.copy(); rd100_p.q_d_s_[6:] = preload_qd.copy()
+    rd100_p.joint_kp_s_[:29] = np.linspace(120.0, 320.0, 29)
+    rd100_p.joint_kd_s_[:29] = np.linspace(3.0, 14.0, 29)
+    dex100 = FSMStateDEXAMP(rd100_p)
+    assert dex100.decimation_ == 2 and abs(dex100.dt_ - 0.01) < 1e-9
+    ma100 = FSMStateMULTIAMP(rd100_p)
+    assert ma100.decimation == 2 and abs(ma100.dt - 0.01) < 1e-9
+    stand100 = FSMStateSTAND(rd100_p)
+    prev_kp_s = rd100_p.joint_kp_s_[:29].copy()
+    stand100.prepare_transition(FSMStateName.MULTIAMP, flag)
+    stand100.on_enter(); stand100.run(flag)
+    assert float(np.max(np.abs(rd100_p.joint_kp_s_[:29] - prev_kp_s))) < 1e-4, "STAND tick-0 snapped kp!"
+    stand100.on_exit()
+
+    # 3d. Verify DualHostGuard polling catches delayed cross-host DDS publisher discovery (>0.15s)
+    from types import SimpleNamespace
+    from common.fsm_transition import check_no_duplicate_motor_controller
+    class _DelayedPubNode:
+        def __init__(self):
+            self.calls = 0
+        def get_publishers_info_by_topic(self, topic):
+            self.calls += 1
+            if topic == "/leg/cmd_ctrl" and self.calls >= 4:
+                return [SimpleNamespace(node_name="xmigcs_control_node")]
+            return []
+    dup_caught = False
+    try:
+        with patch("common.fsm_transition.emit_console_error"):
+            check_no_duplicate_motor_controller(_DelayedPubNode(), discovery_timeout_s=0.40, poll_dt_s=0.02)
+    except RuntimeError as exc:
+        dup_caught = "[DualHostGuard]" in str(exc)
+    assert dup_caught, "DualHostGuard failed to catch delayed cross-host publisher!"
+
+    # 3e. Verify RobotFSMImpl internal E-stop fallback (STOP) ALWAYS preempts concurrent gotoFIX
+    fsm_prio = RobotFSMImpl.__new__(RobotFSMImpl)
+    fsm_prio.robot_data_ = rd
+    fsm_prio.config = {}
+    fsm_prio.state_objects = {FSMStateName.SCALEBFM: states[FSMStateName.SCALEBFM], FSMStateName.STOP: states[FSMStateName.STOP], FSMStateName.FIX: states[FSMStateName.FIX]}
+    fsm_prio.current_state = FSMStateName.SCALEBFM
+    fsm_prio._last_fsm_event = None
+    fsm_prio._blocked_fsm_event = None
+    states[FSMStateName.SCALEBFM]._force_fallback_state = FSMStateName.STOP
+    f_conc = ControlFlag(); f_conc.fsm_state_command = "gotoFIX"; f_conc.fsm_event_id = 99
+    fsm_prio.run_fsm(f_conc)
+    assert fsm_prio.current_state == FSMStateName.STOP, f"Concurrent gotoFIX preempted E-stop STOP! got {fsm_prio.current_state}"
+    states[FSMStateName.SCALEBFM]._force_fallback_state = None
 
     # 4. Verify DEXDELTA (100 Hz) smooth warm-start from raised-arm active state (no arm slam!)
     rd100 = RobotData(29, 35)

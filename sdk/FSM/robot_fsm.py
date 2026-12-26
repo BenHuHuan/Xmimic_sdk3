@@ -130,7 +130,11 @@ class RobotFSMImpl(RobotFSM):
             self._blocked_fsm_event = None
 
         is_internal_fallback = getattr(current_state_obj, "_force_fallback_state", None) is not None
-        if self._blocked_fsm_event == event and not is_internal_fallback:
+        if is_internal_fallback:
+            # Internal safety fallbacks (e.g. >35 deg tilt E-stop -> STOP or L3 -> FIX) ALWAYS take
+            # precedence over any concurrent operator command on the same 50 Hz tick.
+            next_state = current_state_obj.check_transition(flag)
+        elif self._blocked_fsm_event == event:
             next_state = self.current_state
         elif flag.fsm_state_command == 'gotoFIX':
             next_state = FSMStateName.FIX

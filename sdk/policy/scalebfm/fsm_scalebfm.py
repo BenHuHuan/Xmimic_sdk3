@@ -614,7 +614,7 @@ class FSMStateScaleBFM(FSMState):
         self._filtered_target = init_pose.copy()
         self._warm_start_q = start_q.copy()
         self._warm_start_elapsed_s = 0.0
-        if self.entry_warm_start_s > 0.0:
+        if self.entry_warm_start_s > 0.0 or from_passive:
             upper_ws_cfg = self.settings.get("entry_upper_warm_start_s", None)
             upper_ws = max(self.entry_warm_start_s, float(upper_ws_cfg)) if upper_ws_cfg is not None else self.entry_warm_start_s
             self._warm_blender.reset(
